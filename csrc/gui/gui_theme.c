@@ -9,6 +9,7 @@ gui_theme_t g_theme;
 gui_theme_mode_t g_theme_mode = GUI_THEME_SYSTEM;
 gui_default_ext_t g_default_ext = GUI_EXT_KRAM;
 bool g_auto_update = true;
+bool g_show_extract_complete = false;
 HINSTANCE g_hinst = NULL;
 
 typedef HRESULT (WINAPI *pfn_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
@@ -149,6 +150,26 @@ void gui_pref_save_auto_update(bool enabled) {
     }
 }
 
+bool gui_pref_load_show_extract_complete(void) {
+    HKEY hkey = NULL;
+    DWORD val = 0, sz = sizeof(val);
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\KRAM", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        RegQueryValueExW(hkey, L"ShowExtractComplete", NULL, NULL, (LPBYTE)&val, &sz);
+        RegCloseKey(hkey);
+    }
+    return (val != 0);
+}
+
+void gui_pref_save_show_extract_complete(bool enabled) {
+    g_show_extract_complete = enabled;
+    HKEY hkey = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\KRAM", 0, NULL, 0, KEY_WRITE, NULL, &hkey, NULL) == ERROR_SUCCESS) {
+        DWORD val = enabled ? 1u : 0u;
+        RegSetValueExW(hkey, L"ShowExtractComplete", 0, REG_DWORD, (const BYTE *)&val, sizeof(val));
+        RegCloseKey(hkey);
+    }
+}
+
 const wchar_t *gui_theme_mode_label(gui_theme_mode_t mode) {
     switch (mode) {
         case GUI_THEME_LIGHT: return L"Light";
@@ -195,6 +216,7 @@ void gui_theme_init(void) {
     g_theme_mode = gui_theme_load_pref();
     g_default_ext = gui_pref_load_default_ext();
     g_auto_update = gui_pref_load_auto_update();
+    g_show_extract_complete = gui_pref_load_show_extract_complete();
     gui_theme_apply_mode(g_theme_mode, dpi);
 }
 

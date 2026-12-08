@@ -1,3 +1,9 @@
+kram-archiver (1.0.7-1) unstable; urgency=medium
+
+  * Release v1.0.7: Auto-close Explorer right-click extraction on completion by default and add a "Show Completion Window" setting (default off).
+
+ -- KRAM Contributors <noreply@github.com>  Tue, 08 Dec 2026 14:40:00 -0500
+
 kram-archiver (1.0.6-1) unstable; urgency=medium
 
   * Release v1.0.6: Add Windows Explorer right-click drag-and-drop extraction menu entries (Extract here, Extract to subfolder, Extract files) with --dest and multi-archive support.

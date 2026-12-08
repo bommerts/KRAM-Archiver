@@ -88,6 +88,7 @@ typedef enum {
 
 extern gui_default_ext_t g_default_ext;
 extern bool g_auto_update;
+extern bool g_show_extract_complete;
 
 gui_default_ext_t gui_pref_load_default_ext(void);
 void gui_pref_save_default_ext(gui_default_ext_t ext);
@@ -97,6 +98,9 @@ const char    *gui_kram_ext_bare_a(void);  /* "kram" or "krm" */
 
 bool gui_pref_load_auto_update(void);
 void gui_pref_save_auto_update(bool enabled);
+
+bool gui_pref_load_show_extract_complete(void);
+void gui_pref_save_show_extract_complete(bool enabled);
 
 /* Embedded EXE icon group indices (matches csrc/gui/kram.rc) */
 enum {
@@ -275,6 +279,7 @@ typedef struct {
     kram_mode_t        mode;
     kram_neural_opts_t nopts;
     bool               open_dest_after;
+    bool               auto_close_on_ok;
     bool               ok;
     char               summary[512];
 } gui_op_task_t;

@@ -960,6 +960,7 @@ static void action_extract_archive_to(HWND owner, const char *arc_path, int mode
         snprintf(task.out_path, sizeof(task.out_path), "%s", cfg.out_dir);
     }
     task.open_dest_after = cfg.open_after;
+    task.auto_close_on_ok = (owner == NULL && !g_show_extract_complete);
     gui_run_progress_dialog(owner, &task);
 }
 

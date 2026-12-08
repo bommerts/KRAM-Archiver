@@ -29,10 +29,12 @@ static void center_window(HWND hwnd, HWND owner) {
     SetWindowPos(hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
-static void run_modal_loop(HWND hwnd, HWND owner, bool *done_flag) {
+static void run_modal_loop_ex(HWND hwnd, HWND owner, bool *done_flag, bool show_initially) {
     if (owner) EnableWindow(owner, FALSE);
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
+    if (show_initially) {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
     MSG msg;
     while (!(*done_flag) && GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
@@ -49,6 +51,10 @@ static void run_modal_loop(HWND hwnd, HWND owner, bool *done_flag) {
         SetForegroundWindow(owner);
     }
     if (IsWindow(hwnd)) DestroyWindow(hwnd);
+}
+
+static void run_modal_loop(HWND hwnd, HWND owner, bool *done_flag) {
+    run_modal_loop_ex(hwnd, owner, done_flag, true);
 }
 
 static LRESULT handle_common_ctlcolor(UINT msg, HDC hdc) {
@@ -768,11 +774,13 @@ typedef struct {
     gui_op_task_t *task;
     HWND hwnd;
     HWND h_open, h_close;
+    HANDLE h_thread;
     double start_sec;
     int anim_tick;
     volatile LONG pct_x100; /* -1 = indeterminate, 0..10000 = 0.00%..100.00% */
     CRITICAL_SECTION stage_cs;
     char stage_text[128];
+    bool shown;
     bool finished;
     bool done;
 } prog_dlg_state_t;
@@ -883,23 +891,37 @@ static LRESULT CALLBACK prog_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             EnableWindow(st->h_close, FALSE);
 
             SetTimer(hwnd, 1, 30, NULL);
-            HANDLE ht = CreateThread(NULL, 0, prog_worker_thread, st, 0, NULL);
-            if (ht) CloseHandle(ht);
+            st->h_thread = CreateThread(NULL, 0, prog_worker_thread, st, 0, NULL);
             return 0;
         }
         case WM_TIMER:
             st->anim_tick++;
-            InvalidateRect(hwnd, NULL, FALSE);
+            if (!st->shown && !st->finished && (kram_now_sec() - st->start_sec) >= 0.25) {
+                st->shown = true;
+                ShowWindow(hwnd, SW_SHOW);
+                UpdateWindow(hwnd);
+            }
+            if (st->shown) InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         case WM_KRAM_OP_DONE: {
             KillTimer(hwnd, 1);
             st->finished = true;
+            if (st->task->ok && st->task->open_dest_after &&
+                st->task->kind == OP_UNPACK && st->task->out_path[0]) {
+                ShellExecuteA(NULL, "open", st->task->out_path, NULL, NULL, SW_SHOWNORMAL);
+            }
+            if (st->task->ok && st->task->auto_close_on_ok) {
+                st->done = true;
+                return 0;
+            }
+            if (!st->shown) {
+                st->shown = true;
+                ShowWindow(hwnd, SW_SHOW);
+                UpdateWindow(hwnd);
+            }
             EnableWindow(st->h_close, TRUE);
             if (st->task->ok && st->task->kind != OP_VERIFY && st->task->out_path[0]) {
                 EnableWindow(st->h_open, TRUE);
-                if (st->task->open_dest_after && st->task->kind == OP_UNPACK) {
-                    ShellExecuteA(NULL, "open", st->task->out_path, NULL, NULL, SW_SHOWNORMAL);
-                }
             }
             SetFocus(st->h_close);
             InvalidateRect(hwnd, NULL, TRUE);
@@ -1074,6 +1096,7 @@ bool gui_run_progress_dialog(HWND owner, gui_op_task_t *task) {
     memset(&st, 0, sizeof(st));
     st.task = task;
     st.pct_x100 = (task->kind == OP_PACK_MULTI) ? 0 : -1;
+    st.shown = !task->auto_close_on_ok;
     InitializeCriticalSection(&st.stage_cs);
     snprintf(st.stage_text, sizeof(st.stage_text), "Preparing files...");
     RECT wr = { 0, 0, gui_dpi(506), gui_dpi(202) };
@@ -1084,7 +1107,11 @@ bool gui_run_progress_dialog(HWND owner, gui_op_task_t *task) {
                                 wr.right - wr.left, wr.bottom - wr.top,
                                 owner, NULL, g_hinst, &st);
     center_window(hwnd, owner);
-    run_modal_loop(hwnd, owner, &st.done);
+    run_modal_loop_ex(hwnd, owner, &st.done, st.shown);
+    if (st.h_thread) {
+        WaitForSingleObject(st.h_thread, INFINITE);
+        CloseHandle(st.h_thread);
+    }
     DeleteCriticalSection(&st.stage_cs);
     return task->ok;
 }
@@ -1437,6 +1464,7 @@ enum {
     ID_SET_TH_SYS = 1601, ID_SET_TH_LIGHT, ID_SET_TH_DARK,
     ID_SET_EXT_KRAM, ID_SET_EXT_KRM,
     ID_SET_UPD_ON, ID_SET_UPD_OFF, ID_SET_UPD_CHECK,
+    ID_SET_COMP_OFF, ID_SET_COMP_ON,
     ID_SET_KEEP_ASSOC, ID_SET_REG, ID_SET_DEF_APPS, ID_SET_UNREG, ID_SET_CLOSE
 };
 
@@ -1671,23 +1699,26 @@ static LRESULT CALLBACK settings_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_hicon_big);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_hicon_small);
 
-            make_btn(hwnd, ID_SET_TH_SYS,   L"System (Auto)", 20,  70, 172, 34);
-            make_btn(hwnd, ID_SET_TH_LIGHT, L"Light Mode",    204, 70, 172, 34);
-            make_btn(hwnd, ID_SET_TH_DARK,  L"Dark Mode",     388, 70, 172, 34);
+            make_btn(hwnd, ID_SET_TH_SYS,   L"System (Auto)", 20,  66, 172, 34);
+            make_btn(hwnd, ID_SET_TH_LIGHT, L"Light Mode",    204, 66, 172, 34);
+            make_btn(hwnd, ID_SET_TH_DARK,  L"Dark Mode",     388, 66, 172, 34);
 
-            make_btn(hwnd, ID_SET_EXT_KRAM, L".kram  (Default)", 20,  140, 264, 34);
-            make_btn(hwnd, ID_SET_EXT_KRM,  L".krm  (Short)",    296, 140, 264, 34);
+            make_btn(hwnd, ID_SET_EXT_KRAM, L".kram  (Default)", 20,  134, 264, 34);
+            make_btn(hwnd, ID_SET_EXT_KRM,  L".krm  (Short)",    296, 134, 264, 34);
 
-            make_btn(hwnd, ID_SET_UPD_ON,   L"On (Auto-Check)", 20,  210, 174, 34);
-            make_btn(hwnd, ID_SET_UPD_OFF,  L"Off (Manual)",    204, 210, 152, 34);
-            st->h_upd_check = make_btn(hwnd, ID_SET_UPD_CHECK, L"Check for Updates", 368, 210, 192, 34);
+            make_btn(hwnd, ID_SET_UPD_ON,   L"On (Auto-Check)", 20,  202, 174, 34);
+            make_btn(hwnd, ID_SET_UPD_OFF,  L"Off (Manual)",    204, 202, 152, 34);
+            st->h_upd_check = make_btn(hwnd, ID_SET_UPD_CHECK, L"Check for Updates", 368, 202, 192, 34);
 
-            st->h_keep_assoc = make_btn(hwnd, ID_SET_KEEP_ASSOC, L"", 20, 468, 540, 28);
+            make_btn(hwnd, ID_SET_COMP_OFF, L"Off  (Auto-Close)", 20,  270, 264, 34);
+            make_btn(hwnd, ID_SET_COMP_ON,  L"On  (Show Window)", 296, 270, 264, 34);
 
-            st->h_reg      = make_btn(hwnd, ID_SET_REG,      L"Install Menus",   20,  506, 164, 36);
-            st->h_def_apps = make_btn(hwnd, ID_SET_DEF_APPS, L"Default Apps...", 192, 506, 126, 36);
-            st->h_unreg    = make_btn(hwnd, ID_SET_UNREG,    L"Remove Menus",    326, 506, 144, 36);
-            make_btn(hwnd, ID_SET_CLOSE, L"Done", 478, 506, 82, 36);
+            st->h_keep_assoc = make_btn(hwnd, ID_SET_KEEP_ASSOC, L"", 20, 520, 540, 28);
+
+            st->h_reg      = make_btn(hwnd, ID_SET_REG,      L"Install Menus",   20,  556, 164, 36);
+            st->h_def_apps = make_btn(hwnd, ID_SET_DEF_APPS, L"Default Apps...", 192, 556, 126, 36);
+            st->h_unreg    = make_btn(hwnd, ID_SET_UNREG,    L"Remove Menus",    326, 556, 144, 36);
+            make_btn(hwnd, ID_SET_CLOSE, L"Done", 478, 556, 82, 36);
 
             settings_sync_shell_ui(hwnd, st);
             return 0;
@@ -1707,40 +1738,50 @@ static LRESULT CALLBACK settings_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             HDC hdc = BeginPaint(hwnd, &ps);
             SetBkMode(hdc, TRANSPARENT);
 
-            gui_draw_vector_icon(hdc, gui_dpi(32), gui_dpi(28), gui_dpi(22), VICON_SETTINGS, g_theme.accent);
+            gui_draw_vector_icon(hdc, gui_dpi(32), gui_dpi(24), gui_dpi(22), VICON_SETTINGS, g_theme.accent);
             HGDIOBJ of = SelectObject(hdc, g_theme.font_ui_title);
             SetTextColor(hdc, g_theme.text_primary);
-            RECT r1 = { gui_dpi(50), gui_dpi(15), gui_dpi(460), gui_dpi(41) };
+            RECT r1 = { gui_dpi(50), gui_dpi(11), gui_dpi(460), gui_dpi(37) };
             DrawTextW(hdc, L"Settings", -1, &r1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
             wchar_t wver[32], wvp[40];
             gui_a2w(KRAM_APP_VERSION, wver, 32);
             swprintf(wvp, 40, L"v%s", wver);
-            RECT vpill = { gui_dpi(486), gui_dpi(17), gui_dpi(560), gui_dpi(39) };
+            RECT vpill = { gui_dpi(486), gui_dpi(13), gui_dpi(560), gui_dpi(35) };
             gui_draw_pill(hdc, &vpill, wvp, g_theme.badge_krm, RGB(255, 255, 255));
 
             /* Section 1: Theme */
             SelectObject(hdc, g_theme.font_ui_bold);
             SetTextColor(hdc, g_theme.text_primary);
-            RECT r2 = { gui_dpi(20), gui_dpi(48), gui_dpi(560), gui_dpi(66) };
+            RECT r2 = { gui_dpi(20), gui_dpi(44), gui_dpi(560), gui_dpi(62) };
             DrawTextW(hdc, L"Window Theme", -1, &r2, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
             /* Section 2: Default Extension */
-            RECT r_ext = { gui_dpi(20), gui_dpi(118), gui_dpi(310), gui_dpi(136) };
+            RECT r_ext = { gui_dpi(20), gui_dpi(112), gui_dpi(310), gui_dpi(130) };
             DrawTextW(hdc, L"Default KRAM Archive Extension", -1, &r_ext, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(hdc, g_theme.font_ui_small);
             SetTextColor(hdc, g_theme.text_muted);
-            RECT r_exth = { gui_dpi(310), gui_dpi(118), gui_dpi(560), gui_dpi(136) };
+            RECT r_exth = { gui_dpi(310), gui_dpi(112), gui_dpi(560), gui_dpi(130) };
             DrawTextW(hdc, L"Used for new archives & Explorer menus", -1, &r_exth, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
             /* Section 3: Auto-Update */
             SelectObject(hdc, g_theme.font_ui_bold);
             SetTextColor(hdc, g_theme.text_primary);
-            RECT r_upd = { gui_dpi(20), gui_dpi(188), gui_dpi(560), gui_dpi(206) };
+            RECT r_upd = { gui_dpi(20), gui_dpi(180), gui_dpi(560), gui_dpi(198) };
             DrawTextW(hdc, L"Automatic Updates  (github.com/bommerts/KRAM)", -1, &r_upd, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
-            /* Section 4: Explorer Context Menus */
-            RECT r3 = { gui_dpi(20), gui_dpi(260), gui_dpi(390), gui_dpi(280) };
+            /* Section 4: Show Completion Window */
+            RECT r_comp = { gui_dpi(20), gui_dpi(248), gui_dpi(310), gui_dpi(266) };
+            DrawTextW(hdc, L"Show Completion Window", -1, &r_comp, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(hdc, g_theme.font_ui_small);
+            SetTextColor(hdc, g_theme.text_muted);
+            RECT r_comph = { gui_dpi(310), gui_dpi(248), gui_dpi(560), gui_dpi(266) };
+            DrawTextW(hdc, L"After Explorer right-click extraction", -1, &r_comph, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+            /* Section 5: Explorer Context Menus */
+            SelectObject(hdc, g_theme.font_ui_bold);
+            SetTextColor(hdc, g_theme.text_primary);
+            RECT r3 = { gui_dpi(20), gui_dpi(318), gui_dpi(390), gui_dpi(338) };
             DrawTextW(hdc, L"Windows Explorer Context Menus", -1, &r3, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 
             const gui_shell_status_t *sh = &st->shell_status;
@@ -1749,10 +1790,10 @@ static LRESULT CALLBACK settings_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                                       sh->classic_menu ? L"CLASSIC ONLY" : L"NOT INSTALLED";
             COLORREF pill_col = (sh->modern_menu && sh->classic_menu) ? g_theme.success :
                                 (sh->modern_menu || sh->classic_menu) ? g_theme.info : g_theme.warning;
-            RECT pill = { gui_dpi(400), gui_dpi(258), gui_dpi(560), gui_dpi(280) };
+            RECT pill = { gui_dpi(400), gui_dpi(316), gui_dpi(560), gui_dpi(338) };
             gui_draw_pill(hdc, &pill, pill_txt, pill_col, RGB(255, 255, 255));
 
-            RECT card = { gui_dpi(20), gui_dpi(286), gui_dpi(560), gui_dpi(458) };
+            RECT card = { gui_dpi(20), gui_dpi(344), gui_dpi(560), gui_dpi(512) };
             gui_fill_round_rect(hdc, &card, gui_dpi(8), g_theme.bg_elevated, g_theme.border);
 
             /* Live component status chips (2 rows x 3 chips) */
@@ -1772,14 +1813,14 @@ static LRESULT CALLBACK settings_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 
             HPEN div_pen = CreatePen(PS_SOLID, 1, g_theme.border);
             HGDIOBJ op = SelectObject(hdc, div_pen);
-            MoveToEx(hdc, card.left + gui_dpi(12), card.top + gui_dpi(78), NULL);
-            LineTo(hdc, card.right - gui_dpi(12), card.top + gui_dpi(78));
+            MoveToEx(hdc, card.left + gui_dpi(12), card.top + gui_dpi(76), NULL);
+            LineTo(hdc, card.right - gui_dpi(12), card.top + gui_dpi(76));
             SelectObject(hdc, op);
             DeleteObject(div_pen);
 
             SelectObject(hdc, g_theme.font_ui_small);
             SetTextColor(hdc, g_theme.text_secondary);
-            RECT cr = { card.left + gui_dpi(12), card.top + gui_dpi(86), card.right - gui_dpi(12), card.bottom - gui_dpi(8) };
+            RECT cr = { card.left + gui_dpi(12), card.top + gui_dpi(84), card.right - gui_dpi(12), card.bottom - gui_dpi(6) };
             wchar_t desc[512];
             swprintf(desc, 512,
                 L"\u2022 Right-click files or folders -> KRAM > Add to archive..., %s, .zip, .rar, .arj\n"
@@ -1790,7 +1831,7 @@ static LRESULT CALLBACK settings_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             DrawTextW(hdc, desc, -1, &cr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
 
             if (st->status_msg[0]) {
-                RECT sm = { gui_dpi(20), gui_dpi(552), gui_dpi(560), gui_dpi(598) };
+                RECT sm = { gui_dpi(20), gui_dpi(598), gui_dpi(560), gui_dpi(640) };
                 COLORREF sc = g_theme.info;
                 if (st->status_kind == SET_STATUS_OK)        sc = g_theme.success;
                 else if (st->status_kind == SET_STATUS_WARN) sc = g_theme.warning;
@@ -1815,6 +1856,8 @@ static LRESULT CALLBACK settings_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             else if (id == ID_SET_UPD_ON)   draw_seg_button_icon(dis, g_auto_update,                    g_theme.success, VICON_CHECK_CIRCLE);
             else if (id == ID_SET_UPD_OFF)  draw_seg_button(dis, !g_auto_update, g_theme.text_muted);
             else if (id == ID_SET_UPD_CHECK) gui_draw_button(dis, false, false);
+            else if (id == ID_SET_COMP_OFF) draw_seg_button(dis, !g_show_extract_complete, g_theme.text_muted);
+            else if (id == ID_SET_COMP_ON)  draw_seg_button_icon(dis, g_show_extract_complete,          g_theme.success, VICON_CHECK_CIRCLE);
             else if (id == ID_SET_KEEP_ASSOC) {
                 HDC hdc = dis->hDC;
                 RECT rc = dis->rcItem;
@@ -1926,6 +1969,14 @@ static LRESULT CALLBACK settings_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                     : L"Auto-update disabled: use 'Check for Updates' to check manually.");
                 st->status_kind = SET_STATUS_INFO;
                 settings_sync_shell_ui(hwnd, st);
+            } else if (id == ID_SET_COMP_OFF || id == ID_SET_COMP_ON) {
+                bool on = (id == ID_SET_COMP_ON);
+                gui_pref_save_show_extract_complete(on);
+                wcscpy(st->status_msg, on
+                    ? L"Completion window enabled: right-click extractions will stay open when finished."
+                    : L"Completion window disabled: right-click extractions close automatically when finished.");
+                st->status_kind = SET_STATUS_INFO;
+                settings_sync_shell_ui(hwnd, st);
             } else if (id == ID_SET_UPD_CHECK) {
                 if (!st->upd_busy) {
                     settings_upd_job_t *job = (settings_upd_job_t *)calloc(1, sizeof(settings_upd_job_t));
@@ -2014,7 +2065,7 @@ void gui_show_settings_dialog(HWND owner, void (*on_theme_changed)(HWND main_hwn
     st.owner = owner;
     st.on_theme_changed = on_theme_changed;
     st.keep_krm_assoc = true;
-    RECT wr = { 0, 0, gui_dpi(580), gui_dpi(608) };
+    RECT wr = { 0, 0, gui_dpi(580), gui_dpi(648) };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     AdjustWindowRectEx(&wr, style, FALSE, 0);
     HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"KramSettingsDlg", L"KRAM - Settings",
