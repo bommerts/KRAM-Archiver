@@ -45,11 +45,12 @@ bool qwen_resolve_snapshot(const char *model_spec, char out_dir[512]) {
     if (!home || !home[0]) return false;
 
     char repo_dir[256];
-    snprintf(repo_dir, sizeof(repo_dir), "models--%s", model_spec);
+    if ((size_t)snprintf(repo_dir, sizeof(repo_dir), "models--%s", model_spec) >= sizeof(repo_dir)) return false;
     for (char *p = repo_dir; *p; p++) {
         if (*p == '/' || *p == '\\') {
             /* Replace single '/' with "--" */
             size_t tail_len = strlen(p + 1);
+            if ((size_t)(p - repo_dir) + 2 + tail_len >= sizeof(repo_dir)) return false;
             memmove(p + 2, p + 1, tail_len + 1);
             p[0] = '-'; p[1] = '-';
             p++;

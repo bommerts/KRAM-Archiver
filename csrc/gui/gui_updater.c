@@ -1,5 +1,10 @@
 #include "gui_internal.h"
 #include <winhttp.h>
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
+#pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "crypt32.lib")
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -239,7 +244,7 @@ static bool winhttp_get_to_buf(const wchar_t *url, const wchar_t *extra_headers,
     wchar_t host[256] = {0}, path[2048] = {0};
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath  = path; uc.dwUrlPathLength  = 2048;
-    if (!WinHttpCrackUrl(url, 0, 0, &uc)) {
+    if (!WinHttpCrackUrl(url, 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
         if (err_buf) snprintf(err_buf, err_cap, "Invalid update URL.");
         return false;
     }
@@ -269,7 +274,7 @@ static bool winhttp_get_to_buf(const wchar_t *url, const wchar_t *extra_headers,
         return false;
     }
 
-    DWORD redir = follow_redirects ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    DWORD redir = follow_redirects ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
     WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
     if (extra_headers && extra_headers[0]) {
@@ -332,7 +337,7 @@ static bool winhttp_download_file(const wchar_t *url, const wchar_t *extra_heade
     wchar_t host[256] = {0}, path[2048] = {0};
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath  = path; uc.dwUrlPathLength  = 2048;
-    if (!WinHttpCrackUrl(url, 0, 0, &uc)) {
+    if (!WinHttpCrackUrl(url, 0, 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) {
         if (err_buf) snprintf(err_buf, err_cap, "Invalid asset download URL.");
         return false;
     }
@@ -361,7 +366,7 @@ static bool winhttp_download_file(const wchar_t *url, const wchar_t *extra_heade
         return false;
     }
 
-    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
     if (extra_headers && extra_headers[0]) {
         WinHttpAddRequestHeaders(hReq, extra_headers, (DWORD)-1L,
@@ -388,7 +393,7 @@ static bool winhttp_download_file(const wchar_t *url, const wchar_t *extra_heade
         goto cleanup;
     }
 
-    hf = CreateFileW(dst_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    hf = CreateFileW(dst_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) {
         if (err_buf) snprintf(err_buf, err_cap, "Failed to create temporary update file.");
         goto cleanup;
@@ -432,8 +437,10 @@ static bool winhttp_download_file(const wchar_t *url, const wchar_t *extra_heade
 
 cleanup:
     free(chunk);
-    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
-    if (!ok) DeleteFileW(dst_path);
+    if (hf != INVALID_HANDLE_VALUE) {
+        if (!CloseHandle(hf)) ok = false;
+        if (!ok) DeleteFileW(dst_path);
+    }
     WinHttpCloseHandle(hReq);
     WinHttpCloseHandle(hConn);
     WinHttpCloseHandle(hSess);
@@ -536,6 +543,55 @@ bool gui_updater_check(gui_update_info_t *out) {
     return true;
 }
 
+/* Keep the certificate from the chain actually accepted by WinVerifyTrust.
+ * Looking up a different signature separately could select the wrong signer. */
+static PCCERT_CONTEXT trusted_signer(const wchar_t *path, HANDLE file) {
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_FILE_INFO image = {0};
+    image.cbStruct = sizeof(image);
+    image.pcwszFilePath = path;
+    image.hFile = file;
+    WINTRUST_DATA trust = {0};
+    trust.cbStruct = sizeof(trust);
+    trust.dwUIChoice = WTD_UI_NONE;
+    trust.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+    trust.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT;
+    trust.dwUnionChoice = WTD_CHOICE_FILE;
+    trust.pFile = &image;
+    trust.dwStateAction = WTD_STATEACTION_VERIFY;
+    PCCERT_CONTEXT cert = NULL;
+    if (WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &policy, &trust) == ERROR_SUCCESS) {
+        CRYPT_PROVIDER_DATA *provider = WTHelperProvDataFromStateData(trust.hWVTStateData);
+        CRYPT_PROVIDER_SGNR *signer = provider ? WTHelperGetProvSignerFromChain(provider, 0, FALSE, 0) : NULL;
+        if (signer && signer->csCertChain && signer->pasCertChain && signer->pasCertChain[0].pCert)
+            cert = CertDuplicateCertificateContext(signer->pasCertChain[0].pCert);
+    }
+    trust.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &policy, &trust);
+    return cert;
+}
+
+static PCCERT_CONTEXT app_signer(void) {
+    wchar_t path[1024];
+    DWORD n = GetModuleFileNameW(NULL, path, 1024);
+    return n && n < 1024 ? trusted_signer(path, NULL) : NULL;
+}
+
+/* Deny writers and deletion from signature verification through CreateProcess. */
+static HANDLE lock_trusted_installer(const wchar_t *path) {
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return file;
+    PCCERT_CONTEXT app = app_signer();
+    PCCERT_CONTEXT installer = app ? trusted_signer(path, file) : NULL;
+    bool ok = app && installer && CertComparePublicKeyInfo(X509_ASN_ENCODING,
+                    &app->pCertInfo->SubjectPublicKeyInfo, &installer->pCertInfo->SubjectPublicKeyInfo);
+    if (installer) CertFreeCertificateContext(installer);
+    if (app) CertFreeCertificateContext(app);
+    if (!ok) { CloseHandle(file); return INVALID_HANDLE_VALUE; }
+    return file;
+}
+
 bool gui_updater_download(const gui_update_info_t *info, wchar_t *out_installer_path, size_t out_cap,
                           char *err_buf, size_t err_cap) {
     if (err_buf && err_cap > 0) err_buf[0] = '\0';
@@ -544,8 +600,15 @@ bool gui_updater_download(const gui_update_info_t *info, wchar_t *out_installer_
         return false;
     }
 
+    PCCERT_CONTEXT app = app_signer();
+    if (!app) {
+        if (err_buf) snprintf(err_buf, err_cap, "Automatic installation requires a trusted, signed copy of KRAM.");
+        return false;
+    }
+    CertFreeCertificateContext(app);
     wchar_t tmp_dir[MAX_PATH] = {0};
-    if (GetTempPathW(MAX_PATH, tmp_dir) == 0) wcscpy(tmp_dir, L".\\");
+    DWORD temp_len = GetTempPathW(MAX_PATH, tmp_dir);
+    if (!temp_len || temp_len >= MAX_PATH) return false;
 
     /* Sanitize version tag for safe temp filename */
     wchar_t wver[64] = {0};
@@ -557,8 +620,10 @@ bool gui_updater_download(const gui_update_info_t *info, wchar_t *out_installer_
     if (wi == 0) wcscpy(wver, L"latest");
 
     wchar_t final_path[MAX_PATH * 2], part_path[MAX_PATH * 2];
-    swprintf(final_path, MAX_PATH * 2, L"%sKRAM-%s.exe", tmp_dir, wver);
-    swprintf(part_path,  MAX_PATH * 2, L"%sKRAM-%s.exe.part", tmp_dir, wver);
+    swprintf(final_path, MAX_PATH * 2, L"%sKRAM-%s-%lu-%llu.exe", tmp_dir, wver,
+             GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+    swprintf(part_path, MAX_PATH * 2, L"%s.part", final_path);
+    if (!out_installer_path || wcslen(final_path) >= out_cap) return false;
 
     wchar_t tok[256] = {0};
     bool has_tok = get_optional_github_token(tok, 256);
@@ -603,13 +668,15 @@ bool gui_updater_download(const gui_update_info_t *info, wchar_t *out_installer_
         }
     }
 
-    if (!valid_pe) {
+    HANDLE verified = valid_pe ? lock_trusted_installer(part_path) : INVALID_HANDLE_VALUE;
+    if (verified == INVALID_HANDLE_VALUE) {
         DeleteFileW(part_path);
-        if (err_buf) snprintf(err_buf, err_cap, "Downloaded update file failed executable integrity verification.");
+        if (err_buf) snprintf(err_buf, err_cap, "The update failed its file or publisher signature check.");
         return false;
     }
 
-    if (!MoveFileExW(part_path, final_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+    CloseHandle(verified);
+    if (!MoveFileExW(part_path, final_path, MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(part_path);
         if (err_buf) snprintf(err_buf, err_cap, "Failed to finalize downloaded update installer.");
         return false;
@@ -644,13 +711,20 @@ bool gui_updater_launch_installer(const wchar_t *installer_path, char *err_buf, 
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
 
-    if (CreateProcessW(installer_path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+    HANDLE verified = lock_trusted_installer(installer_path);
+    if (verified == INVALID_HANDLE_VALUE) {
+        if (err_buf) snprintf(err_buf, err_cap, "Update blocked. The KRAM publisher signature could not be verified.");
+        return false;
+    }
+    BOOL launched = CreateProcessW(installer_path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    DWORD err = GetLastError();
+    CloseHandle(verified);
+    if (launched) {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         return true;
     }
 
-    DWORD err = GetLastError();
     if (err_buf) snprintf(err_buf, err_cap, "Failed to launch update installer (error %lu).", (unsigned long)err);
     return false;
 }

@@ -14,6 +14,7 @@
 #endif
 #include "kram.h"
 #include "blake3.h"
+#include <errno.h>
 
 /* ============================================================================
  * Dynamic Byte Buffer
@@ -39,10 +40,11 @@ void buf_free(kram_buf_t *b) {
 }
 
 void buf_reserve(kram_buf_t *b, size_t extra) {
+    if (extra > SIZE_MAX - b->len) { fprintf(stderr, "Buffer size overflow\n"); exit(1); }
     size_t need = b->len + extra;
     if (need <= b->cap) return;
-    size_t ncap = b->cap ? b->cap * 2 : 256;
-    while (ncap < need) ncap *= 2;
+    size_t ncap = b->cap ? b->cap : 256;
+    while (ncap < need) ncap = ncap > SIZE_MAX / 2 ? need : ncap * 2;
     uint8_t *p = (uint8_t *)realloc(b->data, ncap);
     if (!p) { fprintf(stderr, "OOM reallocating %zu bytes\n", ncap); exit(1); }
     b->data = p;
@@ -95,6 +97,7 @@ bool buf_read_uvarint(const uint8_t *data, size_t len, size_t *pos, uint64_t *ou
     unsigned shift = 0;
     while (*pos < len) {
         uint8_t byte = data[(*pos)++];
+        if (shift == 63 && byte > 1) return false;
         val |= ((uint64_t)(byte & 0x7F)) << shift;
         if ((byte & 0x80) == 0) {
             *out = val;
@@ -171,20 +174,33 @@ void kram_blake3(const uint8_t *data, size_t len, uint8_t out[32]) {
     blake3_hasher_finalize(&h, out, 32);
 }
 
-bool kram_read_file(const char *path, kram_buf_t *out) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
 #ifdef _WIN32
-    _fseeki64(f, 0, SEEK_END);
-    int64_t sz = _ftelli64(f);
-    _fseeki64(f, 0, SEEK_SET);
-#else
-    fseeko(f, 0, SEEK_END);
-    int64_t sz = (int64_t)ftello(f);
-    fseeko(f, 0, SEEK_SET);
+bool kram_wpath(const char *path, wchar_t *wide, size_t cap) {
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, (int)cap) > 0;
+}
 #endif
-    if (sz < 0) { fclose(f); return false; }
-    buf_init_cap(out, (size_t)sz);
+
+FILE *kram_open_read(const char *path) {
+#ifdef _WIN32
+    wchar_t wide[KRAM_PATH_CAP];
+    return kram_wpath(path, wide, KRAM_PATH_CAP) ? _wfopen(wide, L"rb") : NULL;
+#else
+    return fopen(path, "rb");
+#endif
+}
+
+bool kram_read_file(const char *path, kram_buf_t *out) {
+    buf_init(out);
+    FILE *f = kram_open_read(path);
+    if (!f) return false;
+    int64_t sz = kram_seek(f, 0, SEEK_END) ? -1 : kram_tell(f);
+    if (sz < 0 || (uint64_t)sz > SIZE_MAX || kram_seek(f, 0, SEEK_SET)) {
+        fclose(f);
+        return false;
+    }
+    out->data = sz ? (uint8_t *)malloc((size_t)sz) : NULL;
+    if (sz && !out->data) { fclose(f); return false; }
+    out->cap = (size_t)sz;
     if (sz > 0) {
         size_t rd = fread(out->data, 1, (size_t)sz, f);
         if (rd != (size_t)sz) { fclose(f); buf_free(out); return false; }
@@ -197,53 +213,123 @@ bool kram_read_file(const char *path, kram_buf_t *out) {
 bool kram_mkdir(const char *path) {
     if (!path || !path[0]) return false;
 #ifdef _WIN32
-    if (CreateDirectoryA(path, NULL)) return true;
-    return (GetLastError() == ERROR_ALREADY_EXISTS);
+    wchar_t wide[KRAM_PATH_CAP];
+    if (!kram_wpath(path, wide, KRAM_PATH_CAP)) return false;
+    if (CreateDirectoryW(wide, NULL)) return true;
+    DWORD attr = GetFileAttributesW(wide);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) &&
+           !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
 #else
     if (mkdir(path, 0755) == 0) return true;
-    return (errno == EEXIST);
+    struct stat st;
+    return errno == EEXIST && lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
 #endif
 }
 
 bool kram_mkdirs_for_file(const char *filepath) {
-    char tmp[1024];
+    char tmp[KRAM_PATH_CAP];
     size_t n = strlen(filepath);
-    if (n >= sizeof(tmp)) return false;
+    if (!n || n >= sizeof(tmp)) return false;
     memcpy(tmp, filepath, n + 1);
+    size_t start = 1;
 #ifdef _WIN32
-    for (size_t i = 0; i < n; i++) {
-        if (tmp[i] == '/') tmp[i] = '\\';
-    }
-    for (size_t i = 1; i < n; i++) {
-        if (tmp[i] == '\\') {
-            if (i == 2 && tmp[1] == ':') continue;
-            tmp[i] = '\0';
-            CreateDirectoryA(tmp, NULL);
-            tmp[i] = '\\';
-        }
-    }
-#else
-    for (size_t i = 0; i < n; i++) {
-        if (tmp[i] == '\\') tmp[i] = '/';
-    }
-    for (size_t i = 1; i < n; i++) {
-        if (tmp[i] == '/') {
-            tmp[i] = '\0';
-            mkdir(tmp, 0755);
-            tmp[i] = '/';
-        }
-    }
+    for (size_t i = 0; i < n; i++) if (tmp[i] == '\\') tmp[i] = '/';
+    if (tmp[0] == '/' && tmp[1] == '/') {
+        char *server = strchr(tmp + 2, '/');
+        if (!server) return false;
+        start = (size_t)(server - tmp) + 1;
+    } else if (tmp[1] == ':') start = 3;
 #endif
+    for (size_t i = start; i < n; i++) {
+        if (tmp[i] != '/' || tmp[i-1] == '/') continue;
+        tmp[i] = '\0';
+        if (!kram_mkdir(tmp)) return false;
+        tmp[i] = '/';
+    }
     return true;
 }
 
+/* Create a private sibling. Only the final, no-replace operation makes it visible
+ * under the chosen name, even when another process creates that name meanwhile. */
+bool kram_output_open(kram_output_t *out, const char *path) {
+    memset(out, 0, sizeof(*out));
+    if (!kram_mkdirs_for_file(path)) return false;
+    out->path = path;
+    size_t prefix = (size_t)(kram_get_basename(path) - path);
+#ifdef _WIN32
+    wchar_t wide[KRAM_PATH_CAP];
+    if (!kram_wpath(path, wide, KRAM_PATH_CAP)) return false;
+    if (GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES) goto exists;
+    static volatile LONG seq;
+    for (int i = 0; i < 64; i++) {
+        int n = snprintf(out->temp, sizeof(out->temp), "%.*s.kram-%lx-%lx.tmp",
+                         (int)prefix, path, GetCurrentProcessId(), (DWORD)InterlockedIncrement(&seq));
+        if (n < 0 || (size_t)n >= sizeof(out->temp) ||
+            !kram_wpath(out->temp, wide, KRAM_PATH_CAP)) return false;
+        out->fp = _wfopen(wide, L"w+bx");
+        if (out->fp) return true;
+        if (errno != EEXIST) break;
+    }
+#else
+    struct stat st;
+    if (!lstat(path, &st)) goto exists;
+    int n = snprintf(out->temp, sizeof(out->temp), "%.*s.kram-XXXXXX", (int)prefix, path);
+    if (n < 0 || (size_t)n >= sizeof(out->temp)) return false;
+    int fd = mkstemp(out->temp);
+    if (fd >= 0) {
+        out->fp = fdopen(fd, "w+b");
+        if (out->fp) return true;
+        close(fd);
+        unlink(out->temp);
+    }
+#endif
+    return false;
+exists:
+    fprintf(stderr, "Destination already exists, choose another path: %s\n", path);
+    return false;
+}
+
+void kram_output_abort(kram_output_t *out) {
+    if (out->fp) fclose(out->fp);
+#ifdef _WIN32
+    wchar_t wide[KRAM_PATH_CAP];
+    if (kram_wpath(out->temp, wide, KRAM_PATH_CAP)) DeleteFileW(wide);
+#else
+    unlink(out->temp);
+#endif
+    memset(out, 0, sizeof(*out));
+}
+
+bool kram_output_finish(kram_output_t *out, size_t expected_files, uint64_t expected_bytes) {
+    bool ok = !ferror(out->fp);
+    if (fclose(out->fp)) ok = false;
+    out->fp = NULL;
+    if (ok && expected_files) {
+        kram_unpack_stats_t stats = {0};
+        kram_progress_report(0.98, "Verifying archive...");
+        ok = kram_arc_unpack(out->temp, NULL, &stats, true) &&
+             stats.file_count == expected_files && stats.verified_ok == expected_files &&
+             stats.total_raw_bytes == expected_bytes;
+        if (!ok) fprintf(stderr, "Archive verification failed. Output discarded.\n");
+    }
+#ifdef _WIN32
+    wchar_t temp[KRAM_PATH_CAP], dest[KRAM_PATH_CAP];
+    ok = ok && kram_wpath(out->temp, temp, KRAM_PATH_CAP) &&
+         kram_wpath(out->path, dest, KRAM_PATH_CAP) &&
+         MoveFileExW(temp, dest, MOVEFILE_WRITE_THROUGH);
+    if (!ok) kram_output_abort(out);
+#else
+    ok = ok && link(out->temp, out->path) == 0;
+    unlink(out->temp);
+#endif
+    return ok;
+}
+
 bool kram_write_file(const char *path, const uint8_t *data, size_t len) {
-    kram_mkdirs_for_file(path);
-    FILE *f = fopen(path, "wb");
-    if (!f) return false;
-    if (len > 0 && fwrite(data, 1, len, f) != len) { fclose(f); return false; }
-    fclose(f);
-    return true;
+    kram_output_t out;
+    if (!kram_output_open(&out, path)) return false;
+    if (len && fwrite(data, 1, len, out.fp) != len) { kram_output_abort(&out); return false; }
+    return kram_output_finish(&out, 0, 0);
 }
 
 int kram_cpu_count(void) {
@@ -392,30 +478,20 @@ void kram_prog_span_add(kram_prog_span_t *sp, uint64_t delta_units) {
     kram_progress_report(sp->base_frac + sp->span_frac * sub, sp->stage);
 }
 
-bool kram_write_file_prog(const char *path, const uint8_t *data, size_t len,
-                          double base_frac, double span_frac, const char *stage) {
-    if (!s_prog_fn || len < 512 * 1024) {
-        kram_progress_report(base_frac, stage);
-        bool ok = kram_write_file(path, data, len);
-        if (ok) kram_progress_report(base_frac + span_frac, stage);
-        return ok;
-    }
-    kram_mkdirs_for_file(path);
-    FILE *f = fopen(path, "wb");
-    if (!f) return false;
-    kram_progress_report(base_frac, stage);
-    const size_t chunk = 4 * 1024 * 1024;
+bool kram_write_archive(const char *path, kram_buf_t *data, size_t files, uint64_t bytes) {
+    kram_output_t out;
+    if (!kram_output_open(&out, path)) return false;
     size_t off = 0;
-    while (off < len) {
-        size_t n = len - off;
-        if (n > chunk) n = chunk;
-        if (fwrite(data + off, 1, n, f) != n) {
-            fclose(f);
+    while (off < data->len) {
+        size_t n = data->len - off;
+        if (n > 4 * 1024 * 1024) n = 4 * 1024 * 1024;
+        if (fwrite(data->data + off, 1, n, out.fp) != n) {
+            kram_output_abort(&out);
             return false;
         }
         off += n;
-        kram_progress_report(base_frac + span_frac * ((double)off / (double)len), stage);
+        kram_progress_report(0.95 + 0.03 * (double)off / data->len, "Writing archive...");
     }
-    fclose(f);
-    return true;
+    buf_free(data);
+    return kram_output_finish(&out, files, bytes);
 }

@@ -81,23 +81,24 @@ bool tx_xml_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
                 end++;
             }
             if (!has_nul && end > pos + 1 && data[end - 1] == '>' && (end - pos) <= 2048) {
-                /* Extract attribute template: replace content inside "..." with '\0' */
+                /* Extract attribute template: replace content inside matching quotes with '\0' */
                 tmpl_scratch.len = 0;
                 uint32_t n_slots = 0;
                 size_t p = pos;
                 bool is_special = (end - pos >= 2 && (data[pos + 1] == '!' || data[pos + 1] == '?'));
                 while (p < end) {
-                    if (!is_special && data[p] == '"' && n_slots < 64) {
-                        buf_push(&tmpl_scratch, '"');
+                    uint8_t delimiter = data[p];
+                    if (!is_special && (delimiter == '"' || delimiter == '\'') && n_slots < 64) {
                         size_t vs = p + 1;
                         size_t ve = vs;
-                        while (ve < end && data[ve] != '"') ve++;
+                        while (ve < end && data[ve] != delimiter) ve++;
                         if (ve < end) {
+                            buf_push(&tmpl_scratch, delimiter);
                             attr_off[n_slots] = vs;
                             attr_len[n_slots] = ve - vs;
                             n_slots++;
                             buf_push(&tmpl_scratch, 0); /* slot sentinel */
-                            buf_push(&tmpl_scratch, '"');
+                            buf_push(&tmpl_scratch, delimiter);
                             p = ve + 1;
                             continue;
                         }
@@ -248,11 +249,12 @@ bool tx_xml_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
 
     for (uint64_t i = 0; i < n_tags; i++) {
         uint64_t tl = 0, tc = 0, sc = 0;
-        if (!buf_read_uvarint(dict, dlen, &dpos, &tl) || dpos + tl > dlen) {
+        if (!buf_read_uvarint(dict, dlen, &dpos, &tl) || tl > dlen - dpos) {
             free(tptrs); free(tlens); free(t_tctx); free(t_sctx); return false;
         }
         tptrs[i] = dict + dpos; tlens[i] = (size_t)tl; dpos += (size_t)tl;
-        if (!buf_read_uvarint(dict, dlen, &dpos, &tc) || !buf_read_uvarint(dict, dlen, &dpos, &sc)) {
+        if (!buf_read_uvarint(dict, dlen, &dpos, &tc) || !buf_read_uvarint(dict, dlen, &dpos, &sc) ||
+            tc >= n_ctx || sc >= n_ctx) {
             free(tptrs); free(tlens); free(t_tctx); free(t_sctx); return false;
         }
         t_tctx[i] = (uint32_t)tc;
@@ -268,7 +270,8 @@ bool tx_xml_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     bool ok = true;
     for (uint64_t i = 0; i < n_ctx; i++) {
         uint64_t ll = 0, vl = 0;
-        if (!buf_read_uvarint(meta, mlen, &mpos, &ll) || !buf_read_uvarint(meta, mlen, &mpos, &vl)) {
+        if (!buf_read_uvarint(meta, mlen, &mpos, &ll) || !buf_read_uvarint(meta, mlen, &mpos, &vl) ||
+            ll > streams[2].len - lo || vl > streams[3].len - vo) {
             ok = false; break;
         }
         l_off[i] = lo; lo += (size_t)ll; l_end[i] = lo;
@@ -292,7 +295,7 @@ bool tx_xml_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
             uint64_t tlen = 0;
             if (cur_ctx >= n_ctx ||
                 !buf_read_uvarint(lens_d, l_end[cur_ctx], &l_off[cur_ctx], &tlen) ||
-                v_off[cur_ctx] + tlen > v_end[cur_ctx]) { ok = false; break; }
+                tlen > v_end[cur_ctx] - v_off[cur_ctx]) { ok = false; break; }
             buf_append(out, vals_d + v_off[cur_ctx], (size_t)tlen);
             v_off[cur_ctx] += (size_t)tlen;
         } else {
@@ -308,7 +311,7 @@ bool tx_xml_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
                     uint64_t al = 0;
                     if (sc >= n_ctx ||
                         !buf_read_uvarint(lens_d, l_end[sc], &l_off[sc], &al) ||
-                        v_off[sc] + al > v_end[sc]) { ok = false; break; }
+                        al > v_end[sc] - v_off[sc]) { ok = false; break; }
                     if (al > 0) {
                         buf_append(out, vals_d + v_off[sc], (size_t)al);
                         v_off[sc] += (size_t)al;
@@ -322,6 +325,8 @@ bool tx_xml_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
         }
     }
 
+    for (size_t i = 0; i < n_ctx; i++)
+        if (l_off[i] != l_end[i] || v_off[i] != v_end[i]) ok = false;
     free(tptrs); free(tlens); free(t_tctx); free(t_sctx);
     free(l_off); free(l_end); free(v_off); free(v_end);
     return ok;

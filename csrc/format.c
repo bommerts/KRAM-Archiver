@@ -7,11 +7,11 @@
 static void free_tx_node(kram_tx_node_t *n) {
     if (!n) return;
     buf_free(&n->meta);
-    for (size_t i = 0; i < n->n_streams; i++) {
+    for (size_t i = 0; n->streams && i < n->n_streams; i++) {
         free(n->streams[i].chunk_ids);
     }
     free(n->streams);
-    for (size_t i = 0; i < n->n_children; i++) {
+    for (size_t i = 0; n->children && i < n->n_children; i++) {
         free_tx_node(&n->children[i]);
     }
     free(n->children);
@@ -20,13 +20,13 @@ static void free_tx_node(kram_tx_node_t *n) {
 
 void manifest_free(kram_manifest_t *m) {
     if (!m) return;
-    for (size_t i = 0; i < m->n_files; i++) {
+    for (size_t i = 0; m->files && i < m->n_files; i++) {
         free(m->files[i].path);
         free_tx_node(&m->files[i].root);
     }
     free(m->files);
     free(m->chunks);
-    for (size_t i = 0; i < m->n_buckets; i++) {
+    for (size_t i = 0; m->buckets && i < m->n_buckets; i++) {
         buf_free(&m->buckets[i].codec_meta);
     }
     free(m->buckets);
@@ -58,7 +58,8 @@ static void encode_tx_node(const kram_tx_node_t *n, kram_buf_t *out) {
     }
 }
 
-static bool decode_tx_node(const uint8_t *data, size_t len, size_t *pos, kram_tx_node_t *out) {
+static bool decode_tx_node(const uint8_t *data, size_t len, size_t *pos, kram_tx_node_t *out, unsigned depth) {
+    if (depth > 3) return false;
     memset(out, 0, sizeof(*out));
     if (*pos >= len) return false;
     uint8_t k = data[(*pos)++];
@@ -66,7 +67,7 @@ static bool decode_tx_node(const uint8_t *data, size_t len, size_t *pos, kram_tx
     out->kind = (kram_tx_kind_t)k;
 
     uint64_t mlen = 0;
-    if (!buf_read_uvarint(data, len, pos, &mlen) || *pos + mlen > len) return false;
+    if (!buf_read_uvarint(data, len, pos, &mlen) || mlen > len - *pos) return false;
     buf_init(&out->meta);
     if (mlen > 0) {
         buf_append(&out->meta, data + *pos, (size_t)mlen);
@@ -75,6 +76,7 @@ static bool decode_tx_node(const uint8_t *data, size_t len, size_t *pos, kram_tx
 
     uint64_t ns = 0;
     if (!buf_read_uvarint(data, len, pos, &ns)) return false;
+    if (ns > (len - *pos) / 3 || ns > 65536) return false;
     out->n_streams = (size_t)ns;
     if (ns > 0) {
         out->streams = (kram_stream_recipe_t *)calloc((size_t)ns, sizeof(kram_stream_recipe_t));
@@ -87,6 +89,7 @@ static bool decode_tx_node(const uint8_t *data, size_t len, size_t *pos, kram_tx
             uint64_t rlen = 0, nc = 0;
             if (!buf_read_uvarint(data, len, pos, &rlen)) return false;
             if (!buf_read_uvarint(data, len, pos, &nc)) return false;
+            if (nc > len - *pos || nc > 4000000) return false;
             out->streams[i].raw_len = rlen;
             out->streams[i].n_chunks = (size_t)nc;
             if (nc > 0) {
@@ -96,6 +99,7 @@ static bool decode_tx_node(const uint8_t *data, size_t len, size_t *pos, kram_tx
                 for (size_t j = 0; j < (size_t)nc; j++) {
                     int64_t d = 0;
                     if (!buf_read_ivarint(data, len, pos, &d)) return false;
+                    if (d < -(int64_t)prev || d > (int64_t)UINT32_MAX - prev) return false;
                     uint32_t cid = (uint32_t)((int64_t)prev + d);
                     out->streams[i].chunk_ids[j] = cid;
                     prev = cid;
@@ -106,12 +110,13 @@ static bool decode_tx_node(const uint8_t *data, size_t len, size_t *pos, kram_tx
 
     uint64_t nch = 0;
     if (!buf_read_uvarint(data, len, pos, &nch)) return false;
+    if (nch > (len - *pos) / 4 || nch > KRAM_MAX_FILES) return false;
     out->n_children = (size_t)nch;
     if (nch > 0) {
         out->children = (kram_tx_node_t *)calloc((size_t)nch, sizeof(kram_tx_node_t));
         if (!out->children) return false;
         for (size_t i = 0; i < (size_t)nch; i++) {
-            if (!decode_tx_node(data, len, pos, &out->children[i])) return false;
+            if (!decode_tx_node(data, len, pos, &out->children[i], depth + 1)) return false;
         }
     }
     return true;
@@ -162,11 +167,13 @@ bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out) {
     if (pos + 3 > len) return false;
     out->version = rd_u16le(data + pos); pos += 2;
     out->mode = (kram_mode_t)data[pos++];
+    if (out->version != KRAM_VERSION || out->mode > MODE_NEURAL) goto fail;
     if (!buf_read_uvarint(data, len, &pos, &out->total_raw_bytes)) goto fail;
     if (!buf_read_uvarint(data, len, &pos, &out->total_dedup_saved)) goto fail;
 
     uint64_t nb = 0;
     if (!buf_read_uvarint(data, len, &pos, &nb)) goto fail;
+    if (nb > UINT16_MAX + 1u || nb > (len - pos) / 8) goto fail;
     out->n_buckets = (size_t)nb;
     if (nb > 0) {
         out->buckets = (kram_bucket_rec_t *)calloc((size_t)nb, sizeof(kram_bucket_rec_t));
@@ -177,11 +184,12 @@ bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out) {
             b->id = rd_u16le(data + pos); pos += 2;
             b->sclass = (kram_sclass_t)data[pos++];
             b->codec  = (kram_codec_t)data[pos++];
+            if (b->id != i || b->sclass >= SCLASS_COUNT || b->codec > CODEC_NEURAL_GPU) goto fail;
             if (!buf_read_uvarint(data, len, &pos, &b->raw_size)) goto fail;
             if (!buf_read_uvarint(data, len, &pos, &b->compressed_size)) goto fail;
             if (!buf_read_uvarint(data, len, &pos, &b->payload_offset)) goto fail;
             uint64_t mlen = 0;
-            if (!buf_read_uvarint(data, len, &pos, &mlen) || pos + mlen > len) goto fail;
+            if (!buf_read_uvarint(data, len, &pos, &mlen) || mlen > len - pos) goto fail;
             buf_init(&b->codec_meta);
             if (mlen > 0) {
                 buf_append(&b->codec_meta, data + pos, (size_t)mlen);
@@ -192,6 +200,7 @@ bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out) {
 
     uint64_t nc = 0;
     if (!buf_read_uvarint(data, len, &pos, &nc)) goto fail;
+    if (nc > (len - pos) / 4 || nc > 4000000) goto fail;
     out->n_chunks = (size_t)nc;
     if (nc > 0) {
         out->chunks = (kram_chunk_rec_t *)calloc((size_t)nc, sizeof(kram_chunk_rec_t));
@@ -203,12 +212,16 @@ bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out) {
             if (!buf_read_uvarint(data, len, &pos, &off)) goto fail;
             if (!buf_read_uvarint(data, len, &pos, &clen)) goto fail;
             out->chunks[i].offset_in_bucket = off;
-            out->chunks[i].len = (uint32_t)clen;
+            if (out->chunks[i].bucket_id >= nb || !clen) goto fail;
+            uint64_t size = out->buckets[out->chunks[i].bucket_id].raw_size;
+            if (off > size || clen > size - off) goto fail;
+            out->chunks[i].len = clen;
         }
     }
 
     uint64_t nf = 0;
     if (!buf_read_uvarint(data, len, &pos, &nf)) goto fail;
+    if (!nf || nf > KRAM_MAX_FILES || nf > (len - pos) / 39) goto fail;
     out->n_files = (size_t)nf;
     if (nf > 0) {
         out->files = (kram_file_entry_t *)calloc((size_t)nf, sizeof(kram_file_entry_t));
@@ -216,7 +229,8 @@ bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out) {
         for (size_t i = 0; i < (size_t)nf; i++) {
             kram_file_entry_t *f = &out->files[i];
             uint64_t plen = 0;
-            if (!buf_read_uvarint(data, len, &pos, &plen) || pos + plen + 32 > len) goto fail;
+            if (!buf_read_uvarint(data, len, &pos, &plen) || !plen || plen >= KRAM_PATH_CAP ||
+                plen > len - pos || memchr(data + pos, 0, (size_t)plen)) goto fail;
             f->path = (char *)malloc((size_t)plen + 1);
             if (!f->path) goto fail;
             memcpy(f->path, data + pos, (size_t)plen);
@@ -226,9 +240,10 @@ bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out) {
             if (pos + 32 > len) goto fail;
             memcpy(f->blake3, data + pos, 32);
             pos += 32;
-            if (!decode_tx_node(data, len, &pos, &f->root)) goto fail;
+            if (!decode_tx_node(data, len, &pos, &f->root, 0)) goto fail;
         }
     }
+    if (pos != len) goto fail;
     return true;
 
 fail:

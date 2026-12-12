@@ -16,6 +16,8 @@ CUDA neural compression, as well as native ZIP/ZIP64 (\fB.zip\fR), RAR5/RAR4
 .TP
 .B pack \fIinput output\fR [\fB--format\fR kram|krm|zip|rar|arj] [\fB--mode\fR fast|balanced|max|neural]
 Create an archive from a file or directory.
+Restoring or verifying neural data requires a compatible NVIDIA GPU and the matching model.
+Use \fB--mode max\fR for CPU-only recovery.
 .TP
 .B unpack \fIarchive output_dir\fR
 Extract and checksum-verify all entries from an archive (alias: \fBextract\fR).

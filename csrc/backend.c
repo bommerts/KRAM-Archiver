@@ -88,9 +88,10 @@ bool zstd_compress_buf(const uint8_t *src, size_t len, int level, bool ldm, kram
     return zstd_compress_buf_prog(src, len, level, ldm, dst, NULL);
 }
 
-bool zstd_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst) {
+static bool zstd_decode(const uint8_t *src, size_t len, kram_buf_t *dst, size_t limit) {
     unsigned long long content_size = ZSTD_getFrameContentSize(src, len);
     if (content_size != ZSTD_CONTENTSIZE_UNKNOWN && content_size != ZSTD_CONTENTSIZE_ERROR) {
+        if (content_size > limit) return false;
         buf_reserve(dst, (size_t)content_size);
         size_t res = ZSTD_decompress(dst->data + dst->len, (size_t)content_size, src, len);
         if (ZSTD_isError(res)) return false;
@@ -100,14 +101,16 @@ bool zstd_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst) {
     /* Streaming fallback if frame size unknown */
     ZSTD_DCtx *dctx = ZSTD_createDCtx();
     if (!dctx) return false;
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 27);
     ZSTD_inBuffer in = { src, len, 0 };
     uint8_t tmp[65536];
-    bool ok = true;
+    bool ok = false;
     while (in.pos < in.size) {
         ZSTD_outBuffer out = { tmp, sizeof(tmp), 0 };
         size_t r = ZSTD_decompressStream(dctx, &out, &in);
-        if (ZSTD_isError(r)) { ok = false; break; }
+        if (ZSTD_isError(r) || out.pos > limit - dst->len) break;
         if (out.pos > 0) buf_append(dst, tmp, out.pos);
+        if (r == 0) { ok = in.pos == in.size; break; }
     }
     ZSTD_freeDCtx(dctx);
     return ok;
@@ -126,7 +129,7 @@ static bool lzma2_compress_buf_prog(const uint8_t *src, size_t len, int level, k
         mt.preset = preset;
         mt.check = LZMA_CHECK_NONE;
         mt.threads = (uint32_t)kram_cpu_count();
-        if (mt.threads > 8) mt.threads = 8;
+        if (mt.threads > 2) mt.threads = 2;
         if (mt.threads < 1) mt.threads = 1;
         ret = lzma_stream_encoder_mt(&strm, &mt);
     } else {
@@ -198,9 +201,9 @@ bool lzma2_compress_buf(const uint8_t *src, size_t len, int level, kram_buf_t *d
     return lzma2_compress_buf_prog(src, len, level, dst, NULL);
 }
 
-bool lzma2_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst) {
+static bool lzma_decode(const uint8_t *src, size_t len, kram_buf_t *dst, size_t limit) {
     lzma_stream strm = LZMA_STREAM_INIT;
-    lzma_ret ret = lzma_stream_decoder(&strm, UINT64_MAX, 0);
+    lzma_ret ret = lzma_stream_decoder(&strm, 128u * 1024 * 1024, 0);
     if (ret != LZMA_OK) return false;
 
     strm.next_in = src;
@@ -212,6 +215,7 @@ bool lzma2_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst) {
         strm.avail_out = sizeof(outbuf);
         ret = lzma_code(&strm, LZMA_FINISH);
         size_t have = sizeof(outbuf) - strm.avail_out;
+        if (have > limit - dst->len) { lzma_end(&strm); return false; }
         if (have > 0) buf_append(dst, outbuf, have);
         if (ret == LZMA_STREAM_END) break;
         if (ret != LZMA_OK) {
@@ -219,8 +223,9 @@ bool lzma2_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst) {
             return false;
         }
     }
+    bool ok = strm.avail_in == 0;
     lzma_end(&strm);
-    return true;
+    return ok;
 }
 
 static bool wants_rans_compete(kram_sclass_t sc) {
@@ -360,21 +365,34 @@ bool backend_compress_cpu(kram_sclass_t sc, const uint8_t *raw, size_t len, kram
     return backend_compress_cpu_prog(sc, raw, len, mode, out_codec, out_data, NULL);
 }
 
-bool backend_decompress_cpu(kram_codec_t codec, const uint8_t *comp, size_t len, kram_buf_t *out_raw) {
+bool zstd_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst) {
+    return zstd_decode(src, len, dst, 256u * 1024 * 1024);
+}
+
+bool lzma2_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst) {
+    return lzma_decode(src, len, dst, 256u * 1024 * 1024);
+}
+
+bool backend_decompress_cpu(kram_codec_t codec, const uint8_t *comp, size_t len,
+                            kram_buf_t *out_raw, size_t limit) {
+    if (out_raw->len) return false;
     switch (codec) {
         case CODEC_STORE:
+            if (len > limit) return false;
             buf_append(out_raw, comp, len);
             return true;
         case CODEC_ZSTD:
-            return zstd_decompress_buf(comp, len, out_raw);
+            return zstd_decode(comp, len, out_raw, limit);
         case CODEC_LZMA2:
-            return lzma2_decompress_buf(comp, len, out_raw);
+            return lzma_decode(comp, len, out_raw, limit);
         case CODEC_RANS_O0:
-            return rans_decompress_o0(comp, len, out_raw);
-        case CODEC_RANS_O1:
-            return rans_decompress_o1(comp, len, out_raw);
-        case CODEC_NEURAL_GPU:
-            return kram_neural_decompress(comp, len, out_raw);
+        case CODEC_RANS_O1: {
+            size_t pos = codec == CODEC_RANS_O1 ? 1 : 0;
+            uint64_t size;
+            if (!buf_read_uvarint(comp, len, &pos, &size) || size > limit) return false;
+            return codec == CODEC_RANS_O0 ? rans_decompress_o0(comp, len, out_raw)
+                                          : rans_decompress_o1(comp, len, out_raw);
+        }
         default:
             return false;
     }

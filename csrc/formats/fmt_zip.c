@@ -44,7 +44,8 @@ static void par_zip_compress(size_t i, void *arg) {
 
     kram_buf_t raw;
     buf_init(&raw);
-    if (!kram_read_file(ctx->list->items[i].full_path, &raw)) {
+    if (!kram_read_file(ctx->list->items[i].full_path, &raw) ||
+        raw.len != ctx->list->items[i].size) {
         w->ok = false;
         buf_free(&raw);
         return;
@@ -250,22 +251,23 @@ bool zip_arc_pack_list(const kram_in_list_t *fl_in, const char *output_path, kra
     buf_append_u32le(&out, cd_offset >= 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)cd_offset);
     buf_append_u16le(&out, 0);
 
-    bool wrote = kram_write_file_prog(output_path, out.data, out.len, 0.95, 0.05, "Writing ZIP archive...");
+    size_t archive_size = out.len;
+    bool wrote = kram_write_archive(output_path, &out, fl.count, total_raw);
     double elapsed = kram_now_sec() - t0;
 
     if (stats) {
         stats->file_count = fl.count;
         stats->total_raw_bytes = total_raw;
-        stats->archive_bytes = out.len;
+        stats->archive_bytes = archive_size;
         stats->dedup_saved_bytes = 0;
         stats->elapsed_sec = elapsed;
     }
     if (wrote) kram_progress_report(1.0, "Done");
     if (!quiet && wrote) {
         double mb = (double)total_raw / 1048576.0;
-        double ratio = total_raw ? (100.0 * (double)out.len / (double)total_raw) : 0.0;
+        double ratio = total_raw ? (100.0 * (double)archive_size / (double)total_raw) : 0.0;
         printf("Packed ZIP %zu files (%.2f MB -> %.2f MB, %.2f%%) in %.2fs (%.1f MB/s) -> %s\n",
-               fl.count, mb, (double)out.len / 1048576.0, ratio,
+               fl.count, mb, (double)archive_size / 1048576.0, ratio,
                elapsed, elapsed > 0 ? mb / elapsed : 0.0, output_path);
     }
 
@@ -320,20 +322,23 @@ static bool zip_parse_cd(const uint8_t *data, size_t len, zip_entry_t **out_entr
     /* Check ZIP64 EOCD Locator immediately preceding EOCD */
     if (eocd_pos >= 20 && rd_u32le(data + eocd_pos - 20) == ZIP_SIG_Z64LOC) {
         uint64_t z64_off = rd_u64le(data + eocd_pos - 12);
-        if (z64_off + 56 <= len && rd_u32le(data + z64_off) == ZIP_SIG_Z64END) {
+        if (len >= 56 && z64_off <= len - 56 && rd_u32le(data + z64_off) == ZIP_SIG_Z64END) {
             n_entries = rd_u64le(data + z64_off + 32);
             cd_size   = rd_u64le(data + z64_off + 40);
             cd_offset = rd_u64le(data + z64_off + 48);
         }
     }
 
-    if (cd_offset + cd_size > len) return false;
+    if (cd_offset > eocd_pos || cd_size > eocd_pos - cd_offset ||
+        n_entries > cd_size / 46 || n_entries > KRAM_MAX_FILES) return false;
+    size_t cd_end = (size_t)(cd_offset + cd_size);
     zip_entry_t *entries = n_entries ? (zip_entry_t *)calloc((size_t)n_entries, sizeof(zip_entry_t)) : NULL;
+    if (n_entries && !entries) return false;
     size_t pos = (size_t)cd_offset;
     size_t parsed = 0;
 
     for (uint64_t i = 0; i < n_entries; i++) {
-        if (pos + 46 > len || rd_u32le(data + pos) != ZIP_SIG_CDH) {
+        if (pos + 46 > cd_end || rd_u32le(data + pos) != ZIP_SIG_CDH) {
             for (size_t j = 0; j < parsed; j++) free(entries[j].name);
             free(entries); return false;
         }
@@ -348,12 +353,17 @@ static bool zip_parse_cd(const uint8_t *data, size_t len, zip_entry_t **out_entr
         uint16_t clen  = rd_u16le(data + pos + 32);
         e->lfh_offset  = rd_u32le(data + pos + 42);
         pos += 46;
-        if (pos + nlen + elen + clen > len) {
+        if (!nlen || pos + nlen + elen + clen > cd_end || memchr(data + pos, 0, nlen)) {
             for (size_t j = 0; j < parsed; j++) free(entries[j].name);
             free(entries); return false;
         }
 
         e->name = (char *)malloc((size_t)nlen + 1);
+        if (!e->name) {
+            for (size_t j = 0; j < parsed; j++) free(entries[j].name);
+            free(entries);
+            return false;
+        }
         memcpy(e->name, data + pos, nlen);
         e->name[nlen] = '\0';
         for (uint16_t k = 0; k < nlen; k++) if (e->name[k] == '\\') e->name[k] = '/';
@@ -379,6 +389,11 @@ static bool zip_parse_cd(const uint8_t *data, size_t len, zip_entry_t **out_entr
         parsed++;
     }
 
+    if (pos != cd_end) {
+        for (size_t j = 0; j < parsed; j++) free(entries[j].name);
+        free(entries);
+        return false;
+    }
     *out_entries = entries;
     *out_count = parsed;
     return true;
@@ -397,10 +412,11 @@ static void par_zip_unpack(size_t i, void *arg) {
     const zip_entry_t *e = &ctx->entries[i];
     if (e->is_dir) {
         if (ctx->out_dir) {
-            char dst[MAX_PATH * 2];
-            if (kram_safe_out_path(ctx->out_dir, e->name, dst, sizeof(dst))) {
-                kram_mkdirs_for_file(dst);
-                kram_mkdir(dst);
+            char dst[KRAM_PATH_CAP];
+            if (!kram_safe_out_path(ctx->out_dir, e->name, dst, sizeof(dst)) ||
+                !kram_mkdirs_for_file(dst) || !kram_mkdir(dst)) {
+                ctx->ok_flags[i] = false;
+                return;
             }
         }
         ctx->ok_flags[i] = true;
@@ -411,20 +427,20 @@ static void par_zip_unpack(size_t i, void *arg) {
         ctx->ok_flags[i] = false;
         return;
     }
-    if (e->lfh_offset + 30 > ctx->file_len || rd_u32le(ctx->file_data + e->lfh_offset) != ZIP_SIG_LFH) {
+    if (ctx->file_len < 30 || e->lfh_offset > ctx->file_len - 30 || rd_u32le(ctx->file_data + e->lfh_offset) != ZIP_SIG_LFH) {
         ctx->ok_flags[i] = false;
         return;
     }
     uint16_t lfh_nlen = rd_u16le(ctx->file_data + e->lfh_offset + 26);
     uint16_t lfh_elen = rd_u16le(ctx->file_data + e->lfh_offset + 28);
     uint64_t data_off = e->lfh_offset + 30 + lfh_nlen + lfh_elen;
-    if (data_off + e->comp_size > ctx->file_len) {
+    if (data_off > ctx->file_len || e->comp_size > ctx->file_len - data_off) {
         ctx->ok_flags[i] = false;
         return;
     }
 
     kram_buf_t out;
-    buf_init_cap(&out, (size_t)e->uncomp_size);
+    buf_init(&out);
     const uint8_t *src = ctx->file_data + data_off;
 
     if (e->method == ZIP_METHOD_STORE) {
@@ -452,7 +468,7 @@ static void par_zip_unpack(size_t i, void *arg) {
             size_t before = zs.avail_out;
             ret = inflate(&zs, Z_NO_FLUSH);
             out.len += before - zs.avail_out;
-            if (ret == Z_BUF_ERROR && rem_in == 0) break;
+            if (out.len > e->uncomp_size || (ret == Z_BUF_ERROR && rem_in == 0)) break;
         }
         inflateEnd(&zs);
         if (ret != Z_STREAM_END || out.len != e->uncomp_size) {
@@ -473,7 +489,7 @@ static void par_zip_unpack(size_t i, void *arg) {
 
     bool ok = true;
     if (ctx->out_dir) {
-        char dst[MAX_PATH * 2];
+        char dst[KRAM_PATH_CAP];
         ok = kram_safe_out_path(ctx->out_dir, e->name, dst, sizeof(dst)) &&
              kram_write_file(dst, out.data, out.len);
     }
@@ -619,11 +635,11 @@ bool zip_arc_extract_one(const char *archive_path, const char *entry_path, kram_
     for (size_t i = 0; i < count; i++) {
         if (!entries[i].is_dir && _stricmp(entries[i].name, entry_path) == 0) {
             const zip_entry_t *e = &entries[i];
-            if (!(e->flags & 1) && e->lfh_offset + 30 <= fbuf.len && rd_u32le(fbuf.data + e->lfh_offset) == ZIP_SIG_LFH) {
+            if (!(e->flags & 1) && fbuf.len >= 30 && e->lfh_offset <= fbuf.len - 30 && rd_u32le(fbuf.data + e->lfh_offset) == ZIP_SIG_LFH) {
                 uint16_t nlen = rd_u16le(fbuf.data + e->lfh_offset + 26);
                 uint16_t elen = rd_u16le(fbuf.data + e->lfh_offset + 28);
                 uint64_t off = e->lfh_offset + 30 + nlen + elen;
-                if (off + e->comp_size <= fbuf.len) {
+                if (off <= fbuf.len && e->comp_size <= fbuf.len - off && e->uncomp_size <= 256u * 1024 * 1024) {
                     buf_reserve(out, (size_t)e->uncomp_size);
                     if (e->method == ZIP_METHOD_STORE && e->comp_size == e->uncomp_size) {
                         if (e->uncomp_size > 0) buf_append(out, fbuf.data + off, (size_t)e->uncomp_size);
@@ -642,7 +658,7 @@ bool zip_arc_extract_one(const char *archive_path, const char *entry_path, kram_
                                 size_t bef = zs.avail_out;
                                 ret = inflate(&zs, Z_NO_FLUSH);
                                 out->len += bef - zs.avail_out;
-                                if (ret == Z_BUF_ERROR) break;
+                                if (out->len > e->uncomp_size || ret == Z_BUF_ERROR) break;
                             }
                             inflateEnd(&zs);
                             ok = (ret == Z_STREAM_END && out->len == e->uncomp_size);

@@ -214,7 +214,7 @@ void pool_build_buckets(kram_chunk_pool_t *p,
         int bid = class_to_bid[p->chunks[i].sclass];
         recs[i].bucket_id = (uint16_t)bid;
         recs[i].offset_in_bucket = bufs[bid].len;
-        recs[i].len = (uint32_t)p->chunks[i].data.len;
+        recs[i].len = p->chunks[i].data.len;
         buf_append(&bufs[bid], p->chunks[i].data.data, p->chunks[i].data.len);
     }
 

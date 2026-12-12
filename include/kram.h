@@ -140,8 +140,27 @@ typedef struct {
 void kram_prog_span_init(kram_prog_span_t *sp, double base_frac, double span_frac,
                          uint64_t total_units, const char *stage);
 void kram_prog_span_add(kram_prog_span_t *sp, uint64_t delta_units);
-bool kram_write_file_prog(const char *path, const uint8_t *data, size_t len,
-                          double base_frac, double span_frac, const char *stage);
+#define KRAM_PATH_CAP 4096
+#define KRAM_MAX_FILES 500000u
+#define KRAM_MANIFEST_LIMIT (64u * 1024 * 1024)
+typedef struct {
+    FILE *fp;
+    const char *path;
+    char temp[KRAM_PATH_CAP];
+} kram_output_t;
+bool kram_output_open(kram_output_t *out, const char *path);
+void kram_output_abort(kram_output_t *out);
+bool kram_output_finish(kram_output_t *out, size_t expected_files, uint64_t expected_bytes);
+bool kram_write_archive(const char *path, kram_buf_t *data, size_t files, uint64_t bytes);
+#ifdef _WIN32
+bool kram_wpath(const char *path, wchar_t *wide, size_t cap);
+#define kram_seek _fseeki64
+#define kram_tell _ftelli64
+#else
+#define kram_seek fseeko
+#define kram_tell ftello
+#endif
+FILE *kram_open_read(const char *path);
 
 /* ============================================================================
  * Core Format Enums
@@ -359,7 +378,7 @@ typedef struct {
 typedef struct {
     uint16_t bucket_id;
     uint64_t offset_in_bucket;
-    uint32_t len;
+    uint64_t len;
 } kram_chunk_rec_t;
 
 typedef struct {
@@ -410,7 +429,7 @@ bool backend_compress_cpu_prog(kram_sclass_t sc, const uint8_t *raw, size_t len,
                                kram_prog_span_t *span);
 bool backend_compress_cpu(kram_sclass_t sc, const uint8_t *raw, size_t len, kram_mode_t mode,
                           kram_codec_t *out_codec, kram_buf_t *out_data);
-bool backend_decompress_cpu(kram_codec_t codec, const uint8_t *comp, size_t len, kram_buf_t *out_raw);
+bool backend_decompress_cpu(kram_codec_t codec, const uint8_t *comp, size_t len, kram_buf_t *out_raw, size_t limit);
 
 /* Pure C Direct CUDA Neural Engine (#1 upgrade!) */
 typedef struct {
@@ -440,6 +459,7 @@ typedef struct {
     size_t verified_ok;
     uint64_t total_raw_bytes;
     double elapsed_sec;
+    bool neural_decode_failed;
 } kram_unpack_stats_t;
 
 bool kram_pack(const char *input_path, const char *output_path, kram_mode_t mode,

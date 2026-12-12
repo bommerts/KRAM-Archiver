@@ -239,7 +239,7 @@ bool gui_updater_launch_installer(const wchar_t *installer_path, char *err_buf, 
  * Modal Dialogs & Threaded Progress Operations (gui_dialogs.c)
  * ============================================================================ */
 typedef struct {
-    char           out_path[MAX_PATH * 2];
+    char           out_path[KRAM_PATH_CAP];
     kram_arc_fmt_t fmt;
     kram_mode_t    mode;
     char           neural_model[128];
@@ -249,14 +249,14 @@ typedef struct {
 } gui_pack_cfg_t;
 
 typedef struct {
-    char out_dir[MAX_PATH * 2];
+    char out_dir[KRAM_PATH_CAP];
     bool create_subfolder;
     bool open_after;
     bool confirmed;
 } gui_extract_cfg_t;
 
 typedef struct {
-    char           out_path[MAX_PATH * 2];
+    char           out_path[KRAM_PATH_CAP];
     kram_arc_fmt_t fmt;
     kram_mode_t    mode;
     bool           confirmed;
@@ -273,8 +273,8 @@ typedef struct {
     gui_op_kind_t      kind;
     const char       **in_paths;
     size_t             n_in_paths;
-    char               archive_path[MAX_PATH * 2];
-    char               out_path[MAX_PATH * 2];
+    char               archive_path[KRAM_PATH_CAP];
+    char               out_path[KRAM_PATH_CAP];
     kram_arc_fmt_t     fmt;
     kram_mode_t        mode;
     kram_neural_opts_t nopts;

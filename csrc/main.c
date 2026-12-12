@@ -92,7 +92,9 @@ static void print_usage(void) {
            "  kram gui [folder_or_archive]       (launches kramgui.exe desktop app)\n"
 #endif
            "  kram bench [corpus_dir] [--modes fast,balanced,max,neural] [--model ...] [--fp8|--bf16] [--ctx 512|1024]\n"
-           "  kram --version\n");
+           "  kram --version\n\n"
+           "Restoring neural data requires a compatible NVIDIA GPU and the matching model.\n"
+           "Use --mode max for CPU-only recovery.\n");
 }
 
 static kram_mode_t parse_mode(const char *s) {
@@ -103,7 +105,7 @@ static kram_mode_t parse_mode(const char *s) {
     return MODE_BALANCED;
 }
 
-int main(int argc, char **argv) {
+static int cli_main(int argc, char **argv) {
     if (argc < 2) { print_usage(); return 1; }
 
     const char *cmd = argv[1];
@@ -227,3 +229,23 @@ int main(int argc, char **argv) {
     kram_neural_shutdown();
     return rc;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t **wide) {
+    char **argv = (char **)calloc((size_t)argc + 1, sizeof(*argv));
+    if (!argv) return 1;
+    int result = 1;
+    for (int i = 0; i < argc; i++) {
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1, NULL, 0, NULL, NULL);
+        if (!n || !(argv[i] = (char *)malloc((size_t)n)) ||
+            !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1, argv[i], n, NULL, NULL)) goto done;
+    }
+    result = cli_main(argc, argv);
+done:
+    for (int i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+    return result;
+}
+#else
+int main(int argc, char **argv) { return cli_main(argc, argv); }
+#endif

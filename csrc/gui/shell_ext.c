@@ -188,7 +188,7 @@ static void launch_kramgui(const wchar_t *flag, const wchar_t *extra_arg, IShell
     wchar_t exe[MAX_PATH * 2];
     get_kramgui_path(exe, MAX_PATH * 2);
 
-    size_t cap = 4096 + (size_t)cnt * (MAX_PATH + 8);
+    size_t cap = 32760;
     wchar_t *cmd = (wchar_t *)calloc(cap, sizeof(wchar_t));
     if (!cmd) return;
 
@@ -201,6 +201,7 @@ static void launch_kramgui(const wchar_t *flag, const wchar_t *extra_arg, IShell
     }
 
     DWORD max_items = (flag && (wcscmp(flag, L"--pack-dialog") == 0 || wcscmp(flag, L"--quick-pack") == 0)) ? cnt : 1;
+    DWORD added = 0;
     for (DWORD i = 0; i < max_items; i++) {
         IShellItem *it = NULL;
         if (SUCCEEDED(IShellItemArray_GetItemAt(arr, i, &it)) && it) {
@@ -210,12 +211,20 @@ static void launch_kramgui(const wchar_t *flag, const wchar_t *extra_arg, IShell
                 size_t pl = wcslen(p);
                 while (pl > 3 && p[pl - 1] == L'\\') p[--pl] = 0;
                 if (pos + pl + 8 < cap) {
+                    added++;
                     pos += (size_t)swprintf(cmd + pos, cap - pos, L" \"%s\"", p);
                 }
                 CoTaskMemFree(p);
             }
             IShellItem_Release(it);
         }
+    }
+
+    if (added != max_items) {
+        MessageBoxW(NULL, L"Windows could not pass all paths. Drop the selection directly into KRAM.",
+                    L"KRAM", MB_ICONERROR);
+        free(cmd);
+        return;
     }
 
     STARTUPINFOW si;
@@ -833,19 +842,19 @@ static HRESULT STDMETHODCALLTYPE DDInit_Initialize(IShellExtInit *This, PCIDLIST
 
     HDROP hdrop = (HDROP)stg.hGlobal;
     UINT total = hdrop ? DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0) : 0;
-    const DWORD max_arcs = 256;
     if (total > 0) {
-        DWORD cap = (total < max_arcs) ? (DWORD)total : max_arcs;
+        DWORD cap = total;
         self->archives = (wchar_t **)calloc(cap, sizeof(wchar_t *));
         if (self->archives) {
             for (UINT i = 0; i < total && self->arc_count < cap; i++) {
                 UINT need = DragQueryFileW(hdrop, i, NULL, 0);
-                if (need == 0 || need > 4096) continue;
+                if (need == 0 || need > 4096) { hr = E_FAIL; break; }
                 wchar_t *path = (wchar_t *)malloc((need + 1) * sizeof(wchar_t));
-                if (!path) break;
-                if (DragQueryFileW(hdrop, i, path, need + 1) == 0) {
+                if (!path) { hr = E_OUTOFMEMORY; break; }
+                if (DragQueryFileW(hdrop, i, path, need + 1) != need) {
                     free(path);
-                    continue;
+                    hr = E_FAIL;
+                    break;
                 }
                 DWORD attr = GetFileAttributesW(path);
                 bool is_dir = (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
@@ -859,6 +868,7 @@ static HRESULT STDMETHODCALLTYPE DDInit_Initialize(IShellExtInit *This, PCIDLIST
     }
     ReleaseStgMedium(&stg);
 
+    if (FAILED(hr)) { dd_clear_archives(self); return hr; }
     if (self->arc_count == 0) {
         dd_clear_archives(self);
         return S_FALSE;
@@ -1013,7 +1023,8 @@ static HRESULT STDMETHODCALLTYPE DDMenu_InvokeCommand(IContextMenu *This, CMINVO
         if (!dd_append_quoted_arg(cmdline, cap, &pos, self->archives[i])) break;
         added++;
     }
-    if (added == 0) {
+    if (added != count) {
+        MessageBoxW(NULL, L"Too many paths for Windows to pass at once. Select fewer archives.", L"KRAM", MB_ICONERROR);
         free(cmdline);
         return E_FAIL;
     }

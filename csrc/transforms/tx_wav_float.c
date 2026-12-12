@@ -333,7 +333,8 @@ bool tx_wav_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     if (!buf_read_uvarint(meta, mlen, &mpos, &nframes)) return false;
     if (!buf_read_uvarint(meta, mlen, &mpos, &b0len)) return false;
     if (!buf_read_uvarint(meta, mlen, &mpos, &b1len)) return false;
-    if (streams[0].len < data_off || streams[1].len != b0len + b1len) return false;
+    if ((channels != 1 && channels != 2) || nframes > 128u * 1024 * 1024 ||
+        streams[0].len < data_off || b0len > streams[1].len || b1len != streams[1].len - b0len) return false;
 
     int32_t *ch0 = (int32_t *)malloc((size_t)nframes * sizeof(int32_t));
     int32_t *ch1 = (channels == 2) ? (int32_t *)malloc((size_t)nframes * sizeof(int32_t)) : NULL;
@@ -505,7 +506,8 @@ bool tx_float_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *stream
     uint64_t n = 0, rem = 0;
     if (!buf_read_uvarint(meta, mlen, &mpos, &n)) return false;
     if (!buf_read_uvarint(meta, mlen, &mpos, &rem)) return false;
-    if ((elem != 4 && elem != 8) || streams[0].len != (size_t)n * (size_t)elem + (size_t)rem) return false;
+    if ((elem != 4 && elem != 8) || n != streams[0].len / (size_t)elem ||
+        rem != streams[0].len % (size_t)elem) return false;
 
     const uint8_t *src = streams[0].data;
     buf_reserve(out, streams[0].len);

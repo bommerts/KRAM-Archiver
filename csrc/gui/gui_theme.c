@@ -36,14 +36,14 @@ void gui_a2w(const char *src, wchar_t *dst, int dst_cap) {
     if (!dst || dst_cap <= 0) return;
     if (!src || !src[0]) { dst[0] = 0; return; }
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, dst, dst_cap);
-    if (n == 0) MultiByteToWideChar(CP_ACP, 0, src, -1, dst, dst_cap);
+    if (n == 0) dst[0] = 0;
     dst[dst_cap - 1] = 0;
 }
 
 void gui_w2a(const wchar_t *src, char *dst, int dst_cap) {
     if (!dst || dst_cap <= 0) return;
     if (!src || !src[0]) { dst[0] = 0; return; }
-    WideCharToMultiByte(CP_ACP, 0, src, -1, dst, dst_cap, NULL, NULL);
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, src, -1, dst, dst_cap, NULL, NULL)) dst[0] = 0;
     dst[dst_cap - 1] = 0;
 }
 

@@ -1544,6 +1544,8 @@ bool kram_neural_compress(const uint8_t *raw, size_t len, const kram_neural_opts
     int top_k = (opts && opts->top_k > 0 && opts->top_k <= 512) ? opts->top_k : 512;
     int use_fp8 = opts ? opts->use_fp8 : 1;
 
+    if (L > 1024 || max_B > 1024 || strlen(mspec) >= 512) return false;
+
     /* Auto-size max batch to RTX 5090 VRAM: 768 for 0.5B, 512 for 1.5B, 256 for 3B (1024 ctx) / 384 (512 ctx) */
     if (!ensure_model_loaded(mspec, use_fp8)) return false;
     if (!opts || opts->batch_size <= 0) {
@@ -1705,12 +1707,16 @@ bool kram_neural_compress(const uint8_t *raw, size_t len, const kram_neural_opts
     free(esc_list);
 
     buf_init(&esc_comp);
-    if (esc_planes.len > 0) lzma2_compress_buf(esc_planes.data, esc_planes.len, 6, &esc_comp);
+    ok = !esc_planes.len || lzma2_compress_buf(esc_planes.data, esc_planes.len, 6, &esc_comp);
     buf_free(&esc_planes);
 
     buf_init(&meta_comp);
-    zstd_compress_buf(meta_raw.data, meta_raw.len, 9, false, &meta_comp);
+    ok = ok && zstd_compress_buf(meta_raw.data, meta_raw.len, 9, false, &meta_comp);
     buf_free(&meta_raw);
+    if (!ok) {
+        buf_free(&all_rans_bytes); buf_free(&meta_comp); buf_free(&esc_comp);
+        return false;
+    }
 
     /* Serialize final KRN6 payload */
     buf_append(out, "KRN6", 4);
@@ -1749,7 +1755,7 @@ bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
     size_t pos = 4;
     int use_fp8 = comp[pos++] & 1;
     uint16_t mslen = rd_u16le(comp + pos); pos += 2;
-    if (pos + mslen > len || mslen >= 512) return false;
+    if (!mslen || pos + mslen > len || mslen >= 512 || memchr(comp + pos, 0, mslen)) return false;
     char mspec[512];
     memcpy(mspec, comp + pos, mslen); mspec[mslen] = '\0'; pos += mslen;
 
@@ -1764,15 +1770,21 @@ bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
     int top_k = (int)rd_u16le(comp + pos); pos += 2;
     if (!buf_read_uvarint(comp, len, &pos, &n_esc))   return false;
 
+    if (!raw_len || raw_len > 512u * 1024 * 1024 || !n_tok || n_tok > raw_len ||
+        !B64 || B64 > 1024 || !L64 || L64 > 1024 || !top_k || top_k > 512) return false;
+    uint64_t tokens_per_lane = (n_tok + B64 - 1) / B64;
+    if (W64 != (tokens_per_lane + L64 - 1) / L64 || P64 >= L64 ||
+        (P64 && P64 != WARM_PREFIX) || n_esc > tokens_per_lane * B64 ||
+        W64 * L64 * B64 > 128u * 1024 * 1024) return false;
     uint64_t rbytes_len = 0, meta_clen = 0, esc_clen = 0;
-    if (!buf_read_uvarint(comp, len, &pos, &rbytes_len) || pos + rbytes_len > len) return false;
+    if (!buf_read_uvarint(comp, len, &pos, &rbytes_len) || rbytes_len > len - pos) return false;
     const uint8_t *rbytes = comp + pos; pos += (size_t)rbytes_len;
-    if (!buf_read_uvarint(comp, len, &pos, &meta_clen) || pos + meta_clen > len) return false;
+    if (!buf_read_uvarint(comp, len, &pos, &meta_clen) || meta_clen > len - pos) return false;
     const uint8_t *meta_c = comp + pos; pos += (size_t)meta_clen;
-    if (!buf_read_uvarint(comp, len, &pos, &esc_clen) || pos + esc_clen > len) return false;
+    if (!buf_read_uvarint(comp, len, &pos, &esc_clen) || esc_clen > len - pos) return false;
     const uint8_t *esc_c = comp + pos;
 
-    if (!ensure_model_loaded(mspec, use_fp8)) return false;
+    if (esc_clen != len - pos || rbytes_len > UINT32_MAX || !ensure_model_loaded(mspec, use_fp8)) return false;
     int B = (int)B64, L = (int)L64, W = (int)W64, P = (int)P64;
     int max_seq = P + L + 1;
     if (!ensure_scratch(&g_mod, B, max_seq)) return false;
@@ -1782,13 +1794,14 @@ bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
 
     kram_buf_t meta_raw, esc_planes;
     buf_init(&meta_raw); buf_init(&esc_planes);
-    if (!zstd_decompress_buf(meta_c, (size_t)meta_clen, &meta_raw)) { buf_free(&meta_raw); return false; }
-    if (esc_clen > 0 && !lzma2_decompress_buf(esc_c, (size_t)esc_clen, &esc_planes)) {
+    if (!backend_decompress_cpu(CODEC_ZSTD, meta_c, (size_t)meta_clen, &meta_raw, (size_t)(W64 * B64 * 28))) { buf_free(&meta_raw); return false; }
+    if (esc_clen > 0 && !backend_decompress_cpu(CODEC_LZMA2, esc_c, (size_t)esc_clen, &esc_planes, (size_t)n_esc * 3)) {
         buf_free(&meta_raw); buf_free(&esc_planes); return false;
     }
     if (esc_planes.len != n_esc * 3) { buf_free(&meta_raw); buf_free(&esc_planes); return false; }
 
     uint32_t *esc_toks = n_esc ? (uint32_t *)malloc((size_t)n_esc * sizeof(uint32_t)) : NULL;
+    if (n_esc && !esc_toks) { buf_free(&meta_raw); buf_free(&esc_planes); return false; }
     for (size_t i = 0; i < (size_t)n_esc; i++) {
         esc_toks[i] = ((uint32_t)esc_planes.data[i] << 16) |
                       ((uint32_t)esc_planes.data[n_esc + i] << 8) |
@@ -1835,6 +1848,7 @@ bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
             uint64_t rl = 0, ec = 0;
             if (!buf_read_uvarint(meta_raw.data, meta_raw.len, &mpos, &rl) ||
                 !buf_read_uvarint(meta_raw.data, meta_raw.len, &mpos, &ec)) { ok = false; break; }
+            if (rl > rbytes_len - r_cursor || ec > n_esc - e_cursor || ec > L64) { ok = false; break; }
             h_rpos[b] = r_cursor; r_cursor += (uint32_t)rl;
             h_epos[b] = e_cursor; e_cursor += (uint32_t)ec;
         }
@@ -1885,6 +1899,7 @@ bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
     g_cu.cuMemFree(d_rbytes); g_cu.cuMemFree(d_etoks); g_cu.cuMemFree(d_rstate);
     g_cu.cuMemFree(d_rpos);   g_cu.cuMemFree(d_epos);  g_cu.cuMemFree(d_dec); g_cu.cuMemFree(d_warm);
     free(h_rstate); free(h_rpos); free(h_epos); free(h_init); free(h_warm); free(h_dec);
+    ok = ok && mpos == meta_raw.len && r_cursor == rbytes_len && e_cursor == n_esc;
     buf_free(&meta_raw);
 
     if (!ok) { free(smat); return false; }

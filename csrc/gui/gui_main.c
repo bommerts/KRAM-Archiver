@@ -65,8 +65,8 @@ typedef enum {
 
 typedef struct {
     row_kind_t kind;
-    char       name[260];
-    char       full_path[MAX_PATH * 2]; /* disk path OR archive-internal path */
+    char       *name;
+    char       *full_path; /* disk path OR archive-internal path */
     char       type_str[24];
     char       method[24];
     uint64_t   raw_size;
@@ -77,8 +77,8 @@ typedef struct {
 } view_row_t;
 
 typedef struct {
-    char label[64];
-    char path[MAX_PATH * 2];
+    char label[1024];
+    char path[KRAM_PATH_CAP];
     int  icon;
     bool is_header;
     bool is_vdir;
@@ -104,14 +104,14 @@ typedef struct {
     WNDPROC orig_addr_proc;
 
     /* Navigation state */
-    char cur_dir[MAX_PATH * 2];
+    char cur_dir[KRAM_PATH_CAP];
     bool in_archive;
-    char arc_path[MAX_PATH * 2];
-    char arc_subdir[MAX_PATH * 2]; /* "" or "sub/dir/" */
+    char arc_path[KRAM_PATH_CAP];
+    char arc_subdir[KRAM_PATH_CAP]; /* "" or "sub/dir/" */
     kram_arc_listing_t listing;
 
     /* Back history */
-    char hist[32][MAX_PATH * 2];
+    char hist[32][KRAM_PATH_CAP];
     bool hist_is_arc[32];
     int  hist_len;
 
@@ -152,7 +152,7 @@ typedef struct {
     RECT rc_status;
 
     /* Cached preview payload for current selection */
-    char preview_name[260];
+    char preview_name[1024];
     kram_buf_t preview_data;
 
     /* Pending auto-update banner & prompt state */
@@ -366,14 +366,29 @@ static void parent_dir_copy(const char *path, char *out, size_t cap) {
 /* ============================================================================
  * Row Collection, Filtering, Sorting & Preview
  * ============================================================================ */
-static void rows_clear(main_state_t *st) { st->n_rows = 0; }
+static void rows_clear(main_state_t *st) {
+    for (size_t i = 0; i < st->n_rows; i++) free(st->rows[i].name);
+    st->n_rows = 0;
+}
 
-static void rows_push(main_state_t *st, const view_row_t *r) {
+/* Store the name and path in one allocation sized to this row. */
+static bool rows_push(main_state_t *st, const view_row_t *r) {
     if (st->n_rows == st->cap_rows) {
-        st->cap_rows = st->cap_rows ? st->cap_rows * 2 : 128;
-        st->rows = (view_row_t *)realloc(st->rows, st->cap_rows * sizeof(view_row_t));
+        size_t cap = st->cap_rows ? st->cap_rows * 2 : 128;
+        view_row_t *rows = (view_row_t *)realloc(st->rows, cap * sizeof(*rows));
+        if (!rows) return false;
+        st->rows = rows;
+        st->cap_rows = cap;
     }
-    st->rows[st->n_rows++] = *r;
+    size_t name_len = strlen(r->name) + 1;
+    const char *path = r->full_path ? r->full_path : "";
+    char *text = (char *)malloc(name_len + strlen(path) + 1);
+    if (!text) return false;
+    view_row_t *row = &st->rows[st->n_rows++];
+    *row = *r;
+    row->name = strcpy(text, r->name);
+    row->full_path = strcpy(text + name_len, path);
+    return true;
 }
 
 static int g_sort_col_cmp = 0;
@@ -421,20 +436,20 @@ static void populate_sidebar(main_state_t *st) {
         SB_ADD("ARCHIVE", "", 0, true, false);
         SB_ADD("Archive Root", "", VICON_ARCHIVE, false, true);
         /* Collect unique top-level virtual folders inside archive */
-        char seen[16][64];
+        char seen[16][1024];
         int nseen = 0;
         for (size_t i = 0; i < st->listing.n_entries && nseen < 12; i++) {
             const char *p = st->listing.entries[i].path;
             const char *sl = strchr(p, '/');
             if (sl && sl > p) {
                 size_t dl = (size_t)(sl - p);
-                if (dl >= 60) dl = 59;
-                char dn[64]; memcpy(dn, p, dl); dn[dl] = 0;
+                if (dl >= 1024) continue;
+                char dn[1024]; memcpy(dn, p, dl); dn[dl] = 0;
                 bool dup = false;
                 for (int k = 0; k < nseen; k++) if (_stricmp(seen[k], dn) == 0) { dup = true; break; }
                 if (!dup) {
                     strcpy(seen[nseen++], dn);
-                    char vd[80]; snprintf(vd, sizeof(vd), "%s/", dn);
+                    char vd[1026]; snprintf(vd, sizeof(vd), "%s/", dn);
                     SB_ADD(dn, vd, VICON_FOLDER, false, true);
                 }
             }
@@ -442,16 +457,18 @@ static void populate_sidebar(main_state_t *st) {
     }
 
     SB_ADD("PLACES", "", 0, true, false);
-    char user[MAX_PATH];
-    if (GetEnvironmentVariableA("USERPROFILE", user, MAX_PATH) > 0) {
-        char p[MAX_PATH * 2];
+    char user[KRAM_PATH_CAP];
+    DWORD user_len = GetEnvironmentVariableA("USERPROFILE", user, sizeof(user));
+    if (user_len && user_len < sizeof(user)) {
+        char p[KRAM_PATH_CAP];
         snprintf(p, sizeof(p), "%s\\Desktop", user);   SB_ADD("Desktop", p, VICON_DESKTOP, false, false);
         snprintf(p, sizeof(p), "%s\\Documents", user); SB_ADD("Documents", p, VICON_DOCUMENTS, false, false);
         snprintf(p, sizeof(p), "%s\\Downloads", user); SB_ADD("Downloads", p, VICON_DOWNLOADS, false, false);
         SB_ADD("Home", user, VICON_HOME, false, false);
     }
-    char cwd[MAX_PATH];
-    if (GetCurrentDirectoryA(MAX_PATH, cwd) > 0) {
+    char cwd[KRAM_PATH_CAP];
+    DWORD cwd_len = GetCurrentDirectoryA(sizeof(cwd), cwd);
+    if (cwd_len && cwd_len < sizeof(cwd)) {
         SB_ADD("Workspace", cwd, VICON_WORKSPACE, false, false);
     }
 
@@ -532,15 +549,15 @@ static void refresh_listview_ui(main_state_t *st) {
 }
 
 static void update_address_bar(main_state_t *st) {
-    char disp[MAX_PATH * 2 + 128];
+    char disp[KRAM_PATH_CAP * 2 + 8];
     if (st->in_archive) {
         if (st->arc_subdir[0]) snprintf(disp, sizeof(disp), "%s  >  %s", st->arc_path, st->arc_subdir);
         else snprintf(disp, sizeof(disp), "%s", st->arc_path);
     } else {
         snprintf(disp, sizeof(disp), "%s", st->cur_dir);
     }
-    wchar_t wdisp[MAX_PATH * 2 + 128];
-    gui_a2w(disp, wdisp, MAX_PATH * 2 + 128);
+    wchar_t wdisp[KRAM_PATH_CAP * 2 + 8];
+    gui_a2w(disp, wdisp, KRAM_PATH_CAP * 2 + 8);
     SetWindowTextW(st->h_addr, wdisp);
 
     wchar_t wtitle[320], wbase[200];
@@ -559,15 +576,16 @@ static void reload_view(main_state_t *st) {
     if (st->in_archive) {
         view_row_t up = {0};
         up.kind = ROW_PARENT;
-        strcpy(up.name, "..");
+        up.name = "..";
         strcpy(up.type_str, "Up");
-        rows_push(st, &up);
+        if (!rows_push(st, &up)) goto list_error;
 
         size_t plen = strlen(st->arc_subdir);
-        /* Track virtual subdirectories at current arc_subdir level */
-        char seen_dirs[256][128];
-        int n_seen = 0;
-
+        /* Index the directory rows by name without limiting their count. */
+        size_t slots = 1;
+        while (slots < st->listing.n_entries * 2) slots *= 2;
+        size_t *dirs = (size_t *)calloc(slots, sizeof(*dirs));
+        if (!dirs) goto list_error;
         for (size_t i = 0; i < st->listing.n_entries; i++) {
             const kram_list_entry_t *e = &st->listing.entries[i];
             if (e->is_dir) continue;
@@ -578,27 +596,36 @@ static void reload_view(main_state_t *st) {
             const char *sl = strchr(rem, '/');
             if (sl) {
                 size_t dl = (size_t)(sl - rem);
-                if (dl >= 127) dl = 126;
-                char dname[128]; memcpy(dname, rem, dl); dname[dl] = 0;
+                char dname[1024];
+                if (dl >= sizeof(dname)) { free(dirs); goto list_error; }
+                memcpy(dname, rem, dl);
+                dname[dl] = 0;
                 if (!str_icontains(dname, st->filter_text)) continue;
-                bool dup = false;
-                for (int k = 0; k < n_seen; k++) if (_stricmp(seen_dirs[k], dname) == 0) { dup = true; break; }
-                if (!dup && n_seen < 256) {
-                    strcpy(seen_dirs[n_seen++], dname);
+                size_t slot = 0;
+                for (size_t k = 0; k < dl; k++) slot = (slot * 31 + (unsigned char)dname[k]) & (slots - 1);
+                while (dirs[slot] && strcmp(st->rows[dirs[slot]-1].name, dname))
+                    slot = (slot + 1) & (slots - 1);
+                if (!dirs[slot]) {
+                    dirs[slot] = st->n_rows + 1;
                     view_row_t dr = {0};
                     dr.kind = ROW_DIR;
-                    snprintf(dr.name, sizeof(dr.name), "%s", dname);
-                    snprintf(dr.full_path, sizeof(dr.full_path), "%s%s/", st->arc_subdir, dname);
+                    char path[KRAM_PATH_CAP];
+                    dr.name = dname;
+                    dr.full_path = path;
+                    if ((size_t)snprintf(path, sizeof(path), "%s%s/", st->arc_subdir, dname) >= sizeof(path)) {
+                        free(dirs);
+                        goto list_error;
+                    }
                     strcpy(dr.type_str, "Folder");
                     dr.is_archive_entry = true;
-                    rows_push(st, &dr);
+                    if (!rows_push(st, &dr)) { free(dirs); goto list_error; }
                 }
             } else {
                 if (!str_icontains(rem, st->filter_text)) continue;
                 view_row_t fr = {0};
                 fr.kind = is_supported_archive_ext(rem) ? ROW_ARCHIVE : ROW_FILE;
-                snprintf(fr.name, sizeof(fr.name), "%s", rem);
-                snprintf(fr.full_path, sizeof(fr.full_path), "%s", e->path);
+                fr.name = (char *)rem;
+                fr.full_path = e->path;
                 const char *ext = kram_get_ext(rem);
                 if (ext[0]) snprintf(fr.type_str, sizeof(fr.type_str), ".%s", ext);
                 else strcpy(fr.type_str, "File");
@@ -608,43 +635,50 @@ static void reload_view(main_state_t *st) {
                 fr.checksum = e->checksum;
                 fr.has_checksum = true;
                 fr.is_archive_entry = true;
-                rows_push(st, &fr);
+                if (!rows_push(st, &fr)) { free(dirs); goto list_error; }
             }
         }
+        free(dirs);
     } else {
         /* Filesystem view */
         if (strlen(st->cur_dir) > 3) {
             view_row_t up = {0};
             up.kind = ROW_PARENT;
-            strcpy(up.name, "..");
+            up.name = "..";
             strcpy(up.type_str, "Up");
-            rows_push(st, &up);
+            if (!rows_push(st, &up)) goto list_error;
         }
 
-        char pat[MAX_PATH * 2];
+        char pat[KRAM_PATH_CAP];
         size_t dl = strlen(st->cur_dir);
         if (dl > 0 && st->cur_dir[dl - 1] == '\\') snprintf(pat, sizeof(pat), "%s*", st->cur_dir);
         else snprintf(pat, sizeof(pat), "%s\\*", st->cur_dir);
 
-        WIN32_FIND_DATAA fd;
-        HANDLE h = FindFirstFileA(pat, &fd);
+        wchar_t pattern[1024];
+        WIN32_FIND_DATAW fd;
+        HANDLE h = kram_wpath(pat, pattern, 1024) ? FindFirstFileW(pattern, &fd) : INVALID_HANDLE_VALUE;
         if (h != INVALID_HANDLE_VALUE) {
             do {
-                if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-                if (!str_icontains(fd.cFileName, st->filter_text)) continue;
-
+                if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
                 view_row_t r = {0};
-                snprintf(r.name, sizeof(r.name), "%s", fd.cFileName);
-                if (dl > 0 && st->cur_dir[dl - 1] == '\\') snprintf(r.full_path, sizeof(r.full_path), "%s%s", st->cur_dir, fd.cFileName);
-                else snprintf(r.full_path, sizeof(r.full_path), "%s\\%s", st->cur_dir, fd.cFileName);
-
+                char name[1024], full[KRAM_PATH_CAP];
+                r.name = name;
+                r.full_path = full;
+                gui_w2a(fd.cFileName, name, sizeof(name));
+                if (!str_icontains(r.name, st->filter_text)) continue;
+                int used = snprintf(r.full_path, sizeof(full), "%s%s%s", st->cur_dir,
+                                    dl && st->cur_dir[dl-1] == '\\' ? "" : "\\", r.name);
+                if (!r.name[0] || used < 0 || (size_t)used >= sizeof(full)) {
+                    FindClose(h);
+                    goto list_error;
+                }
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     r.kind = ROW_DIR;
                     strcpy(r.type_str, "Folder");
                 } else {
                     r.raw_size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-                    const char *ext = kram_get_ext(fd.cFileName);
-                    if (is_supported_archive_ext(fd.cFileName)) {
+                    const char *ext = kram_get_ext(r.name);
+                    if (is_supported_archive_ext(r.name)) {
                         r.kind = ROW_ARCHIVE;
                         snprintf(r.type_str, sizeof(r.type_str), "%s",
                                  (_stricmp(ext, "kram") == 0 || _stricmp(ext, "krm") == 0) ? "KRAM" :
@@ -656,10 +690,12 @@ static void reload_view(main_state_t *st) {
                         else strcpy(r.type_str, "File");
                     }
                 }
-                rows_push(st, &r);
-            } while (FindNextFileA(h, &fd));
+                if (!rows_push(st, &r)) { FindClose(h); goto list_error; }
+            } while (FindNextFileW(h, &fd));
+            DWORD error = GetLastError();
             FindClose(h);
-        }
+            if (error != ERROR_NO_MORE_FILES) goto list_error;
+        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) goto list_error;
     }
 
     g_sort_col_cmp = st->sort_col;
@@ -671,6 +707,11 @@ static void reload_view(main_state_t *st) {
     refresh_listview_ui(st);
     InvalidateRect(st->hwnd, &st->rc_sidebar, FALSE);
     InvalidateRect(st->hwnd, &st->rc_nav, FALSE);
+    return;
+list_error:
+    rows_clear(st);
+    refresh_listview_ui(st);
+    gui_msgbox(st->hwnd, L"Could not load the full file list.", L"KRAM", MB_ICONERROR);
 }
 
 static void push_history(main_state_t *st) {
@@ -730,7 +771,7 @@ static void nav_up(main_state_t *st) {
             nav_open_dir(st, st->cur_dir, true);
         }
     } else if (strlen(st->cur_dir) > 3) {
-        char par[MAX_PATH * 2];
+        char par[KRAM_PATH_CAP];
         parent_dir_copy(st->cur_dir, par, sizeof(par));
         nav_open_dir(st, par, true);
     }
@@ -777,7 +818,7 @@ static void update_live_preview(main_state_t *st) {
         ok = kram_arc_extract_one(st->arc_path, r->full_path, &st->preview_data);
     } else {
         /* Read first 64 KB directly for instant disk preview */
-        FILE *fp = fopen(r->full_path, "rb");
+        FILE *fp = kram_open_read(r->full_path);
         if (fp) {
             size_t cap = (r->raw_size > 65536) ? 65536 : (size_t)r->raw_size;
             buf_init_cap(&st->preview_data, cap);
@@ -845,6 +886,26 @@ static void update_live_preview(main_state_t *st) {
 /* ============================================================================
  * High-Level Actions (Add, Quick-Pack, Extract, Test, View, Convert, Info)
  * ============================================================================ */
+static const char **collect_dropped_paths(HDROP hdrop, UINT cnt) {
+    const char **paths = cnt ? (const char **)calloc(cnt, sizeof(*paths)) : NULL;
+    UINT got = 0;
+    while (paths && got < cnt) {
+        wchar_t wf[1024];
+        UINT need = DragQueryFileW(hdrop, got, NULL, 0);
+        if (!need || need >= 1024 || DragQueryFileW(hdrop, got, wf, 1024) != need) break;
+        char path[KRAM_PATH_CAP];
+        gui_w2a(wf, path, sizeof(path));
+        if (!path[0] || !(paths[got] = _strdup(path))) break;
+        got++;
+    }
+    if (got != cnt) {
+        for (UINT i = 0; i < got; i++) free((void *)paths[i]);
+        free(paths);
+        return NULL;
+    }
+    return paths;
+}
+
 static size_t collect_selected_disk_paths(main_state_t *st, const char **out_paths, size_t max_out) {
     if (st->in_archive) return 0;
     size_t n = 0;
@@ -870,8 +931,14 @@ static bool get_active_archive_path(main_state_t *st, char *out, size_t cap) {
     return false;
 }
 
-static void action_pack_paths(HWND owner, const char **paths, size_t n_paths, kram_arc_fmt_t default_fmt, bool quick) {
-    if (n_paths == 0) return;
+static bool action_pack_paths(HWND owner, const char **paths, size_t n_paths, kram_arc_fmt_t default_fmt, bool quick) {
+    if (n_paths == 0) return false;
+    for (size_t i = 0; i < n_paths; i++) {
+        if (!paths[i] || !paths[i][0] || strlen(paths[i]) >= KRAM_PATH_CAP - 16) {
+            gui_msgbox(owner, L"Could not read every selected path. No archive was created.", L"KRAM", MB_ICONERROR);
+            return false;
+        }
+    }
     gui_pack_cfg_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.fmt = (default_fmt == ARC_FMT_AUTO) ? ARC_FMT_KRM : default_fmt;
@@ -883,31 +950,40 @@ static void action_pack_paths(HWND owner, const char **paths, size_t n_paths, kr
     const char *ext = (cfg.fmt == ARC_FMT_ZIP) ? ".zip" :
                       (cfg.fmt == ARC_FMT_RAR) ? ".rar" :
                       (cfg.fmt == ARC_FMT_ARJ) ? ".arj" : gui_kram_ext_a();
+    int out_len;
     if (n_paths == 1) {
-        char base[MAX_PATH * 2];
+        char base[KRAM_PATH_CAP];
         snprintf(base, sizeof(base), "%s", paths[0]);
         size_t l = strlen(base);
         while (l > 0 && (base[l - 1] == '\\' || base[l - 1] == '/')) base[--l] = 0;
         DWORD attr = GetFileAttributesA(base);
         if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
-            char stem[MAX_PATH * 2];
+            char stem[KRAM_PATH_CAP];
             strip_ext_copy(base, stem, sizeof(stem));
-            snprintf(cfg.out_path, sizeof(cfg.out_path), "%s%s", stem, ext);
+            out_len = snprintf(cfg.out_path, sizeof(cfg.out_path), "%s%s", stem, ext);
         } else {
-            snprintf(cfg.out_path, sizeof(cfg.out_path), "%s%s", base, ext);
+            out_len = snprintf(cfg.out_path, sizeof(cfg.out_path), "%s%s", base, ext);
         }
     } else {
-        char par[MAX_PATH * 2];
+        char par[KRAM_PATH_CAP];
         parent_dir_copy(paths[0], par, sizeof(par));
         const char *pbase = kram_get_basename(par);
         if (pbase[0] && pbase[1] != ':') {
-            snprintf(cfg.out_path, sizeof(cfg.out_path), "%s\\%s%s", par, pbase, ext);
+            out_len = snprintf(cfg.out_path, sizeof(cfg.out_path), "%s\\%s%s", par, pbase, ext);
         } else {
-            snprintf(cfg.out_path, sizeof(cfg.out_path), "%s\\archive%s", par, ext);
+            out_len = snprintf(cfg.out_path, sizeof(cfg.out_path), "%s\\archive%s", par, ext);
         }
     }
 
-    if (!quick && !gui_show_pack_dialog(owner, paths, n_paths, &cfg)) return;
+    if (out_len < 0 || (size_t)out_len >= sizeof(cfg.out_path)) {
+        gui_msgbox(owner, L"The archive path is too long.", L"KRAM", MB_ICONERROR);
+        return false;
+    }
+    if (quick && GetFileAttributesA(cfg.out_path) != INVALID_FILE_ATTRIBUTES) {
+        gui_msgbox(owner, L"That archive already exists. Choose a new file name.", L"KRAM", MB_ICONINFORMATION);
+        quick = false;
+    }
+    if (!quick && !gui_show_pack_dialog(owner, paths, n_paths, &cfg)) return false;
 
     gui_op_task_t task;
     memset(&task, 0, sizeof(task));
@@ -921,12 +997,12 @@ static void action_pack_paths(HWND owner, const char **paths, size_t n_paths, kr
     task.nopts.use_fp8 = cfg.neural_fp8;
     task.nopts.chunk_len = cfg.neural_ctx;
     task.nopts.top_k = 512;
-    gui_run_progress_dialog(owner, &task);
+    return gui_run_progress_dialog(owner, &task);
 }
 
-static void action_extract_archive_to(HWND owner, const char *arc_path, int mode_kind /* 0=dialog, 1=here, 2=subfolder */,
+static bool action_extract_archive_to(HWND owner, const char *arc_path, int mode_kind /* 0=dialog, 1=here, 2=subfolder */,
                                       const char *dest_dir_override) {
-    char par[MAX_PATH * 2];
+    char par[KRAM_PATH_CAP];
     if (dest_dir_override && dest_dir_override[0]) {
         snprintf(par, sizeof(par), "%s", dest_dir_override);
         size_t l = strlen(par);
@@ -941,16 +1017,17 @@ static void action_extract_archive_to(HWND owner, const char *arc_path, int mode
     cfg.create_subfolder = (mode_kind != 1);
     cfg.open_after = (mode_kind == 0);
 
-    if (mode_kind == 0 && !gui_show_extract_dialog(owner, arc_path, &cfg)) return;
+    if (mode_kind == 0 && !gui_show_extract_dialog(owner, arc_path, &cfg)) return false;
 
     gui_op_task_t task;
     memset(&task, 0, sizeof(task));
     task.kind = OP_UNPACK;
     snprintf(task.archive_path, sizeof(task.archive_path), "%s", arc_path);
     if (cfg.create_subfolder) {
-        char base_stem[260];
+        char base_stem[1024];
         strip_ext_copy(kram_get_basename(arc_path), base_stem, sizeof(base_stem));
         size_t dl = strlen(cfg.out_dir);
+        if (dl + strlen(base_stem) + 2 > sizeof(task.out_path)) return false;
         if (dl > 0 && (cfg.out_dir[dl - 1] == '\\' || cfg.out_dir[dl - 1] == '/')) {
             snprintf(task.out_path, sizeof(task.out_path), "%s%s", cfg.out_dir, base_stem);
         } else {
@@ -961,23 +1038,23 @@ static void action_extract_archive_to(HWND owner, const char *arc_path, int mode
     }
     task.open_dest_after = cfg.open_after;
     task.auto_close_on_ok = (owner == NULL && !g_show_extract_complete);
-    gui_run_progress_dialog(owner, &task);
+    return gui_run_progress_dialog(owner, &task);
 }
 
 static void action_extract_archive(HWND owner, const char *arc_path, int mode_kind /* 0=dialog, 1=here, 2=subfolder */) {
     action_extract_archive_to(owner, arc_path, mode_kind, NULL);
 }
 
-static void action_verify_archive(HWND owner, const char *arc_path) {
+static bool action_verify_archive(HWND owner, const char *arc_path) {
     gui_op_task_t task;
     memset(&task, 0, sizeof(task));
     task.kind = OP_VERIFY;
     snprintf(task.archive_path, sizeof(task.archive_path), "%s", arc_path);
-    gui_run_progress_dialog(owner, &task);
+    return gui_run_progress_dialog(owner, &task);
 }
 
-static void action_convert_archive(HWND owner, const char *arc_path, bool quick_krm) {
-    char stem[MAX_PATH * 2];
+static bool action_convert_archive(HWND owner, const char *arc_path, bool quick_krm) {
+    char stem[KRAM_PATH_CAP];
     strip_ext_copy(arc_path, stem, sizeof(stem));
     gui_convert_cfg_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -988,7 +1065,11 @@ static void action_convert_archive(HWND owner, const char *arc_path, bool quick_
     if (_stricmp(cfg.out_path, arc_path) == 0) {
         snprintf(cfg.out_path, sizeof(cfg.out_path), "%s_converted%s", stem, kext);
     }
-    if (!quick_krm && !gui_show_convert_dialog(owner, arc_path, &cfg)) return;
+    if (quick_krm && GetFileAttributesA(cfg.out_path) != INVALID_FILE_ATTRIBUTES) {
+        gui_msgbox(owner, L"That archive already exists. Choose a new file name.", L"KRAM", MB_ICONINFORMATION);
+        quick_krm = false;
+    }
+    if (!quick_krm && !gui_show_convert_dialog(owner, arc_path, &cfg)) return false;
 
     gui_op_task_t task;
     memset(&task, 0, sizeof(task));
@@ -1001,7 +1082,7 @@ static void action_convert_archive(HWND owner, const char *arc_path, bool quick_
     task.nopts.use_fp8 = 1;
     task.nopts.chunk_len = 512;
     task.nopts.top_k = 512;
-    gui_run_progress_dialog(owner, &task);
+    return gui_run_progress_dialog(owner, &task);
 }
 
 static void action_quick_view_selected(main_state_t *st) {
@@ -1010,6 +1091,10 @@ static void action_quick_view_selected(main_state_t *st) {
     const view_row_t *r = &st->rows[sel];
     if (r->kind == ROW_DIR || r->kind == ROW_PARENT) return;
 
+    if (r->raw_size > 256u * 1024 * 1024) {
+        gui_msgbox(st->hwnd, L"Files over 256 MB are too large for preview.", L"KRAM", MB_ICONINFORMATION);
+        return;
+    }
     kram_buf_t data;
     buf_init(&data);
     bool ok = r->is_archive_entry ?
@@ -1092,7 +1177,7 @@ static LRESULT CALLBACK addr_sub_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_KEYDOWN && wp == VK_RETURN && st) {
         wchar_t wt[MAX_PATH * 2];
         GetWindowTextW(hwnd, wt, MAX_PATH * 2);
-        char path[MAX_PATH * 2];
+        char path[KRAM_PATH_CAP];
         gui_w2a(wt, path, sizeof(path));
         /* Strip virtual " > " suffix if present */
         char *gt = strstr(path, "  >  ");
@@ -1863,7 +1948,7 @@ static void show_menubar_popup(main_state_t *st, int tab_idx) {
 static void show_list_context_menu(main_state_t *st, POINT screen_pt) {
     HMENU m = CreatePopupMenu();
     menu_icon_pool_t pool = {0};
-    char arc_path[MAX_PATH * 2];
+    char arc_path[KRAM_PATH_CAP];
     bool has_arc = get_active_archive_path(st, arc_path, sizeof(arc_path));
     int sel = ListView_GetNextItem(st->h_list, -1, LVNI_SELECTED);
 
@@ -1948,7 +2033,7 @@ static void handle_command(main_state_t *st, int id) {
             ofn.nMaxFile = MAX_PATH * 2;
             ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
             if (GetOpenFileNameW(&ofn)) {
-                char p[MAX_PATH * 2]; gui_w2a(fbuf, p, sizeof(p));
+                char p[KRAM_PATH_CAP]; gui_w2a(fbuf, p, sizeof(p));
                 nav_open_archive(st, p, true);
             }
             break;
@@ -1958,10 +2043,16 @@ static void handle_command(main_state_t *st, int id) {
         case IDM_QUICK_ZIP:
         case IDM_QUICK_RAR:
         case IDM_QUICK_ARJ: {
-            const char *paths[256];
-            size_t n = collect_selected_disk_paths(st, paths, 256);
+            size_t selected = ListView_GetSelectedCount(st->h_list);
+            const char **paths = (const char **)calloc(selected ? selected : 1, sizeof(*paths));
+            if (!paths) {
+                gui_msgbox(st->hwnd, L"Not enough memory to collect the selection.", L"KRAM", MB_ICONERROR);
+                break;
+            }
+            size_t n = collect_selected_disk_paths(st, paths, selected);
             if (n == 0) {
                 if (st->in_archive) {
+                    free(paths);
                     gui_msgbox(st->hwnd, L"Navigate to a disk folder (or drop files here) to create a new archive.", L"KRAM", MB_ICONINFORMATION);
                     break;
                 }
@@ -1972,13 +2063,14 @@ static void handle_command(main_state_t *st, int id) {
                                   (id == IDM_QUICK_RAR) ? ARC_FMT_RAR :
                                   (id == IDM_QUICK_ARJ) ? ARC_FMT_ARJ : ARC_FMT_KRM;
             action_pack_paths(st->hwnd, paths, n, dfmt, id != IDM_ADD_ARCHIVE);
+            free(paths);
             reload_view(st);
             break;
         }
         case IDM_EXTRACT_TO:
         case IDM_EXTRACT_HERE:
         case IDM_EXTRACT_SUB: {
-            char arc[MAX_PATH * 2];
+            char arc[KRAM_PATH_CAP];
             if (!get_active_archive_path(st, arc, sizeof(arc))) {
                 gui_msgbox(st->hwnd, L"Open or select a .kram, .krm, .zip, .rar, or .arj archive first.", L"KRAM", MB_ICONINFORMATION);
                 break;
@@ -1989,7 +2081,7 @@ static void handle_command(main_state_t *st, int id) {
             break;
         }
         case IDM_TEST_ARCHIVE: {
-            char arc[MAX_PATH * 2];
+            char arc[KRAM_PATH_CAP];
             if (!get_active_archive_path(st, arc, sizeof(arc))) {
                 gui_msgbox(st->hwnd, L"Open or select an archive to verify.", L"KRAM", MB_ICONINFORMATION);
                 break;
@@ -2001,7 +2093,7 @@ static void handle_command(main_state_t *st, int id) {
             action_quick_view_selected(st);
             break;
         case IDM_CONVERT_ARC: {
-            char arc[MAX_PATH * 2];
+            char arc[KRAM_PATH_CAP];
             if (!get_active_archive_path(st, arc, sizeof(arc))) {
                 gui_msgbox(st->hwnd, L"Open or select an archive to convert.", L"KRAM", MB_ICONINFORMATION);
                 break;
@@ -2011,7 +2103,7 @@ static void handle_command(main_state_t *st, int id) {
             break;
         }
         case IDM_ARCHIVE_INFO: {
-            char arc[MAX_PATH * 2];
+            char arc[KRAM_PATH_CAP];
             if (!get_active_archive_path(st, arc, sizeof(arc))) {
                 gui_msgbox(st->hwnd, L"Open or select an archive to inspect.", L"KRAM", MB_ICONINFORMATION);
                 break;
@@ -2102,8 +2194,9 @@ static void handle_command(main_state_t *st, int id) {
             nav_up(st);
             break;
         case IDM_NAV_HOME: {
-            char user[MAX_PATH];
-            if (GetEnvironmentVariableA("USERPROFILE", user, MAX_PATH) > 0) nav_open_dir(st, user, true);
+            char user[KRAM_PATH_CAP];
+            DWORD user_len = GetEnvironmentVariableA("USERPROFILE", user, sizeof(user));
+            if (user_len && user_len < sizeof(user)) nav_open_dir(st, user, true);
             break;
         }
     }
@@ -2485,34 +2578,18 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_DROPFILES: {
             HDROP hdrop = (HDROP)wp;
             UINT cnt = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
-            if (cnt == 1) {
-                wchar_t wf[MAX_PATH * 2];
-                DragQueryFileW(hdrop, 0, wf, MAX_PATH * 2);
-                char p[MAX_PATH * 2]; gui_w2a(wf, p, sizeof(p));
-                DWORD attr = GetFileAttributesA(p);
-                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY) && is_supported_archive_ext(p)) {
-                    nav_open_archive(st, p, true);
-                } else {
-                    const char *arr[1] = { p };
-                    action_pack_paths(hwnd, arr, 1, ARC_FMT_KRM, false);
-                    if (!st->in_archive) reload_view(st);
-                }
-            } else if (cnt > 1) {
-                UINT n = (cnt > 256) ? 256 : cnt;
-                char **bufs = (char **)calloc(n, sizeof(char *));
-                const char **arr = (const char **)calloc(n, sizeof(const char *));
-                for (UINT i = 0; i < n; i++) {
-                    wchar_t wf[MAX_PATH * 2];
-                    DragQueryFileW(hdrop, i, wf, MAX_PATH * 2);
-                    bufs[i] = (char *)malloc(MAX_PATH * 2);
-                    gui_w2a(wf, bufs[i], MAX_PATH * 2);
-                    arr[i] = bufs[i];
-                }
-                action_pack_paths(hwnd, arr, n, ARC_FMT_KRM, false);
-                for (UINT i = 0; i < n; i++) free(bufs[i]);
-                free(bufs); free(arr);
+            const char **paths = collect_dropped_paths(hdrop, cnt);
+            if (cnt && !paths) {
+                gui_msgbox(hwnd, L"Could not read every dropped path. No archive was created.", L"KRAM", MB_ICONERROR);
+            } else if (cnt == 1 && is_supported_archive_ext(paths[0]) &&
+                       !(GetFileAttributesA(paths[0]) & FILE_ATTRIBUTE_DIRECTORY)) {
+                nav_open_archive(st, paths[0], true);
+            } else if (cnt) {
+                action_pack_paths(hwnd, paths, cnt, ARC_FMT_KRM, false);
                 if (!st->in_archive) reload_view(st);
             }
+            if (paths) for (UINT i = 0; i < cnt; i++) free((void *)paths[i]);
+            free(paths);
             DragFinish(hdrop);
             return 0;
         }
@@ -2688,42 +2765,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
             }
             LocalFree(wargv); gui_theme_shutdown(); CoUninitialize(); return ok ? 0 : 1;
         }
-        if (_stricmp(cmd, "--pack-dialog") == 0 && argc >= 3) {
-            int n = argc - 2;
-            char **paths = (char **)calloc((size_t)n, sizeof(char *));
-            const char **cpaths = (const char **)calloc((size_t)n, sizeof(const char *));
-            for (int i = 0; i < n; i++) {
-                paths[i] = (char *)malloc(MAX_PATH * 2);
-                gui_w2a(wargv[i + 2], paths[i], MAX_PATH * 2);
-                cpaths[i] = paths[i];
+        bool quick = _stricmp(cmd, "--quick-pack") == 0;
+        if ((quick && argc >= 4) || (!quick && !_stricmp(cmd, "--pack-dialog") && argc >= 3)) {
+            int first = quick ? 3 : 2;
+            int n = argc - first;
+            char fmt[32] = "kram";
+            if (quick) gui_w2a(wargv[2], fmt, sizeof(fmt));
+            const char **paths = (const char **)calloc((size_t)n, sizeof(*paths));
+            if (paths) {
+                for (int i = 0; i < n; i++) {
+                    char p[KRAM_PATH_CAP];
+                    gui_w2a(wargv[first + i], p, sizeof(p));
+                    paths[i] = _strdup(p);
+                }
             }
-            action_pack_paths(NULL, cpaths, (size_t)n, ARC_FMT_KRM, false);
-            for (int i = 0; i < n; i++) free(paths[i]);
-            free(paths); free(cpaths);
-            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return 0;
-        }
-        if (_stricmp(cmd, "--quick-pack") == 0 && argc >= 4) {
-            char fmt_s[32];
-            gui_w2a(wargv[2], fmt_s, sizeof(fmt_s));
-            int n = argc - 3;
-            char **paths = (char **)calloc((size_t)n, sizeof(char *));
-            const char **cpaths = (const char **)calloc((size_t)n, sizeof(const char *));
-            for (int i = 0; i < n; i++) {
-                paths[i] = (char *)malloc(MAX_PATH * 2);
-                gui_w2a(wargv[i + 3], paths[i], MAX_PATH * 2);
-                cpaths[i] = paths[i];
-            }
-            action_pack_paths(NULL, cpaths, (size_t)n, arc_fmt_parse(fmt_s), true);
-            for (int i = 0; i < n; i++) free(paths[i]);
-            free(paths); free(cpaths);
-            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return 0;
+            bool ok = paths && action_pack_paths(NULL, paths, (size_t)n, arc_fmt_parse(fmt), quick);
+            if (paths) for (int i = 0; i < n; i++) free((void *)paths[i]);
+            free(paths);
+            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return ok ? 0 : 1;
         }
         if ((_stricmp(cmd, "--extract-dialog") == 0 ||
              _stricmp(cmd, "--extract-here") == 0 ||
              _stricmp(cmd, "--extract-folder") == 0) && argc >= 3) {
             int mode_kind = (_stricmp(cmd, "--extract-dialog") == 0) ? 0 :
                             (_stricmp(cmd, "--extract-here") == 0) ? 1 : 2;
-            char dest_dir[MAX_PATH * 2] = {0};
+            char dest_dir[KRAM_PATH_CAP] = {0};
             int first_arc = 2;
             if (argc >= 5 && _wcsicmp(wargv[2], L"--dest") == 0) {
                 gui_w2a(wargv[3], dest_dir, sizeof(dest_dir));
@@ -2731,22 +2797,23 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
             }
             int last_arc = (mode_kind == 0) ? (first_arc + 1) : argc;
             if (last_arc > argc) last_arc = argc;
-            for (int i = first_arc; i < last_arc; i++) {
-                char arc[MAX_PATH * 2];
+            bool ok = first_arc != 4 || dest_dir[0];
+            for (int i = first_arc; ok && i < last_arc; i++) {
+                char arc[KRAM_PATH_CAP];
                 gui_w2a(wargv[i], arc, sizeof(arc));
-                action_extract_archive_to(NULL, arc, mode_kind, dest_dir[0] ? dest_dir : NULL);
+                ok = arc[0] && action_extract_archive_to(NULL, arc, mode_kind, dest_dir[0] ? dest_dir : NULL);
             }
-            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return 0;
+            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return ok ? 0 : 1;
         }
         if (_stricmp(cmd, "--verify") == 0 && argc >= 3) {
-            char arc[MAX_PATH * 2]; gui_w2a(wargv[2], arc, sizeof(arc));
-            action_verify_archive(NULL, arc);
-            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return 0;
+            char arc[KRAM_PATH_CAP]; gui_w2a(wargv[2], arc, sizeof(arc));
+            bool ok = arc[0] && action_verify_archive(NULL, arc);
+            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return ok ? 0 : 1;
         }
         if (_stricmp(cmd, "--convert-krm") == 0 && argc >= 3) {
-            char arc[MAX_PATH * 2]; gui_w2a(wargv[2], arc, sizeof(arc));
-            action_convert_archive(NULL, arc, true);
-            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return 0;
+            char arc[KRAM_PATH_CAP]; gui_w2a(wargv[2], arc, sizeof(arc));
+            bool ok = arc[0] && action_convert_archive(NULL, arc, true);
+            LocalFree(wargv); kram_neural_shutdown(); gui_theme_shutdown(); CoUninitialize(); return ok ? 0 : 1;
         }
     }
 
@@ -2761,7 +2828,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
     wc.lpszClassName = L"KramMainWindow";
     RegisterClassExW(&wc);
 
-    main_state_t state;
+    static main_state_t state;
     memset(&state, 0, sizeof(state));
     g_main = &state;
 
@@ -2780,7 +2847,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
                                 NULL, NULL, hInstance, NULL);
 
     /* Initial location: argument archive/folder, or current directory */
-    char init_path[MAX_PATH * 2] = {0};
+    char init_path[KRAM_PATH_CAP] = {0};
     if (argc >= 2) gui_w2a(wargv[1], init_path, sizeof(init_path));
     if (wargv) LocalFree(wargv);
 
@@ -2791,12 +2858,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
         } else if (is_supported_archive_ext(init_path)) {
             nav_open_archive(&state, init_path, false);
         } else {
-            char par[MAX_PATH * 2]; parent_dir_copy(init_path, par, sizeof(par));
+            char par[KRAM_PATH_CAP]; parent_dir_copy(init_path, par, sizeof(par));
             nav_open_dir(&state, par, false);
         }
     } else {
-        char cwd[MAX_PATH];
-        if (GetCurrentDirectoryA(MAX_PATH, cwd) > 0) nav_open_dir(&state, cwd, false);
+        char cwd[KRAM_PATH_CAP];
+        DWORD cwd_len = GetCurrentDirectoryA(sizeof(cwd), cwd);
+        if (cwd_len && cwd_len < sizeof(cwd)) nav_open_dir(&state, cwd, false);
         else nav_open_dir(&state, "C:\\", false);
     }
 
@@ -2811,6 +2879,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
     }
 
     buf_free(&state.preview_data);
+    rows_clear(&state);
     free(state.rows);
     kram_arc_listing_free(&state.listing);
     kram_neural_shutdown();

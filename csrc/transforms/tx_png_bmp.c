@@ -232,6 +232,7 @@ bool tx_png_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     uint32_t w = rd_u32le(meta + 0);
     uint32_t h = rd_u32le(meta + 4);
     int bpp = meta[8];
+    if (!w || !h || bpp < 1 || bpp > 4 || (uint64_t)w * h > SIZE_MAX / bpp) return false;
     uint8_t zhdr[2] = { meta[9], meta[10] };
     uint8_t ztrl[4]; memcpy(ztrl, meta + 11, 4);
     size_t mpos = 15;
@@ -305,7 +306,7 @@ bool tx_png_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
         uint64_t clen = 0;
         if (!buf_read_uvarint(meta, mlen, &mpos, &clen)) { buf_free(&idat_cat); return false; }
         if (is_idat) {
-            if (ipos + clen > idat_cat.len || spos + 4 > slen) { buf_free(&idat_cat); return false; }
+            if (clen > idat_cat.len - ipos || spos + 4 > slen) { buf_free(&idat_cat); return false; }
             uint8_t hdr[8];
             wr_u32be(hdr, (uint32_t)clen);
             memcpy(hdr + 4, "IDAT", 4);
@@ -315,13 +316,14 @@ bool tx_png_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
             ipos += (size_t)clen;
             spos += 4;
         } else {
-            if (spos + clen > slen) { buf_free(&idat_cat); return false; }
+            if (clen > slen - spos) { buf_free(&idat_cat); return false; }
             buf_append(out, skel + spos, (size_t)clen);
             spos += (size_t)clen;
         }
     }
+    bool complete = mpos == mlen && spos == slen && ipos == idat_cat.len;
     buf_free(&idat_cat);
-    return (spos == slen && ipos == idat_cat.len);
+    return complete;
 }
 
 /* ============================================================================
@@ -401,6 +403,8 @@ bool tx_bmp_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     uint32_t w = rd_u32le(meta + 0);
     uint32_t h = rd_u32le(meta + 4);
     int bpp = meta[8];
+    if (!w || !h || bpp < 1 || bpp > 4 || (uint64_t)w * h > SIZE_MAX / bpp) return false;
+    if (bpp < 3) return false;
     uint32_t data_off = rd_u32le(meta + 9);
     size_t mpos = 13;
     uint64_t tail_len = 0;
@@ -411,7 +415,7 @@ bool tx_bmp_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     size_t row_stride = (row_bytes + 3) & ~(size_t)3;
     size_t pad_bytes = row_stride - row_bytes;
     if (streams[1].len != npix * bpp) return false;
-    if (streams[0].len != (size_t)data_off + (size_t)h * pad_bytes + (size_t)tail_len) return false;
+    if (tail_len > streams[0].len || streams[0].len != (size_t)data_off + (size_t)h * pad_bytes + (size_t)tail_len) return false;
 
     uint8_t *ch_planes[4] = {0};
     for (int ch = 0; ch < bpp; ch++) {

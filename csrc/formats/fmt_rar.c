@@ -310,6 +310,7 @@ static bool rar5_decompress(rar5_dec_state_t *st, const uint8_t *src, size_t src
     if (!solid || st->win == NULL || st->win_size < dict_size) {
         rar5_dec_reset(st, dict_size);
     }
+    if (!st->win) return false;
     buf_reserve(out, unp_size);
     size_t win_mask = st->win_size - 1; /* dict_size is power of 2 */
 
@@ -806,7 +807,8 @@ static void par_rar5_compress(size_t i, void *arg) {
 
     kram_buf_t raw;
     buf_init(&raw);
-    if (!kram_read_file(ctx->list->items[i].full_path, &raw)) {
+    if (!kram_read_file(ctx->list->items[i].full_path, &raw) ||
+        raw.len != ctx->list->items[i].size) {
         w->ok = false;
         buf_free(&raw);
         return;
@@ -918,22 +920,23 @@ bool rar_arc_pack_list(const kram_in_list_t *fl_in, const char *output_path, kra
     uint8_t end_body[3] = { 5, 0, 0 };
     rar5_append_block(&out, end_body, sizeof(end_body));
 
-    bool wrote = kram_write_file_prog(output_path, out.data, out.len, 0.95, 0.05, "Writing RAR5 archive...");
+    size_t archive_size = out.len;
+    bool wrote = kram_write_archive(output_path, &out, fl.count, total_raw);
     double elapsed = kram_now_sec() - t0;
 
     if (stats) {
         stats->file_count = fl.count;
         stats->total_raw_bytes = total_raw;
-        stats->archive_bytes = out.len;
+        stats->archive_bytes = archive_size;
         stats->dedup_saved_bytes = 0;
         stats->elapsed_sec = elapsed;
     }
     if (wrote) kram_progress_report(1.0, "Done");
     if (!quiet && wrote) {
         double mb = (double)total_raw / 1048576.0;
-        double ratio = total_raw ? (100.0 * (double)out.len / (double)total_raw) : 0.0;
+        double ratio = total_raw ? (100.0 * (double)archive_size / (double)total_raw) : 0.0;
         printf("Packed RAR5 %zu files (%.2f MB -> %.2f MB, %.2f%%) in %.2fs (%.1f MB/s) -> %s\n",
-               fl.count, mb, (double)out.len / 1048576.0, ratio,
+               fl.count, mb, (double)archive_size / 1048576.0, ratio,
                elapsed, elapsed > 0 ? mb / elapsed : 0.0, output_path);
     }
 
@@ -1057,6 +1060,7 @@ static bool rar4_decompress_v29(rar4_dec_state_t *st, const uint8_t *src, size_t
     }
 
     if (!solid || !st->win) rar4_dec_reset(st);
+    if (!st->win) return false;
     buf_reserve(out, unp_size);
     const size_t win_mask = 0x3FFFFFu;
 
@@ -1181,6 +1185,7 @@ static bool rar_parse_v5(const uint8_t *data, size_t len, size_t sig_pos,
     rar_entry_t *entries = NULL;
     size_t n = 0, cap = 0;
 
+    bool main_seen = false, complete = false;
     while (pos + 6 <= len) {
         uint32_t head_crc = rd_u32le(data + pos);
         pos += 4;
@@ -1188,7 +1193,7 @@ static bool rar_parse_v5(const uint8_t *data, size_t len, size_t sig_pos,
         uint64_t head_size = 0;
         if (!buf_read_uvarint(data, len, &pos, &head_size)) goto fail;
         size_t body_start = pos;
-        if (body_start + head_size > len) goto fail;
+        if (head_size > len - body_start) goto fail;
 
         uint32_t actual_crc = kram_crc32(data + crc_start, (body_start - crc_start) + (size_t)head_size);
         if (actual_crc != head_crc) {
@@ -1204,13 +1209,22 @@ static bool rar_parse_v5(const uint8_t *data, size_t len, size_t sig_pos,
         if ((hflags & 0x0002) && !buf_read_uvarint(data, bend, &bp, &data_sz)) goto fail;
 
         size_t data_off = bend;
-        if (data_off + data_sz > len) goto fail;
+        if (data_sz > len - data_off || extra_sz > bend - bp || (hflags & 0x18)) goto fail;
+        if (!main_seen && htype != 1) goto fail;
+        if (htype == 1) {
+            uint64_t flags;
+            if (main_seen || !buf_read_uvarint(data, bend, &bp, &flags) || (flags & 1)) goto fail;
+            main_seen = true;
+        }
 
         if (htype == 4) {
             fprintf(stderr, "Error: encrypted RAR5 archive header unsupported\n");
             goto fail;
         } else if (htype == 5) {
-            break; /* End of archive */
+            uint64_t flags;
+            if (data_sz || !buf_read_uvarint(data, bend, &bp, &flags) || (flags & 1)) goto fail;
+            complete = true;
+            break;
         } else if (htype == 2) {
             uint64_t fflags = 0, unp_sz = 0, attr = 0, cinfo = 0, hos = 0, nlen = 0;
             if (!buf_read_uvarint(data, bend, &bp, &fflags)) goto fail;
@@ -1221,12 +1235,20 @@ static bool rar_parse_v5(const uint8_t *data, size_t len, size_t sig_pos,
             if (fflags & 0x0004) { if (bp + 4 > bend) goto fail; fcrc = rd_u32le(data + bp); bp += 4; }
             if (!buf_read_uvarint(data, bend, &bp, &cinfo)) goto fail;
             if (!buf_read_uvarint(data, bend, &bp, &hos)) goto fail;
-            if (!buf_read_uvarint(data, bend, &bp, &nlen) || bp + nlen > bend) goto fail;
+            if (!buf_read_uvarint(data, bend, &bp, &nlen) || !nlen || nlen > bend - bp ||
+                extra_sz > bend - bp - nlen || memchr(data + bp, 0, (size_t)nlen)) goto fail;
 
-            if (n == cap) { cap = cap ? cap * 2 : 32; entries = (rar_entry_t *)realloc(entries, cap * sizeof(rar_entry_t)); }
+            if (n >= KRAM_MAX_FILES) goto fail;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 32;
+                rar_entry_t *more = (rar_entry_t *)realloc(entries, cap * sizeof(*more));
+                if (!more) goto fail;
+                entries = more;
+            }
             rar_entry_t *e = &entries[n++];
             memset(e, 0, sizeof(*e));
             e->name = (char *)malloc((size_t)nlen + 1);
+            if (!e->name) goto fail;
             memcpy(e->name, data + bp, (size_t)nlen);
             e->name[nlen] = '\0';
             for (size_t k = 0; k < (size_t)nlen; k++) if (e->name[k] == '\\') e->name[k] = '/';
@@ -1246,7 +1268,7 @@ static bool rar_parse_v5(const uint8_t *data, size_t len, size_t sig_pos,
                 size_t ep = bend - (size_t)extra_sz;
                 while (ep < bend) {
                     uint64_t rsz = 0, rtype = 0;
-                    if (!buf_read_uvarint(data, bend, &ep, &rsz) || ep + rsz > bend) break;
+                    if (!buf_read_uvarint(data, bend, &ep, &rsz) || !rsz || rsz > bend - ep) goto fail;
                     size_t rnext = ep + (size_t)rsz;
                     if (buf_read_uvarint(data, rnext, &ep, &rtype) && rtype == 0x01) e->is_encrypted = true;
                     ep = rnext;
@@ -1257,6 +1279,7 @@ static bool rar_parse_v5(const uint8_t *data, size_t len, size_t sig_pos,
         pos = data_off + (size_t)data_sz;
     }
 
+    if (!main_seen || !complete) goto fail;
     *out_entries = entries;
     *out_count = n;
     return true;
@@ -1273,6 +1296,7 @@ static bool rar_parse_v4(const uint8_t *data, size_t len, size_t sig_pos,
     rar_entry_t *entries = NULL;
     size_t n = 0, cap = 0;
 
+    bool main_seen = false, complete = false;
     while (pos + 7 <= len) {
         uint16_t hcrc   = rd_u16le(data + pos);
         uint8_t  htype  = data[pos + 2];
@@ -1289,9 +1313,18 @@ static bool rar_parse_v4(const uint8_t *data, size_t len, size_t sig_pos,
             add_sz = rd_u32le(data + pos + 7);
         }
 
-        if (htype == 0x7B) break; /* End of archive */
+        if (!main_seen && htype != 0x73) goto fail;
+        if (htype == 0x73) {
+            if (main_seen || hsize < 13 || (hflags & 1)) goto fail;
+            main_seen = true;
+        }
+        if (htype == 0x7B) {
+            if (add_sz || (hflags & 1)) goto fail;
+            complete = true;
+            break;
+        }
         if (htype == 0x74) {
-            if (hsize < 32) goto fail;
+            if (hsize < 32 || (hflags & 3)) goto fail;
             uint64_t pack_sz = rd_u32le(data + pos + 7);
             uint64_t unp_sz  = rd_u32le(data + pos + 11);
             uint32_t fcrc    = rd_u32le(data + pos + 16);
@@ -1305,17 +1338,24 @@ static bool rar_parse_v4(const uint8_t *data, size_t len, size_t sig_pos,
                 unp_sz  |= (uint64_t)rd_u32le(data + np + 4) << 32;
                 np += 8;
             }
-            if (np + nlen > pos + hsize) goto fail;
+            if (!nlen || np + nlen > pos + hsize) goto fail;
             add_sz = pack_sz;
 
             /* Find actual ASCII/UTF-8 name length (before NUL if LHD_UNICODE 0x0200) */
             size_t real_nlen = 0;
             while (real_nlen < nlen && data[np + real_nlen] != 0) real_nlen++;
 
-            if (n == cap) { cap = cap ? cap * 2 : 32; entries = (rar_entry_t *)realloc(entries, cap * sizeof(rar_entry_t)); }
+            if (n >= KRAM_MAX_FILES) goto fail;
+            if (n == cap) {
+                cap = cap ? cap * 2 : 32;
+                rar_entry_t *more = (rar_entry_t *)realloc(entries, cap * sizeof(*more));
+                if (!more) goto fail;
+                entries = more;
+            }
             rar_entry_t *e = &entries[n++];
             memset(e, 0, sizeof(*e));
             e->name = (char *)malloc(real_nlen + 1);
+            if (!e->name) goto fail;
             memcpy(e->name, data + np, real_nlen);
             e->name[real_nlen] = '\0';
             for (size_t k = 0; k < real_nlen; k++) if (e->name[k] == '\\') e->name[k] = '/';
@@ -1331,10 +1371,11 @@ static bool rar_parse_v4(const uint8_t *data, size_t len, size_t sig_pos,
             e->dict_size = 0x400000u;
             e->data_offset = pos + hsize;
         }
-        if (pos + hsize + add_sz > len) goto fail;
+        if (add_sz > len - pos - hsize) goto fail;
         pos += hsize + (size_t)add_sz;
     }
 
+    if (!main_seen || !complete) goto fail;
     *out_entries = entries;
     *out_count = n;
     return true;
@@ -1387,11 +1428,9 @@ bool rar_arc_unpack(const char *archive_path, const char *output_dir_or_null,
         const rar_entry_t *e = &entries[i];
         if (e->is_dir) {
             if (output_dir_or_null) {
-                char dst[MAX_PATH * 2];
-                if (kram_safe_out_path(output_dir_or_null, e->name, dst, sizeof(dst))) {
-                    kram_mkdirs_for_file(dst);
-                    kram_mkdir(dst);
-                }
+                char dst[KRAM_PATH_CAP];
+                if (!kram_safe_out_path(output_dir_or_null, e->name, dst, sizeof(dst)) ||
+                    !kram_mkdirs_for_file(dst) || !kram_mkdir(dst)) all_ok = false;
             }
             continue;
         }
@@ -1406,7 +1445,12 @@ bool rar_arc_unpack(const char *archive_path, const char *output_dir_or_null,
 
         const uint8_t *src = fbuf.data + e->data_offset;
         kram_buf_t out;
-        buf_init_cap(&out, (size_t)e->unp_size);
+        buf_init(&out);
+        if (e->unp_size > SIZE_MAX || (e->unp_size && !(out.data = (uint8_t *)malloc((size_t)e->unp_size)))) {
+            all_ok = false;
+            continue;
+        }
+        out.cap = (size_t)e->unp_size;
         bool ok = false;
 
         if (e->method == 0) {
@@ -1425,6 +1469,11 @@ bool rar_arc_unpack(const char *archive_path, const char *output_dir_or_null,
                     ver, e->unp_ver, e->method, e->name);
         }
 
+        if (out.len != e->unp_size) ok = false;
+        if (!e->has_crc && !output_dir_or_null) {
+            fprintf(stderr, "No supported checksum for %s\n", e->name);
+            ok = false;
+        }
         if (ok && e->has_crc) {
             uint32_t crc = kram_crc32(out.data, out.len);
             if (crc != e->crc32) {
@@ -1434,7 +1483,7 @@ bool rar_arc_unpack(const char *archive_path, const char *output_dir_or_null,
             }
         }
         if (ok && output_dir_or_null) {
-            char dst[MAX_PATH * 2];
+            char dst[KRAM_PATH_CAP];
             ok = kram_safe_out_path(output_dir_or_null, e->name, dst, sizeof(dst)) &&
                  kram_write_file(dst, out.data, out.len);
         }
@@ -1561,6 +1610,7 @@ bool rar_arc_extract_one(const char *archive_path, const char *entry_path, kram_
         /* For solid archives we must decode preceding solid entries; otherwise skip straight to target */
         bool need_decode = is_target || (i + 1 < count && entries[i + 1].is_solid);
         if (!need_decode) continue;
+        if (e->unp_size > 256u * 1024 * 1024) break;
 
         kram_buf_t tmp;
         buf_init_cap(&tmp, (size_t)e->unp_size);

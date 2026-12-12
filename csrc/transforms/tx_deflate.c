@@ -36,6 +36,7 @@ static bool raw_inflate(const uint8_t *comp, size_t comp_len, kram_buf_t *out_pl
             return false;
         }
         size_t have = sizeof(tmp) - zs.avail_out;
+        if (have > 64u * 1024 * 1024 - out_plain->len) { inflateEnd(&zs); return false; }
         if (have > 0) buf_append(out_plain, tmp, have);
         if (ret == Z_OK && zs.avail_in == 0 && in_off >= comp_len && have == 0) {
             inflateEnd(&zs);
@@ -108,7 +109,7 @@ static const deflate_recipe_t k_recipes[] = {
 bool deflate_try_unwrap(const uint8_t *comp, size_t comp_len, kram_buf_t *out_plain, kram_buf_t *out_corr) {
     if (comp_len == 0) return false;
     kram_buf_t plain;
-    buf_init_cap(&plain, comp_len * 3);
+    buf_init(&plain);
     size_t consumed = 0;
     if (!raw_inflate(comp, comp_len, &plain, &consumed) || consumed != comp_len) {
         buf_free(&plain);
@@ -224,13 +225,15 @@ bool tx_zip_forward(const uint8_t *data, size_t len, int depth, kram_tx_out_t *o
         spans[j] = key;
     }
 
-    size_t unwrapped_cnt = 0;
+    size_t unwrapped_cnt = 0, expanded = 0;
     size_t prev_end = 0;
     for (size_t i = 0; i < n_spans; i++) {
         if (spans[i].comp_off < prev_end) continue;
         buf_init(&spans[i].plain);
         buf_init(&spans[i].corr);
         if (deflate_try_unwrap(data + spans[i].comp_off, spans[i].comp_len, &spans[i].plain, &spans[i].corr)) {
+            expanded += spans[i].plain.len;
+            if (expanded > 64u * 1024 * 1024) break;
             spans[i].unwrapped = true;
             unwrapped_cnt++;
             prev_end = spans[i].comp_off + spans[i].comp_len;
@@ -302,13 +305,13 @@ bool tx_zip_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
         uint64_t gap = 0, cl = 0;
         if (!buf_read_uvarint(meta, mlen, &mpos, &gap)) return false;
         if (!buf_read_uvarint(meta, mlen, &mpos, &cl)) return false;
-        if (spos + gap > slen || cpos + cl > clen) return false;
+        if (gap > slen - spos || cl > clen - cpos) return false;
         if (gap > 0) { buf_append(out, skel + spos, (size_t)gap); spos += (size_t)gap; }
         if (!deflate_recreate(children[i].data, children[i].len, corr + cpos, (size_t)cl, out)) return false;
         cpos += (size_t)cl;
     }
     uint64_t tail = 0;
-    if (!buf_read_uvarint(meta, mlen, &mpos, &tail) || spos + tail > slen) return false;
+    if (!buf_read_uvarint(meta, mlen, &mpos, &tail) || tail > slen - spos) return false;
     if (tail > 0) { buf_append(out, skel + spos, (size_t)tail); spos += (size_t)tail; }
     return (spos == slen && cpos == clen);
 }
@@ -387,7 +390,7 @@ bool tx_gzip_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
     size_t mpos = 0;
     uint64_t hdr_len = 0;
     if (!buf_read_uvarint(meta, mlen, &mpos, &hdr_len)) return false;
-    if (streams[0].len != hdr_len + 8) return false;
+    if (streams[0].len < 8 || hdr_len != streams[0].len - 8) return false;
 
     buf_append(out, streams[0].data, (size_t)hdr_len);
     if (!deflate_recreate(children[0].data, children[0].len, streams[1].data, streams[1].len, out)) return false;
@@ -409,7 +412,7 @@ bool tx_pdf_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
     if (len < 32 || memcmp(data, "%PDF-", 5) != 0) return false;
 
     pdf_span_t *spans = NULL;
-    size_t n_spans = 0, cap_spans = 0;
+    size_t n_spans = 0, cap_spans = 0, expanded = 0;
 
     size_t pos = 0;
     while (pos + 16 < len) {
@@ -461,6 +464,12 @@ bool tx_pdf_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
                 buf_init(&plain);
                 buf_init(&corr);
                 if (deflate_try_unwrap(data + raw_off, raw_len, &plain, &corr)) {
+                    expanded += plain.len;
+                    if (expanded > 64u * 1024 * 1024) {
+                        buf_free(&plain);
+                        buf_free(&corr);
+                        break;
+                    }
                     if (n_spans == cap_spans) {
                         cap_spans = cap_spans ? cap_spans * 2 : 16;
                         spans = (pdf_span_t *)realloc(spans, cap_spans * sizeof(pdf_span_t));
@@ -529,14 +538,14 @@ bool tx_pdf_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
         if (!buf_read_uvarint(meta, mlen, &mpos, &gap)) return false;
         if (!buf_read_uvarint(meta, mlen, &mpos, &pl))  return false;
         if (!buf_read_uvarint(meta, mlen, &mpos, &cl))  return false;
-        if (spos + gap > slen || ppos + pl > plen || cpos + cl > clen) return false;
+        if (gap > slen - spos || pl > plen - ppos || cl > clen - cpos) return false;
         if (gap > 0) { buf_append(out, skel + spos, (size_t)gap); spos += (size_t)gap; }
         if (!deflate_recreate(plain + ppos, (size_t)pl, corr + cpos, (size_t)cl, out)) return false;
         ppos += (size_t)pl;
         cpos += (size_t)cl;
     }
     uint64_t tail = 0;
-    if (!buf_read_uvarint(meta, mlen, &mpos, &tail) || spos + tail > slen) return false;
+    if (!buf_read_uvarint(meta, mlen, &mpos, &tail) || tail > slen - spos) return false;
     if (tail > 0) { buf_append(out, skel + spos, (size_t)tail); spos += (size_t)tail; }
     return (spos == slen && ppos == plen && cpos == clen);
 }

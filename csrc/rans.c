@@ -92,7 +92,7 @@ static bool read_freq_table(const uint8_t *src, size_t len, size_t *pos, uint16_
         if (*pos >= len) return false;
         uint8_t sym = src[(*pos)++];
         uint64_t fr = 0;
-        if (!buf_read_uvarint(src, len, pos, &fr) || sym >= n_sym || fr == 0 || fr > RANS_PROB_SCALE)
+        if (!buf_read_uvarint(src, len, pos, &fr) || sym >= n_sym || freqs[sym] || fr == 0 || fr > RANS_PROB_SCALE)
             return false;
         freqs[sym] = (uint16_t)fr;
         sum += (uint32_t)fr;
@@ -180,7 +180,7 @@ bool rans_decompress_o0(const uint8_t *src, size_t src_len, kram_buf_t *dst) {
     for (int k = 0; k < 4; k++) { st[k] = rd_u32le(src + pos); pos += 4; }
     uint64_t stream_len = 0;
     if (!buf_read_uvarint(src, src_len, &pos, &stream_len)) return false;
-    if (pos + stream_len > src_len) return false;
+    if (stream_len > src_len - pos) return false;
 
     const uint8_t *p = src + pos;
     const uint8_t *end = p + stream_len;
@@ -326,7 +326,7 @@ bool rans_decompress_o1(const uint8_t *src, size_t src_len, kram_buf_t *dst) {
     uint32_t st[4];
     for (int k = 0; k < 4; k++) { st[k] = rd_u32le(src + pos); pos += 4; }
     uint64_t stream_len = 0;
-    if (!buf_read_uvarint(src, src_len, &pos, &stream_len) || pos + stream_len > src_len) goto fail;
+    if (!buf_read_uvarint(src, src_len, &pos, &stream_len) || stream_len > src_len - pos) goto fail;
 
     buf_reserve(dst, (size_t)raw_len);
     uint8_t *out = dst->data + dst->len;
@@ -342,6 +342,7 @@ bool rans_decompress_o1(const uint8_t *src, size_t src_len, kram_buf_t *dst) {
             uint8_t c = ctx[k];
             uint32_t x = st[k];
             uint16_t slot = (uint16_t)(x & (RANS_PROB_SCALE - 1));
+            if (!luts[c]) goto fail;
             uint8_t s = luts[c][slot];
             out[starts[k] + i] = s;
             x = (uint32_t)freqs[(size_t)c * 256 + s] * (x >> RANS_PROB_BITS) + (uint32_t)(slot - cum[(size_t)c * 257 + s]);
@@ -354,6 +355,7 @@ bool rans_decompress_o1(const uint8_t *src, size_t src_len, kram_buf_t *dst) {
         uint8_t c = ctx[3];
         uint32_t x = st[3];
         uint16_t slot = (uint16_t)(x & (RANS_PROB_SCALE - 1));
+        if (!luts[c]) goto fail;
         uint8_t s = luts[c][slot];
         out[starts[3] + i] = s;
         x = (uint32_t)freqs[(size_t)c * 256 + s] * (x >> RANS_PROB_BITS) + (uint32_t)(slot - cum[(size_t)c * 257 + s]);
@@ -459,11 +461,11 @@ bool rans_decode_i64_col(const uint8_t *src, size_t src_len, size_t count, int64
     uint64_t b_len = 0, e_len = 0;
     if (!buf_read_uvarint(src, src_len, &pos, &b_len)) return false;
     if (!buf_read_uvarint(src, src_len, &pos, &e_len)) return false;
-    if (pos + b_len + e_len > src_len) return false;
+    if (b_len > src_len - pos || e_len > src_len - pos - b_len) return false;
 
     kram_buf_t buckets;
     buf_init(&buckets);
-    if (!rans_decompress_o1(src + pos, (size_t)b_len, &buckets) || buckets.len != count) {
+    if (!backend_decompress_cpu(CODEC_RANS_O1, src + pos, (size_t)b_len, &buckets, count) || buckets.len != count) {
         buf_free(&buckets);
         return false;
     }
@@ -475,6 +477,7 @@ bool rans_decode_i64_col(const uint8_t *src, size_t src_len, size_t count, int64
 
     for (size_t i = 0; i < count; i++) {
         uint8_t b = buckets.data[i];
+        if (b > 135) { buf_free(&buckets); return false; }
         int nb = 0;
         if (b >= 16) nb = 4 + (((int)b - 16) >> 1) - 1;
         uint64_t ex = 0;

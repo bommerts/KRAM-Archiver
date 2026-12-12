@@ -9,9 +9,16 @@ If you have ever zipped up a folder of Word documents, PDFs, photos, or project 
 **KRAM is built differently:**
 
 - **It understands what is inside your files.** Before shrinking a folder, KRAM recognizes common file types (Word/Excel documents, PDFs, JPG/PNG photos, WAV audio, CSV spreadsheets, logs, and programs) and gently unpacks or reorganizes their internal structure so standard compression can squeeze them much tighter.
-- **It spots duplicates across your entire archive.** If you back up multiple versions of a project or folders that share similar files, KRAM automatically detects repeated pieces anywhere in the archive and stores them only once.
-- **Dramatically smaller files, with zero quality loss.** KRAM routinely produces archives up to **60% smaller than 7-Zip Ultra** on Office documents and PDFs, **53% smaller** on spreadsheets and logs, **27% smaller** on photos and audio, and nearly **70% smaller** on text and source code when using its optional NVIDIA GPU AI mode. Despite the huge size savings, **every single file comes back 100% identical down to the last bit**, verified automatically with cryptographic checksums.
-- **One clean app for every archive format, with no annoyances.** KRAM opens, creates, verifies, and converts `.kram`, `.zip`, `.rar`, and `.arj` files in one place. It integrates right into the Windows 11 top-level right-click menu without asking for Administrator privileges, respects Light and Dark mode across every window and popup, updates itself automatically, and never shows trial popups or nag screens.
+- **It spots duplicates in smaller jobs.** KRAM finds shared data between files and can store it once.
+- **It verifies new archives before saving them.** KRAM checks the file count, total size and each file's checksum. Choose a new name if the destination already exists. Extraction also preserves existing files. If extraction stops, files restored successfully before the error remain in place.
+- **It checks the whole selection.** Missing or unreadable inputs, links, junctions, duplicate target names and explicitly selected folders with no files stop compression. Empty subfolders have no file entries.
+- **It supports four formats.** KRAM opens, creates, verifies and converts KRAM, ZIP, RAR and ARJ archives.
+
+### Large backups
+
+For KRAM jobs above 64 MiB or 4,096 files, the writer hashes files incrementally and uses 8 MiB blocks with Zstd or uncompressed storage. This keeps memory use down and supports files over 4 GiB. Large jobs skip the specialized transforms, global deduplication and GPU pass, so the archive can be larger. Allow temporary space beside the destination for up to twice the compressed size. ZIP, RAR and ARJ still use memory for the archive.
+
+The current KRAM limits are 500,000 files, a 64 MiB manifest and 65,536 blocks (512 GiB of input for block compression). The reader limits individual compressed and decoded buckets and transformed files to 512 MiB each. Older archives with larger individual buckets can exceed that limit. An archive already written with an incorrect length or missing files may need to be recreated from the original files.
 
 ---
 
@@ -38,12 +45,14 @@ Instead of relying solely on a fixed-size sliding dictionary window that loses t
 - Result: **67.7% smaller than LZMA2-9** on versioned backups.
 
 ### 3. Direct CUDA Neural Compression (Zero Python / Zero PyTorch)
-For maximum compression on text and source code, KRAM embeds a native **CUDA + NVRTC + cuBLASLt** neural engine (`Qwen2.5-0.5B / 1.5B / 3B`, FP8 E4M3 & BF16 Tensor Cores, CUDA Graphs, and on-GPU 64-bit rANS) that achieves up to **66.7%-71.9% smaller archives than LZMA2-9** with no Python or PyTorch runtime required.
+KRAM tries neural compression on eligible text and code. It keeps the neural result only if it is smaller than the CPU result and decodes to exactly the original bytes. Each block is stored once. If the GPU or model is unavailable during compression, KRAM keeps the CPU result.
+
+**Restoring or verifying neural data requires a compatible NVIDIA GPU and the matching Qwen model.** KRAM records the model name and decoding settings in the archive. Keep the model available. For CPU-only recovery, choose Max or convert the archive to Max on a machine that can read it. KRAM can still read older archives that include a CPU recovery copy.
 
 ### 4. Modern Native Windows 11 Experience & Built-In Auto-Updates
 - **True Windows 11 Top-Level Right-Click Menu** (native COM `IExplorerCommand` + Sparse Package): appears directly at the top level (above *"Show more options"*) with dynamic filenames (`Add to "<name>.kram"`, `Extract to "<name>\"`, `Shrink to "<name>.kram"`), plus classic HKCU fallback, **requiring zero Admin/UAC elevation**.
 - **Modern Native Win32 UI**: System / Light / Dark theming on every window, dialog, and popup, inline color-coded compression ratio bars, Live Savings Inspector, and instant zero-extract Text/Hex Quick Preview.
-- **User-Friendly Settings**: Choose default `.kram` (default) or `.krm` extension, toggle **Auto-Update** (on by default, detects & installs new GitHub Releases automatically), and install or cleanly remove Windows Explorer context menus (with an option to keep `.kram`/`.krm` file associations).
+- **User-Friendly Settings**: Choose default `.kram` (default) or `.krm` extension, toggle **Auto-Update** (on by default, checks GitHub releases and installs trusted updates), and install or cleanly remove Windows Explorer context menus (with an option to keep `.kram`/`.krm` file associations).
 
 ### 5. All-in-One Multi-Format Interoperability
 Native read, write, verify, inspect, and cross-format conversion across **KRAM (`.kram`/`.krm`)**, **ZIP/ZIP64 (`.zip`)**, **RAR5/RAR4 (`.rar`)**, and **ARJ (`.arj`)**, including one-click **"Shrink to `.kram`"** to recompress legacy `.zip`/`.rar`/`.arj` files.
@@ -68,7 +77,9 @@ Native read, write, verify, inspect, and cross-format conversion across **KRAM (
 
 ---
 
-## Verified Benchmark Results (556 Files / 54.15 MB Corpus, 100% BLAKE3 Bit-Exact)
+## Historical benchmark results (556 files, 54.15 MB)
+
+These measurements predate automatic verification. Current archive sizes and timings may differ.
 
 | Workload | Raw | LZMA2-9 (7-Zip Ultra) | **KRAM Best** | vs LZMA2-9 | Mode |
 |---|---:|---:|---:|---:|---|
@@ -85,6 +96,10 @@ Native read, write, verify, inspect, and cross-format conversion across **KRAM (
 | **ALL_CORPUS (556 files)** | **54.15 MB** | **18.95 MB** | **13.35 MB** (14.27 MB CPU) | **-29.6%** (-24.7% CPU) | 3B Neural / Max (468 MB/s dec) |
 
 ---
+
+## Regression checks
+
+After building, run `pwsh -File tests/regression.ps1`. Add `-Large` to test a file over 4 GiB with about 9 GiB free for the test. Add `-Neural` on a machine with the CUDA runtime and local Qwen2.5-0.5B model to compare neural and Max sizes, check an exact GPU restore and test behavior with an empty model cache. The tests use a temporary directory and clean it up afterward.
 
 ## Installation
 
@@ -127,7 +142,7 @@ kramgui.exe --check-update [--install]        # Check GitHub Releases for a newe
 Open **Settings** from the toolbar or `Tools -> Settings...` (`Ctrl+,`) to configure:
 - **Window Theme**: System (Auto), Light Mode, or Dark Mode (applied to all windows, dialogs, and popups)
 - **Default KRAM Archive Extension**: `.kram` (default) or `.krm`
-- **Automatic Updates**: On (default: detects and silently installs new GitHub releases) or Off, plus manual **Check for Updates**
+- **Automatic Updates**: On by default, with manual **Check for Updates** available. Automatic installation requires Windows to trust the signatures of both the running GUI and the installer. They must use the same signing key. Unsigned builds can check for releases but cannot install updates automatically.
 - **Windows Explorer Context Menus**: Install/reinstall or remove Windows 11 top-level & classic context menus, with live component status and an option to keep `.kram`/`.krm` file associations
 
 ## CLI Usage

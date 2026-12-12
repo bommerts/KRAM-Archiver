@@ -584,7 +584,7 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
     if (!buf_read_uvarint(meta, mlen, mpos, &nrows64)) return false;
     if (!buf_read_uvarint(meta, mlen, mpos, &ncols64)) return false;
     size_t nrows = (size_t)nrows64, ncols = (size_t)ncols64;
-    if (ncols == 0 || ncols > 1024) return false;
+    if (!nrows64 || nrows64 > 16000000 || !ncols64 || ncols64 > 128 || nrows64 * ncols64 > 32000000) return false;
 
     dec_col_t *cols = (dec_col_t *)calloc(ncols, sizeof(dec_col_t));
     col_state_t *cstates = (col_state_t *)calloc(ncols, sizeof(col_state_t));
@@ -601,7 +601,7 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
 
         if (enc == COL_CONST) {
             uint64_t sl = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &sl) || *mpos + sl > mlen) { ok = false; break; }
+            if (!buf_read_uvarint(meta, mlen, mpos, &sl) || sl > mlen - *mpos) { ok = false; break; }
             if (sl > 0) buf_append(&cols[c].storage, meta + *mpos, (size_t)sl);
             *mpos += (size_t)sl;
             for (size_t r = 0; r < nrows; r++) { cols[c].offs[r] = 0; cols[c].lens[r] = (uint32_t)sl; }
@@ -611,7 +611,7 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
             size_t doff[256]; uint32_t dlen[256];
             for (int d = 0; d < ndict; d++) {
                 uint64_t sl = 0;
-                if (!buf_read_uvarint(meta, mlen, mpos, &sl) || *mpos + sl > mlen) { ok = false; break; }
+                if (!buf_read_uvarint(meta, mlen, mpos, &sl) || sl > mlen - *mpos) { ok = false; break; }
                 doff[d] = cols[c].storage.len;
                 dlen[d] = (uint32_t)sl;
                 if (sl > 0) buf_append(&cols[c].storage, meta + *mpos, (size_t)sl);
@@ -635,11 +635,11 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
             int_pred_t pred = (int_pred_t)meta[(*mpos)++];
             uint8_t ref_c = meta[(*mpos)++];
             uint8_t suflen = meta[(*mpos)++];
-            if (*mpos + suflen > mlen) { ok = false; break; }
+            if (dec > 6 || suflen > 8 || *mpos + suflen > mlen) { ok = false; break; }
             const char *suf = (const char *)(meta + *mpos);
             *mpos += suflen;
             uint64_t elen = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &elen) || p_num + elen > s_num->len) { ok = false; break; }
+            if (!buf_read_uvarint(meta, mlen, mpos, &elen) || elen > s_num->len - p_num) { ok = false; break; }
 
             int64_t *vals = (int64_t *)malloc(nrows * sizeof(int64_t));
             if (!rans_decode_i64_col(s_num->data + p_num, (size_t)elen, nrows, vals)) {
@@ -687,7 +687,7 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
             }
         } else if (enc == COL_ISO_UTC) {
             uint64_t elen = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &elen) || p_num + elen > s_num->len) { ok = false; break; }
+            if (!buf_read_uvarint(meta, mlen, mpos, &elen) || elen > s_num->len - p_num) { ok = false; break; }
             int64_t *vals = (int64_t *)malloc(nrows * sizeof(int64_t));
             if (!rans_decode_i64_col(s_num->data + p_num, (size_t)elen, nrows, vals)) {
                 free(vals); ok = false; break;
@@ -738,7 +738,7 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
         } else if (enc == COL_RAW_STR) {
             uint64_t ll = 0, vl = 0;
             if (!buf_read_uvarint(meta, mlen, mpos, &ll) || !buf_read_uvarint(meta, mlen, mpos, &vl)) { ok = false; break; }
-            if (p_num + ll > s_num->len || p_str + vl > s_str->len) { ok = false; break; }
+            if (ll > s_num->len - p_num || vl > s_str->len - p_str) { ok = false; break; }
             size_t lp = p_num, lend = p_num + (size_t)ll;
             size_t vp = 0;
             buf_append(&cols[c].storage, s_str->data + p_str, (size_t)vl);
@@ -976,13 +976,13 @@ bool tx_json_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
         if (sp >= slen) { free_dec_cols(cols, ncols); return false; }
         quoted[c] = sk[sp++];
         uint64_t pl = 0;
-        if (!buf_read_uvarint(sk, slen, &sp, &pl) || sp + pl > slen) { free_dec_cols(cols, ncols); return false; }
+        if (!buf_read_uvarint(sk, slen, &sp, &pl) || pl > slen - sp) { free_dec_cols(cols, ncols); return false; }
         pfx[c] = sk + sp; pfx_len[c] = (size_t)pl; sp += (size_t)pl;
     }
     uint64_t tl0 = 0, tlast = 0;
-    if (!buf_read_uvarint(sk, slen, &sp, &tl0) || sp + tl0 > slen) { free_dec_cols(cols, ncols); return false; }
+    if (!buf_read_uvarint(sk, slen, &sp, &tl0) || tl0 > slen - sp) { free_dec_cols(cols, ncols); return false; }
     const uint8_t *tail0 = sk + sp; sp += (size_t)tl0;
-    if (!buf_read_uvarint(sk, slen, &sp, &tlast) || sp + tlast > slen) { free_dec_cols(cols, ncols); return false; }
+    if (!buf_read_uvarint(sk, slen, &sp, &tlast) || tlast > slen - sp) { free_dec_cols(cols, ncols); return false; }
     const uint8_t *tail_last = sk + sp;
 
     for (size_t r = 0; r < nrows; r++) {
@@ -1107,7 +1107,7 @@ bool tx_csv_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     bool last_has_nl = (sk[1] & 2) != 0;
     size_t sp = 2;
     uint64_t hdr_len = 0;
-    if (!buf_read_uvarint(sk, slen, &sp, &hdr_len) || sp + hdr_len > slen) {
+    if (!buf_read_uvarint(sk, slen, &sp, &hdr_len) || hdr_len > slen - sp) {
         free_dec_cols(cols, ncols); return false;
     }
     buf_append(out, sk + sp, (size_t)hdr_len);

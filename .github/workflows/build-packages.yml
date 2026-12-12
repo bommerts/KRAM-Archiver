@@ -27,6 +27,10 @@ jobs:
           make -j"$(nproc)" kram
           make test
 
+      - name: Check archive integrity and safe output handling
+        shell: pwsh
+        run: ./tests/regression.ps1
+
       - name: Build Debian .deb package
         run: |
           chmod +x packaging/deb/build_deb.sh
@@ -77,6 +81,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\kram.exe verify "$tmp\out.kram"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Check archive integrity and safe output handling
+        shell: pwsh
+        run: ./tests/regression.ps1
 
       - name: Build Inno Setup Windows x64 Installer
         shell: cmd

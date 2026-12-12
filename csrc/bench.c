@@ -235,7 +235,7 @@ static void bench_one(const char *label, const char *target_path, const bool run
         row->kram_bytes[m] = ps.archive_bytes;
         row->kram_mbps[m] = ps.elapsed_sec > 0 ? raw_mb / ps.elapsed_sec : 0;
         row->kram_dec_mbps[m] = us.elapsed_sec > 0 ? raw_mb / us.elapsed_sec : 0;
-        remove(arc);
+        if (pok) remove(arc);
     }
 }
 

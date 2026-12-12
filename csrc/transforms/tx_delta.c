@@ -193,7 +193,7 @@ bool tx_delta_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *stream
     if (ns != 2 || mlen < 4) return false;
     size_t mpos = 4;
     uint64_t expected_len = 0;
-    if (!buf_read_uvarint(meta, mlen, &mpos, &expected_len)) return false;
+    if (!buf_read_uvarint(meta, mlen, &mpos, &expected_len) || expected_len > 512u * 1024 * 1024) return false;
 
     line_span_t *bl = NULL;
     size_t nb = split_lines(base, blen, &bl);
@@ -217,19 +217,22 @@ bool tx_delta_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *stream
                 free(bl);
                 return false;
             }
+            if (delta < -cursor_b || delta > (int64_t)nb - cursor_b) { free(bl); return false; }
             int64_t start_b = cursor_b + delta;
-            if (start_b < 0 || (size_t)start_b + (size_t)run > nb) {
+            if (run > nb - (size_t)start_b) {
                 free(bl);
                 return false;
             }
             for (size_t k = 0; k < (size_t)run; k++) {
                 line_span_t s = bl[(size_t)start_b + k];
+                if (s.len > expected_len - out->len) { free(bl); return false; }
                 buf_append(out, base + s.off, s.len);
             }
             cursor_b = start_b + (int64_t)run;
         } else if (op == 1) {
             uint64_t lbytes = 0;
-            if (!buf_read_uvarint(ops, ops_len, &opos, &lbytes) || lpos + lbytes > lits_len) {
+            if (!buf_read_uvarint(ops, ops_len, &opos, &lbytes) || lbytes > lits_len - lpos ||
+                lbytes > expected_len - out->len) {
                 free(bl);
                 return false;
             }

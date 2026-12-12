@@ -534,7 +534,7 @@ bool tx_jpeg_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
     kram_buf_t ac_bands[2][12]; /* [0=luma, 1=chroma][band 0..11] */
     for (int g = 0; g < 2; g++) for (int b = 0; b < 12; b++) buf_init(&ac_bands[g][b]);
 
-    kram_buf_t eob_all[2];
+    kram_buf_t eob_all[2] = {0};
     buf_init(&eob_all[0]); buf_init(&eob_all[1]);
 
     kram_buf_t raw_bits;
@@ -694,7 +694,7 @@ bool tx_jpeg_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
     if (!buf_read_uvarint(meta, mlen, &mpos, &hdr_len)) return false;
     if (!buf_read_uvarint(meta, mlen, &mpos, &tail_len)) return false;
     if (!buf_read_uvarint(meta, mlen, &mpos, &pad_len)) return false;
-    if (mpos + pad_len > mlen || streams[0].len != hdr_len + tail_len) return false;
+    if (pad_len > mlen - mpos || hdr_len > streams[0].len || tail_len != streams[0].len - hdr_len) return false;
 
     const uint8_t *pads = meta + mpos;
     const uint8_t *skel = streams[0].data;
@@ -718,9 +718,10 @@ bool tx_jpeg_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
     size_t plen = streams[1].len;
     size_t ppos = 0;
 
+    if (total_blocks > 32000000) return false;
     /* 1. Decode DC */
     uint64_t dc_clen = 0;
-    if (!buf_read_uvarint(pay, plen, &ppos, &dc_clen) || ppos + dc_clen > plen) return false;
+    if (!buf_read_uvarint(pay, plen, &ppos, &dc_clen) || dc_clen > plen - ppos) return false;
     int64_t *dc_res = (int64_t *)malloc(total_blocks * sizeof(int64_t));
     if (!dc_res || !rans_decode_i64_col(pay + ppos, (size_t)dc_clen, total_blocks, dc_res)) {
         free(dc_res); return false;
@@ -728,14 +729,14 @@ bool tx_jpeg_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
     ppos += (size_t)dc_clen;
 
     /* 2. Decode EOBs */
-    kram_buf_t eob_all[2];
+    kram_buf_t eob_all[2] = {0};
     for (int g = 0; g < 2; g++) {
         buf_init(&eob_all[g]);
         uint64_t cl = 0;
-        if (!buf_read_uvarint(pay, plen, &ppos, &cl) || ppos + cl > plen) {
+        if (!buf_read_uvarint(pay, plen, &ppos, &cl) || cl > plen - ppos) {
             free(dc_res); if (g == 1) buf_free(&eob_all[0]); return false;
         }
-        if (cl > 0 && !rans_decompress_o1(pay + ppos, (size_t)cl, &eob_all[g])) {
+        if (cl > 0 && !backend_decompress_cpu(CODEC_RANS_O1, pay + ppos, (size_t)cl, &eob_all[g], total_blocks)) {
             free(dc_res); buf_free(&eob_all[0]); buf_free(&eob_all[1]); return false;
         }
         ppos += (size_t)cl;
@@ -748,22 +749,23 @@ bool tx_jpeg_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
     for (int g = 0; g < 2; g++) for (int b = 0; b < 12; b++) buf_init(&ac_bands[g][b]);
 
     bool ok = true;
+    size_t remaining = 512u * 1024 * 1024;
     for (int g = 0; g < 2 && ok; g++) {
         for (int b = 0; b < 12 && ok; b++) {
             uint64_t cl = 0;
-            if (!buf_read_uvarint(pay, plen, &ppos, &cl) || ppos + cl > plen) { ok = false; break; }
+            if (!buf_read_uvarint(pay, plen, &ppos, &cl) || cl > plen - ppos) { ok = false; break; }
             if (cl > 0) {
                 uint8_t mode = pay[ppos];
-                if (mode == 0) ok = rans_decompress_o0(pay + ppos + 1, (size_t)cl - 1, &ac_bands[g][b]);
-                else if (mode == 1) ok = rans_decompress_o1(pay + ppos + 1, (size_t)cl - 1, &ac_bands[g][b]);
-                else ok = false;
+                ok = mode <= 1 && backend_decompress_cpu(mode ? CODEC_RANS_O1 : CODEC_RANS_O0,
+                         pay + ppos + 1, (size_t)cl - 1, &ac_bands[g][b], remaining);
+                if (ok) remaining -= ac_bands[g][b].len;
             }
             ppos += (size_t)cl;
         }
     }
 
     uint64_t rbits_len = 0;
-    if (ok && (!buf_read_uvarint(pay, plen, &ppos, &rbits_len) || ppos + rbits_len > plen)) ok = false;
+    if (ok && (!buf_read_uvarint(pay, plen, &ppos, &rbits_len) || rbits_len > plen - ppos)) ok = false;
     if (!ok) {
         free(dc_res);
         for (int g = 0; g < 2; g++) {

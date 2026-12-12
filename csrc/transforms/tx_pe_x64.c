@@ -470,7 +470,7 @@ bool tx_pe_x64_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *strea
                 return false;
             }
         } else {
-            if (ds_pos + slen > streams[5].len) return false;
+            if (slen > streams[5].len - ds_pos) return false;
             buf_append(out, streams[5].data + ds_pos, (size_t)slen);
             ds_pos += (size_t)slen;
         }

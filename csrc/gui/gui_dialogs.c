@@ -222,6 +222,7 @@ static void pack_update_ext(pack_dlg_state_t *st) {
     wchar_t *sl2 = wcsrchr(cur, L'/');
     wchar_t *sl = (sl1 > sl2) ? sl1 : sl2;
     if (dot && (!sl || dot > sl)) *dot = 0;
+    if (wcslen(cur) + wcslen(new_ext) >= MAX_PATH * 2) return;
     wcscat(cur, new_ext);
     SetWindowTextW(st->h_path, cur);
 }
@@ -239,7 +240,7 @@ static const wchar_t *pack_advisor_text(kram_arc_fmt_t fmt, kram_mode_t mode) {
         if (mode == MODE_FAST)     return L"KRAM Fast: Semantic transforms + FastCDC dedup + Zstd. Ultra-fast (200-800 MB/s), still beats ZIP & LZMA2 on structured/office data.";
         if (mode == MODE_BALANCED) return L"KRAM Balanced: Full domain transforms + adaptive Zstd/LZMA2/rANS. Best daily speed-to-size ratio with 100% BLAKE3 verification.";
         if (mode == MODE_MAX)      return L"KRAM Max: Maximum CPU density (up to 60-68% smaller than LZMA2-9 on office, CSV, logs, XML & media), 100% BLAKE3 verified.";
-        return L"KRAM Neural GPU: Direct CUDA Qwen2.5 LLM + FP8/BF16 Tensor Cores + on-GPU rANS - up to 67-72% smaller than LZMA2-9 on text & source code.";
+        return L"Restoring neural data requires a compatible NVIDIA GPU and the same Qwen model. Choose Max for CPU-only recovery.";
     }
     if (fmt == ARC_FMT_ZIP) return L"ZIP / ZIP64: Universal compatibility (Windows, macOS, Linux, browsers). Parallel zlib Deflate + CRC32.";
     if (fmt == ARC_FMT_RAR) return L"RAR5: Standard RAR 5.0 LZSS + Canonical Huffman with LRU distance cache. Interoperable with WinRAR, 7-Zip & libarchive.";
@@ -383,10 +384,10 @@ static LRESULT CALLBACK pack_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ofn.nFilterIndex = (DWORD)st->cfg->fmt;
                 ofn.lpstrFile = fbuf;
                 ofn.nMaxFile = MAX_PATH * 2;
-                ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST;
                 if (GetSaveFileNameW(&ofn)) {
                     SetWindowTextW(st->h_path, fbuf);
-                    char tmp[MAX_PATH * 2];
+                    char tmp[KRAM_PATH_CAP];
                     gui_w2a(fbuf, tmp, sizeof(tmp));
                     st->cfg->fmt = arc_fmt_from_ext(tmp);
                     pack_update_neural_controls(hwnd, st);
@@ -394,7 +395,15 @@ static LRESULT CALLBACK pack_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             } else if (id == ID_PACK_OK) {
                 wchar_t wout[MAX_PATH * 2];
                 GetWindowTextW(st->h_path, wout, MAX_PATH * 2);
+                if (GetWindowTextLengthW(st->h_path) >= MAX_PATH * 2) {
+                    gui_msgbox(hwnd, L"The archive path is too long.", L"KRAM", MB_ICONERROR);
+                    return 0;
+                }
                 gui_w2a(wout, st->cfg->out_path, sizeof(st->cfg->out_path));
+                if (GetFileAttributesW(wout) != INVALID_FILE_ATTRIBUTES) {
+                    gui_msgbox(hwnd, L"That file already exists. Choose a new file name.", L"KRAM", MB_ICONINFORMATION);
+                    return 0;
+                }
                 int msel = (int)SendMessageW(st->h_model, CB_GETCURSEL, 0, 0);
                 if (msel == 1) strcpy(st->cfg->neural_model, "Qwen/Qwen2.5-1.5B");
                 else if (msel == 2) strcpy(st->cfg->neural_model, "Qwen/Qwen2.5-3B");
@@ -550,7 +559,7 @@ static LRESULT CALLBACK ext_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (id == ID_EXT_SUB) { st->cfg->create_subfolder = !st->cfg->create_subfolder; InvalidateRect(GetDlgItem(hwnd, ID_EXT_SUB), NULL, TRUE); }
             else if (id == ID_EXT_OPEN) { st->cfg->open_after = !st->cfg->open_after; InvalidateRect(GetDlgItem(hwnd, ID_EXT_OPEN), NULL, TRUE); }
             else if (id == ID_EXT_BROWSE) {
-                char dir[MAX_PATH * 2];
+                char dir[KRAM_PATH_CAP];
                 if (gui_browse_folder(hwnd, L"Select Extraction Destination", dir, sizeof(dir))) {
                     wchar_t wdir[MAX_PATH * 2];
                     gui_a2w(dir, wdir, MAX_PATH * 2);
@@ -626,6 +635,7 @@ static void conv_update_ext(conv_dlg_state_t *st) {
     wchar_t *dot = wcsrchr(cur, L'.');
     wchar_t *sl = wcsrchr(cur, L'\\');
     if (dot && (!sl || dot > sl)) *dot = 0;
+    if (wcslen(cur) + wcslen(ext) >= MAX_PATH * 2) return;
     wcscat(cur, ext);
     SetWindowTextW(st->h_path, cur);
 }
@@ -718,12 +728,20 @@ static LRESULT CALLBACK conv_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ofn.lpstrFilter = L"KRAM (*.kram;*.krm)\0*.kram;*.krm\0ZIP (*.zip)\0*.zip\0RAR5 (*.rar)\0*.rar\0ARJ (*.arj)\0*.arj\0";
                 ofn.lpstrFile = fbuf;
                 ofn.nMaxFile = MAX_PATH * 2;
-                ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+                ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST;
                 if (GetSaveFileNameW(&ofn)) SetWindowTextW(st->h_path, fbuf);
             } else if (id == ID_CONV_OK) {
                 wchar_t wo[MAX_PATH * 2];
                 GetWindowTextW(st->h_path, wo, MAX_PATH * 2);
+                if (GetWindowTextLengthW(st->h_path) >= MAX_PATH * 2) {
+                    gui_msgbox(hwnd, L"The archive path is too long.", L"KRAM", MB_ICONERROR);
+                    return 0;
+                }
                 gui_w2a(wo, st->cfg->out_path, sizeof(st->cfg->out_path));
+                if (GetFileAttributesW(wo) != INVALID_FILE_ATTRIBUTES) {
+                    gui_msgbox(hwnd, L"That file already exists. Choose a new file name.", L"KRAM", MB_ICONINFORMATION);
+                    return 0;
+                }
                 st->cfg->confirmed = (st->cfg->out_path[0] != '\0');
                 st->done = true;
             } else if (id == ID_CONV_CANCEL) {
@@ -824,7 +842,7 @@ static DWORD WINAPI prog_worker_thread(LPVOID arg) {
                      ps.file_count, r_mb, a_mb, saved, ps.elapsed_sec,
                      ps.elapsed_sec > 0 ? r_mb / ps.elapsed_sec : 0.0);
         } else {
-            snprintf(t->summary, sizeof(t->summary), "Failed to create archive: %s", t->out_path);
+            snprintf(t->summary, sizeof(t->summary), "Could not create %s. Check all input paths and choose a new destination.", t->out_path);
         }
     } else if (t->kind == OP_UNPACK) {
         kram_unpack_stats_t us = {0};
@@ -832,11 +850,13 @@ static DWORD WINAPI prog_worker_thread(LPVOID arg) {
         if (t->ok) {
             double r_mb = (double)us.total_raw_bytes / 1048576.0;
             snprintf(t->summary, sizeof(t->summary),
-                     "Extracted %zu/%zu file(s) (%.2f MB) in %.2fs (%.1f MB/s) - 100%% Checksum Verified",
+                     "Extracted %zu/%zu file(s) (%.2f MB) in %.2fs (%.1f MB/s)",
                      us.verified_ok, us.file_count, r_mb, us.elapsed_sec,
                      us.elapsed_sec > 0 ? r_mb / us.elapsed_sec : 0.0);
+        } else if (us.neural_decode_failed) {
+            snprintf(t->summary, sizeof(t->summary), "Neural decoding failed. Check for a compatible NVIDIA GPU and the matching model.");
         } else {
-            snprintf(t->summary, sizeof(t->summary), "Extraction failed or checksum mismatch on %s", t->archive_path);
+            snprintf(t->summary, sizeof(t->summary), "Extraction failed. Check the archive and use a writable folder without matching files. %s", t->archive_path);
         }
     } else if (t->kind == OP_VERIFY) {
         kram_unpack_stats_t us = {0};
@@ -847,6 +867,8 @@ static DWORD WINAPI prog_worker_thread(LPVOID arg) {
                      "Integrity PASS: %zu/%zu file(s) (%.2f MB) bit-exact in %.2fs (%.1f MB/s)",
                      us.verified_ok, us.file_count, r_mb, us.elapsed_sec,
                      us.elapsed_sec > 0 ? r_mb / us.elapsed_sec : 0.0);
+        } else if (us.neural_decode_failed) {
+            snprintf(t->summary, sizeof(t->summary), "Neural decoding failed. Check for a compatible NVIDIA GPU and the matching model.");
         } else {
             snprintf(t->summary, sizeof(t->summary), "Integrity FAILED on %s", t->archive_path);
         }
@@ -1067,7 +1089,7 @@ static LRESULT CALLBACK prog_dlg_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (st->task->kind == OP_UNPACK) {
                     ShellExecuteA(NULL, "open", st->task->out_path, NULL, NULL, SW_SHOWNORMAL);
                 } else {
-                    char param[MAX_PATH * 2 + 16];
+                    char param[KRAM_PATH_CAP + 16];
                     snprintf(param, sizeof(param), "/select,\"%s\"", st->task->out_path);
                     ShellExecuteA(NULL, "open", "explorer.exe", param, NULL, SW_SHOWNORMAL);
                 }
