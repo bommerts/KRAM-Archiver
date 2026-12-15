@@ -127,6 +127,70 @@ static bool aligned_records(const uint8_t *sample) {
     return total >= 16 && peak * 8 >= total * 7;
 }
 
+/* Each folder worker gets a short-lived search table. Tune its size to the
+ * smaller blocks, so even Max can search on several cores at once. */
+static bool folder_frame(const uint8_t *src, size_t len, kram_mode_t mode,
+                         bool planes, kram_buf_t *dst) {
+    dst->len = 0;
+    int level = 1, table = 14, match = 7, target = 0, search = 1;
+    ZSTD_strategy strategy = ZSTD_fast;
+    if (mode == MODE_BALANCED) {
+        /* A small table favours recent matches in numeric logs. Use two
+         * match lengths for more varied data, including source code. */
+        size_t n = len < 8192 ? len : 8192, digits = 0, lines = 0;
+        for (size_t i = 0; i < n; i++) {
+            digits += src[i] >= '0' && src[i] <= '9';
+            lines += src[i] == '\n';
+        }
+        level = 3;
+        if (lines >= 4 && digits * 8 > n) {
+            table = 12;
+            match = 6;
+        } else {
+            strategy = ZSTD_dfast;
+            table = 15;
+            match = 5;
+        }
+    } else if (mode != MODE_FAST) {
+        if (dense_binary(src, len)) return true;
+        level = 17;
+        strategy = ZSTD_btopt;
+        table = 17;
+        match = 4;
+        target = 64;
+        /* Numeric byte planes have many short matches with identical prefixes. */
+        if (planes) search = 4;
+    }
+    ZSTD_CCtx *cctx = ZSTD_createCCtx();
+    if (!cctx) return false;
+    bool ok = !ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level)) &&
+              !ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_strategy, strategy)) &&
+              !ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_hashLog, table)) &&
+              !ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_chainLog, table)) &&
+              !ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_minMatch, match)) &&
+              !ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_searchLog, search)) &&
+              !ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_targetLength, target)) &&
+              zstd_compress_frame(cctx, src, len, dst);
+    ZSTD_freeCCtx(cctx);
+    return ok;
+}
+
+bool zstd_compress_folder_block(const uint8_t *src, size_t len, kram_mode_t mode,
+                                bool planes, kram_buf_t *dst) {
+    if (!folder_frame(src, len, mode, planes, dst)) return false;
+    if ((mode == MODE_MAX || mode == MODE_NEURAL) && dst->len) {
+        /* A deeper search can miss the short repeats that Balanced finds. */
+        kram_buf_t other = {0};
+        if (folder_frame(src, len, MODE_BALANCED, false, &other) && other.len && other.len < dst->len) {
+            kram_buf_t swap = *dst;
+            *dst = other;
+            other = swap;
+        }
+        buf_free(&other);
+    }
+    return true;
+}
+
 bool zstd_compress_block(void **context, const uint8_t *src, size_t len, int level, kram_buf_t *dst) {
     dst->len = 0;
     if (dense_binary(src, len)) return true; /* Store the original block. */

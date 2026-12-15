@@ -339,7 +339,7 @@ bool tx_bmp_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
 bool tx_wav_forward(const uint8_t *data, size_t len, kram_tx_out_t *out);
 bool tx_wav_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams, size_t ns, kram_buf_t *out);
 
-bool tx_float_forward(const uint8_t *data, size_t len, int elem_size, kram_tx_out_t *out);
+bool tx_float_forward(const uint8_t *data, size_t len, int elem_size, bool quick, kram_tx_out_t *out);
 bool tx_float_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams, size_t ns, kram_buf_t *out);
 
 bool tx_json_forward(const uint8_t *data, size_t len, kram_tx_out_t *out);
@@ -441,6 +441,8 @@ void pool_build_buckets(kram_chunk_pool_t *p,
 /* Backends (Zstd, LZMA2, rANS, Neural) */
 bool zstd_compress_buf(const uint8_t *src, size_t len, int level, bool ldm, kram_buf_t *dst);
 bool zstd_compress_block(void **context, const uint8_t *src, size_t len, int level, kram_buf_t *dst);
+bool zstd_compress_folder_block(const uint8_t *src, size_t len, kram_mode_t mode,
+                                bool planes, kram_buf_t *dst);
 void zstd_free_block_context(void *context);
 bool zstd_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst);
 bool lzma2_compress_buf(const uint8_t *src, size_t len, int level, kram_buf_t *dst);

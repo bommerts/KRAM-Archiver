@@ -75,10 +75,10 @@ void tx_forward(const char *path, kram_buf_t *input, int depth, bool keep_input,
             ok = tx_xml_forward(data, len, out);
             break;
         case DTYPE_FLOAT32:
-            ok = tx_float_forward(data, len, 4, out);
+            ok = tx_float_forward(data, len, 4, false, out);
             break;
         case DTYPE_FLOAT64:
-            ok = tx_float_forward(data, len, 8, out);
+            ok = tx_float_forward(data, len, 8, false, out);
             break;
         case DTYPE_PE_ELF:
             ok = tx_pe_x64_forward(data, len, out);

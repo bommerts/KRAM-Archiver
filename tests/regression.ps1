@@ -312,6 +312,44 @@ try {
         }
     }
 
+    # Exercise exact copies, versions with changed middles and numeric
+    # streams with trailing bytes. The large run spans several batches.
+    $folder = "$root/folder"
+    New-Item -ItemType Directory -Path "$folder/sub" | Out-Null
+    [IO.File]::WriteAllBytes("$folder/sub/empty", [byte[]]@())
+    [IO.File]::WriteAllBytes("$folder/data.bin", $noise)
+    [IO.File]::WriteAllBytes("$folder/sub/copy.bin", $noise)
+    foreach ($ext in 'f32','f64') {
+        $path = "$folder/odd.$ext"
+        [IO.File]::WriteAllBytes($path, $bytes)
+        [IO.File]::AppendAllText($path, 'end')
+        Copy-Item -LiteralPath $path -Destination "$folder/sub/odd.$ext"
+    }
+    $copies = if ($Large) { 22 } else { 4 }
+    foreach ($i in 1..$copies) {
+        $file = [IO.File]::Open("$folder/$i.dat", [IO.FileMode]::CreateNew)
+        try {
+            $file.WriteByte(19)
+            $file.Position = 7MB + 31
+            $file.WriteByte($i % 3)
+            $file.Position = 16MB + 7
+            $file.WriteByte(29)
+        } finally { $file.Dispose() }
+    }
+    foreach ($mode in 'fast','balanced','max') {
+        $archive = "$root/folder-$mode.krm"
+        Invoke-KramTest @('pack', $folder, $archive, '--mode', $mode)
+        Invoke-KramTest @('verify', $archive)
+        Invoke-KramTest @('unpack', $archive, "$root/folder-$mode")
+        if (@(Get-ChildItem "$root/folder-$mode" -File -Recurse).Count -ne $copies + 7) {
+            throw "Wrong file count for $mode folder"
+        }
+        foreach ($item in Get-ChildItem -LiteralPath $folder -File -Recurse) {
+            $relative = [IO.Path]::GetRelativePath($folder, $item.FullName)
+            Assert-SameFile $item.FullName "$root/folder-$mode/$relative"
+        }
+    }
+
     $many = "$root/many"
     New-Item -ItemType Directory -Path $many | Out-Null
     foreach ($i in 1..300) { [IO.File]::WriteAllText("$many/$i.txt", "item $i") }

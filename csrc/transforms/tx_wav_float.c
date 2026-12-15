@@ -385,8 +385,7 @@ static inline uint64_t sortable_to_f64(uint64_t u) {
 }
 
 static void float_apply_mode(const uint8_t *data, size_t n, int elem, int mode, uint8_t *dst) {
-    /* First compute residual array, then transpose bytes (MSB plane first) */
-    uint8_t *tmp = (uint8_t *)malloc(n * (size_t)elem);
+    /* Write the most significant byte plane first, directly into the output. */
     if (elem == 4) {
         uint32_t p1 = 0, p2 = 0, p3 = 0;
         float fp1 = 0.0f, fp2 = 0.0f;
@@ -410,7 +409,7 @@ static void float_apply_mode(const uint8_t *data, size_t n, int elem, int mode, 
                 outv = raw ^ pu;
                 fp2 = fp1; fp1 = f;
             }
-            wr_u32le(tmp + i * 4, outv);
+            for (size_t b = 0; b < 4; b++) dst[(3 - b) * n + i] = (uint8_t)(outv >> (8 * b));
         }
     } else {
         uint64_t p1 = 0, p2 = 0, p3 = 0;
@@ -435,15 +434,9 @@ static void float_apply_mode(const uint8_t *data, size_t n, int elem, int mode, 
                 outv = raw ^ pu;
                 fp2 = fp1; fp1 = f;
             }
-            for (int b = 0; b < 8; b++) tmp[i * 8 + b] = (uint8_t)(outv >> (b * 8));
+            for (size_t b = 0; b < 8; b++) dst[(7 - b) * n + i] = (uint8_t)(outv >> (8 * b));
         }
     }
-    /* Byte-plane transpose (MSB plane first for best LZ/rANS locality) */
-    for (int b = 0; b < elem; b++) {
-        uint8_t *plane = dst + (size_t)(elem - 1 - b) * n;
-        for (size_t i = 0; i < n; i++) plane[i] = tmp[i * (size_t)elem + b];
-    }
-    free(tmp);
 }
 
 static double estimate_shannon_bytes(const uint8_t *buf, size_t n, uint32_t *pairs) {
@@ -468,19 +461,20 @@ static double estimate_shannon_bytes(const uint8_t *buf, size_t n, uint32_t *pai
     return h / 8.0;
 }
 
-bool tx_float_forward(const uint8_t *data, size_t len, int elem_size, kram_tx_out_t *out) {
+bool tx_float_forward(const uint8_t *data, size_t len, int elem_size, bool quick, kram_tx_out_t *out) {
     if ((elem_size != 4 && elem_size != 8) || len < (size_t)elem_size * 16) return false;
     size_t n = len / (size_t)elem_size;
     size_t rem = len % (size_t)elem_size;
 
-    /* Evaluate all 6 modes on sample (up to 65536 elements) via plane entropy */
-    size_t sample_n = n < 65536 ? n : 65536;
+    /* For folder batches, sample fewer values and use only integer predictors. */
+    size_t limit = quick ? 4096 : 65536;
+    size_t sample_n = n < limit ? n : limit;
     uint8_t *sample_buf = (uint8_t *)malloc(sample_n * (size_t)elem_size);
     if (!sample_buf) return false;
     uint32_t *pairs = sample_n == 65536 ? malloc(65536 * sizeof(*pairs)) : NULL;
     int best_mode = 0;
     double best_score = 1e30;
-    for (int m = 0; m < 6; m++) {
+    for (int m = 0; m < (quick ? 5 : 6); m++) {
         float_apply_mode(data, sample_n, elem_size, m, sample_buf);
         double score = 0.0;
         for (int b = 0; b < elem_size; b++) {
@@ -547,7 +541,8 @@ bool tx_float_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *stream
                 float f; memcpy(&f, &raw, 4);
                 fp2 = fp1; fp1 = f;
             }
-            buf_append_u32le(out, raw);
+            wr_u32le(out->data + out->len, raw);
+            out->len += 4;
         }
     } else {
         uint64_t p1 = 0, p2 = 0, p3 = 0;
@@ -575,7 +570,9 @@ bool tx_float_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *stream
                 double f; memcpy(&f, &raw, 8);
                 fp2 = fp1; fp1 = f;
             }
-            buf_append_u64le(out, raw);
+            wr_u32le(out->data + out->len, (uint32_t)raw);
+            wr_u32le(out->data + out->len + 4, (uint32_t)(raw >> 32));
+            out->len += 8;
         }
     }
     if (rem > 0) buf_append(out, src + (size_t)n * (size_t)elem, (size_t)rem);

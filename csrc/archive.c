@@ -4,6 +4,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -212,29 +213,47 @@ static void par_compress_bucket(size_t job, void *arg) {
     release_bucket(ctx, i);
 }
 
-/* Large jobs use ordinary v3 raw recipes. Spool compressed buckets beside
- * the target so the header can be written once their exact sizes are known. */
+/* Large jobs keep bounded batches in memory. Only jobs exceeding a batch
+ * need a spool file while the compressed sizes for the header are unknown. */
 #define BLOCK_BYTES (8u * 1024 * 1024)
 #define SMALL_JOB_BYTES (64u * 1024 * 1024)
 #define BLOCK_WORKERS 16
+#define FOLDER_SHARE_MIN (64u * 1024)
+#define FOLDER_BLOCK_MIB 2u
+#define FOLDER_BLOCK (FOLDER_BLOCK_MIB * 1024 * 1024)
+#define FOLDER_STREAM_BYTES (128u * 1024 * 1024)
+/* Allow a third of the work budget for input, a third for compressed
+ * blocks, and the rest for the active workers. */
+#define FOLDER_BUDGET_MIB 1024u
+#define FOLDER_SLOTS (FOLDER_BUDGET_MIB / (3 * FOLDER_BLOCK_MIB))
 
 typedef struct {
     kram_buf_t raw, packed;
     void *zstd;
+    bool planes;
 } block_slot_t;
 
 typedef struct {
-    block_slot_t slots[BLOCK_WORKERS];
+    block_slot_t slots[FOLDER_SLOTS];
     size_t full, capacity, recipe_capacity;
-    int level;
+    uint16_t *group_sizes;
+    int workers;
+    int level; /* Zero selects the folder settings for this mode. */
+    kram_mode_t mode;
     kram_prog_span_t progress;
 } block_batch_t;
 
 static void compress_block(size_t i, void *arg) {
     block_batch_t *batch = arg;
     block_slot_t *slot = &batch->slots[i];
-    if (!zstd_compress_block(&slot->zstd, slot->raw.data, slot->raw.len, batch->level, &slot->packed))
-        slot->packed.len = 0;
+    const kram_buf_t *raw = &slot->raw;
+    bool ok = batch->level
+        ? zstd_compress_block(&slot->zstd, raw->data, raw->len, batch->level, &slot->packed)
+        : zstd_compress_folder_block(raw->data, raw->len, batch->mode, slot->planes, &slot->packed);
+    if (!ok) slot->packed.len = 0;
+    /* A stored block already has its own copy in the input batch. */
+    if (!batch->level && (!slot->packed.len || slot->packed.len >= raw->len))
+        buf_free(&slot->packed);
     kram_prog_span_add(&batch->progress, 3 * slot->raw.len);
 }
 
@@ -247,7 +266,11 @@ static bool flush_blocks(FILE *spool, kram_manifest_t *m, block_batch_t *batch, 
         batch->full = pool_share_blocks(m, blocks, batch->full, &batch->recipe_capacity);
         kram_prog_span_add(&batch->progress, 3 * (m->total_dedup_saved - before));
     }
-    kram_parallel_for(batch->full, (int)batch->capacity, compress_block, batch);
+    /* Keep shared ranges together during verification. Removing duplicate
+     * bytes can leave a batch with fewer blocks than its capacity. */
+    if (batch->group_sizes && batch->full)
+        batch->group_sizes[m->n_buckets] = (uint16_t)batch->full;
+    kram_parallel_for(batch->full, batch->workers, compress_block, batch);
     for (size_t i = 0; i < batch->full; i++) {
         block_slot_t *slot = &batch->slots[i];
         bool compressed = slot->packed.len && slot->packed.len < slot->raw.len;
@@ -259,93 +282,331 @@ static bool flush_blocks(FILE *spool, kram_manifest_t *m, block_batch_t *batch, 
         b->sclass = SCLASS_RAW_BINARY;
         b->codec = compressed ? CODEC_ZSTD : CODEC_STORE;
         b->compressed_size = src->len;
-        if (fwrite(src->data, 1, src->len, spool) != src->len) return false;
+        if (spool && fwrite(src->data, 1, src->len, spool) != src->len) return false;
         *offset += src->len;
-        slot->raw.len = 0;
+        slot->planes = false;
+        if (spool) slot->raw.len = 0;
     }
     batch->full = 0;
     return true;
 }
 
-static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_t mode,
-                        uint64_t total, kram_pack_stats_t *stats, bool quiet) {
-    double start = kram_now_sec();
-    uint64_t count = total / BLOCK_BYTES + (total % BLOCK_BYTES != 0);
-    if (count > UINT16_MAX + 1u || list->count > KRAM_MAX_FILES) {
-        fprintf(stderr, "Input exceeds KRAM block or file count limit.\n");
-        return false;
-    }
-    kram_output_t spool, dest;
-    if (!kram_output_open(&spool, path)) return false;
-    kram_manifest_t man = {0};
-    man.version = KRAM_VERSION;
-    man.mode = mode;
-    man.total_raw_bytes = total;
-    man.files = (kram_file_entry_t *)calloc(list->count, sizeof(*man.files));
-    man.chunks = (kram_chunk_rec_t *)calloc(list->count + (size_t)count, sizeof(*man.chunks));
-    man.buckets = count ? (kram_bucket_rec_t *)calloc((size_t)count, sizeof(*man.buckets)) : NULL;
-    kram_buf_t header = {0}, packed = {0};
-    block_batch_t batch = {0};
-    /* In a single file, each pending block owns one provisional chunk. */
-    if (list->count == 1) batch.recipe_capacity = (size_t)count + 1;
-    batch.level = mode == MODE_FAST ? 4 : (mode == MODE_BALANCED ? 7 : 17);
-    batch.capacity = (size_t)worker_limit(kram_work_mib(512), batch.level >= 17 ? 32 : 24, BLOCK_WORKERS);
-    uint64_t offset = 0, size = 0;
-    bool ok = false;
-    if (!man.files || !man.chunks || (count && !man.buckets)) goto cleanup;
-    kram_buf_t *block = &batch.slots[0].raw;
-    buf_init_cap(block, BLOCK_BYTES);
-    /* Reading a larger batch must not report compression as already done. */
-    kram_prog_span_init(&batch.progress, 0.02, 0.83, total * 4, "Compressing in blocks...");
-    for (size_t i = 0; i < list->count; i++) {
-        const kram_in_file_t *item = &list->items[i];
-        kram_file_entry_t *f = &man.files[man.n_files++];
+static bool pack_stream_blocks(const kram_in_file_t *items, size_t count, kram_manifest_t *man,
+                               block_batch_t *batch, FILE *spool, uint64_t *offset) {
+    kram_buf_t *block = &batch->slots[0].raw;
+    size_t block_size = batch->level ? BLOCK_BYTES : FOLDER_BLOCK;
+    for (size_t i = 0; i < count; i++) {
+        const kram_in_file_t *item = &items[i];
+        kram_file_entry_t *f = &man->files[man->n_files++];
         f->path = _strdup(item->rel_path);
         f->raw_size = item->size;
         f->root.kind = TX_RAW;
         f->root.n_streams = 1;
         kram_stream_recipe_t *s = f->root.streams = (kram_stream_recipe_t *)calloc(1, sizeof(*s));
-        if (!s || !f->path) goto cleanup;
+        if (!s || !f->path) return false;
         s->sclass = SCLASS_RAW_BINARY;
         s->raw_len = item->size;
-        s->chunk_ids = (uint32_t *)malloc((size_t)(item->size / BLOCK_BYTES + 2) * sizeof(uint32_t));
-        if (!s->chunk_ids) goto cleanup;
+        s->chunk_ids = (uint32_t *)malloc((size_t)(item->size / block_size + 2) * sizeof(uint32_t));
+        if (!s->chunk_ids) return false;
         FILE *fp = kram_open_read(item->full_path);
-        if (!fp) goto cleanup;
+        if (!fp) return false;
         blake3_hasher hash;
         blake3_hasher_init(&hash);
         uint64_t left = item->size;
         while (left) {
-            if (!block->data) buf_init_cap(block, BLOCK_BYTES);
-            size_t n = BLOCK_BYTES - block->len;
+            if (!block->data) buf_init_cap(block, block_size);
+            size_t n = block_size - block->len;
             if (n > left) n = (size_t)left;
-            if (fread(block->data + block->len, 1, n, fp) != n) { fclose(fp); goto cleanup; }
+            if (fread(block->data + block->len, 1, n, fp) != n) { fclose(fp); return false; }
             blake3_hasher_update(&hash, block->data + block->len, n);
-            kram_chunk_rec_t *chunk = &man.chunks[man.n_chunks];
-            s->chunk_ids[s->n_chunks++] = (uint32_t)man.n_chunks++;
-            chunk->bucket_id = (uint16_t)(man.n_buckets + batch.full);
+            kram_chunk_rec_t *chunk = &man->chunks[man->n_chunks];
+            s->chunk_ids[s->n_chunks++] = (uint32_t)man->n_chunks++;
+            chunk->bucket_id = (uint16_t)(man->n_buckets + batch->full);
             chunk->offset_in_bucket = block->len;
             chunk->len = n;
             block->len += n;
             left -= n;
-            kram_prog_span_add(&batch.progress, n);
-            if (block->len == BLOCK_BYTES) {
-                if (++batch.full == batch.capacity && !flush_blocks(spool.fp, &man, &batch, &offset)) {
+            kram_prog_span_add(&batch->progress, n);
+            if (block->len == block_size) {
+                if (++batch->full == batch->capacity && !flush_blocks(spool, man, batch, offset)) {
                     fclose(fp);
-                    goto cleanup;
+                    return false;
                 }
-                block = &batch.slots[batch.full].raw;
+                block = &batch->slots[batch->full].raw;
             }
         }
         bool complete = fgetc(fp) == EOF && !ferror(fp);
         fclose(fp);
-        if (!complete) goto cleanup;
+        if (!complete) return false;
         blake3_hasher_finalize(&hash, f->blake3, 32);
     }
-    if (block->len) batch.full++;
-    if (batch.full && !flush_blocks(spool.fp, &man, &batch, &offset)) goto cleanup;
-    block = &batch.slots[0].raw;
-    if (fflush(spool.fp) || kram_seek(spool.fp, 0, SEEK_SET)) goto cleanup;
+    if (block->len) batch->full++;
+    if (batch->full && !flush_blocks(spool, man, batch, offset)) return false;
+    return true;
+}
+
+/* Place related files next to one another without reordering the input list.
+ * Each file has a disjoint slice of the batch until every reader has joined. */
+typedef struct {
+    const kram_in_file_t *item;
+    const char *name, *ext;
+    kram_file_entry_t *entry;
+    uint8_t *data;
+    bool ok;
+} folder_file_t;
+
+static int compare_folder_files(const void *a, const void *b) {
+    const folder_file_t *x = a, *y = b;
+    int cmp = _stricmp(x->ext, y->ext);
+    if (!cmp) cmp = _stricmp(x->name, y->name);
+    return cmp ? cmp : strcmp(x->item->rel_path, y->item->rel_path);
+}
+
+typedef struct {
+    folder_file_t *files;
+    kram_prog_span_t *progress;
+} folder_read_t;
+
+static void read_folder_file(size_t index, void *ctx) {
+    folder_read_t *read = ctx;
+    folder_file_t *job = &read->files[index];
+    const kram_in_file_t *item = job->item;
+    FILE *fp = kram_open_read(item->full_path);
+    if (!fp) return;
+    size_t n = (size_t)item->size;
+    bool complete = fread(job->data, 1, n, fp) == n && fgetc(fp) == EOF && !ferror(fp);
+    fclose(fp);
+    if (!complete) return;
+    kram_blake3(job->data, n, job->entry->blake3);
+
+    /* Byte planes have exactly the input length, including the trailing bytes. */
+    if (n >= 65536 && n <= BLOCK_BYTES) {
+        int elem = !_stricmp(job->ext, "f32") ? 4 : !_stricmp(job->ext, "f64") ? 8 : 0;
+        kram_tx_out_t tx = {0};
+        if (elem && tx_float_forward(job->data, n, elem, true, &tx)) {
+            kram_tx_node_t *root = &job->entry->root;
+            memcpy(job->data, tx.streams[0].data.data, n);
+            root->kind = tx.kind;
+            root->meta = tx.meta;
+            buf_init(&tx.meta);
+            tx_out_free(&tx);
+        }
+    }
+    job->ok = true;
+    kram_prog_span_add(read->progress, n + 4096ULL);
+}
+
+/* A recipe can reference a range of an earlier file as well as new bytes.
+ * Split at block boundaries so existing v3 readers need no special case. */
+static void folder_span(kram_manifest_t *m, kram_stream_recipe_t *s, size_t pos, size_t n) {
+    while (n) {
+        size_t offset = pos % FOLDER_BLOCK;
+        size_t take = FOLDER_BLOCK - offset;
+        if (take > n) take = n;
+        s->chunk_ids[s->n_chunks++] = (uint32_t)m->n_chunks;
+        m->chunks[m->n_chunks++] = (kram_chunk_rec_t){
+            (uint16_t)(m->n_buckets + pos / FOLDER_BLOCK), offset, take };
+        pos += take;
+        n -= take;
+    }
+}
+
+/* A batch can share a file's recipe only after comparing all stored bytes.
+ * A hash collision or allocation failure in the lookup table just loses a match. */
+static bool layout_folder_batch(folder_file_t *files, size_t count, kram_manifest_t *m,
+                                block_batch_t *batch, uint8_t *raw) {
+    size_t bins = 256, used = 0;
+    while (bins < count * 2 && bins < 65536) bins *= 2;
+    folder_file_t **seen = calloc(bins, sizeof(*seen));
+    size_t base = 0, base_len = 0;
+    for (size_t i = 0; i < count; i++) {
+        folder_file_t *file = &files[i];
+        kram_file_entry_t *f = file->entry;
+        size_t n = (size_t)f->raw_size;
+        if (!file->ok) { free(seen); return false; }
+        kram_stream_recipe_t *s = f->root.streams = calloc(1, sizeof(*s));
+        if (!s) { free(seen); return false; }
+        f->root.n_streams = 1;
+        s->sclass = f->root.kind == TX_FLOAT_SHUF ? SCLASS_FLOAT_PLANES : SCLASS_RAW_BINARY;
+        s->raw_len = n;
+        if (!n) continue;
+        /* Each of at most three ranges may have two partial blocks. */
+        size_t refs = n / FOLDER_BLOCK + (n >= FOLDER_SHARE_MIN ? 6 : 2);
+        s->chunk_ids = malloc(refs * sizeof(*s->chunk_ids));
+        if (!s->chunk_ids) { free(seen); return false; }
+        size_t key = rd_u32le(f->blake3) & (bins - 1);
+        folder_file_t *prev = seen ? seen[key] : NULL;
+        if (prev && prev->entry->raw_size == n && !memcmp(prev->entry->blake3, f->blake3, 32) &&
+            !memcmp(prev->data, file->data, n)) {
+            const kram_stream_recipe_t *same = prev->entry->root.streams;
+            s->n_chunks = same->n_chunks;
+            memcpy(s->chunk_ids, same->chunk_ids, s->n_chunks * sizeof(*s->chunk_ids));
+            m->total_dedup_saved += n;
+            kram_prog_span_add(&batch->progress, 3 * n);
+            continue;
+        }
+        /* Similar versions often have only a new header, tail or middle.
+         * Compare against the last complete file, never a compacted fragment. */
+        size_t head = 0, tail = 0;
+        if (base_len && n >= FOLDER_SHARE_MIN) {
+            size_t common = n < base_len ? n : base_len;
+            const size_t step = 4096;
+            while (common - head >= step &&
+                   !memcmp(raw + base + head, file->data + head, step)) head += step;
+            while (common - head - tail >= step &&
+                   !memcmp(raw + base + base_len - tail - step, file->data + n - tail - step, step)) tail += step;
+            if (head + tail < FOLDER_SHARE_MIN) head = tail = 0;
+        }
+        if (head + tail) {
+            m->total_dedup_saved += head + tail;
+            kram_prog_span_add(&batch->progress, 3 * (head + tail));
+        } else {
+            if (seen) seen[key] = file;
+            if (n >= FOLDER_SHARE_MIN) {
+                base = used;
+                base_len = n;
+            }
+        }
+        size_t middle = n - head - tail;
+        if (middle && raw + used != file->data + head)
+            memmove(raw + used, file->data + head, middle);
+        file->data = raw + used;
+        folder_span(m, s, base, head);
+        folder_span(m, s, used, middle);
+        if (middle && f->root.kind == TX_FLOAT_SHUF) {
+            for (size_t j = used / FOLDER_BLOCK; j <= (used + middle - 1) / FOLDER_BLOCK; j++)
+                batch->slots[j].planes = true;
+        }
+        folder_span(m, s, base + base_len - tail, tail);
+        used += middle;
+    }
+    free(seen);
+    batch->full = (used + FOLDER_BLOCK - 1) / FOLDER_BLOCK;
+    for (size_t i = 0; i < batch->full; i++) {
+        kram_buf_t *b = &batch->slots[i].raw;
+        b->len = used - i * FOLDER_BLOCK;
+        if (b->len > FOLDER_BLOCK) b->len = FOLDER_BLOCK;
+    }
+    return true;
+}
+
+static bool pack_folder_batches(const kram_in_list_t *list, folder_file_t *files, uint8_t *raw,
+                                kram_manifest_t *m, block_batch_t *batch, FILE *spool, uint64_t *offset) {
+    size_t limit = batch->capacity * FOLDER_BLOCK;
+    for (size_t i = 0; i < batch->capacity; i++)
+        batch->slots[i].raw.data = raw + i * FOLDER_BLOCK;
+    for (size_t i = 0; i < list->count; i++) {
+        files[i].item = &list->items[i];
+        files[i].name = kram_get_basename(files[i].item->rel_path);
+        files[i].ext = kram_get_ext(files[i].name);
+    }
+    qsort(files, list->count, sizeof(*files), compare_folder_files);
+    while (m->n_files < list->count) {
+        size_t first = m->n_files, bytes = 0;
+        /* Stream an oversized file by itself. Neighbouring files still use
+         * parallel reads and can share a recipe within their own batch. */
+        if (files[first].item->size > limit) {
+            if (!pack_stream_blocks(files[first].item, 1, m, batch, spool, offset)) return false;
+            kram_prog_span_add(&batch->progress, 4096);
+            continue;
+        }
+        do {
+            folder_file_t *job = &files[m->n_files];
+            const kram_in_file_t *item = job->item;
+            if (item->size > limit - bytes) break;
+            job->entry = &m->files[m->n_files++];
+            job->entry->path = _strdup(item->rel_path);
+            if (!job->entry->path) return false;
+            job->entry->raw_size = item->size;
+            job->entry->root.kind = TX_RAW;
+            job->data = raw + bytes;
+            bytes += (size_t)item->size;
+        } while (m->n_files < list->count);
+        size_t count = m->n_files - first;
+        if (!count) return false;
+        int readers = bytes / count >= 32768 ? 12 : 8;
+        if (readers > batch->workers) readers = batch->workers;
+        folder_read_t jobs = { files + first, &batch->progress };
+        kram_parallel_for(count, readers, read_folder_file, &jobs);
+        if (!layout_folder_batch(files + first, count, m, batch, raw) ||
+            !flush_blocks(spool, m, batch, offset)) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    const kram_manifest_t *manifest;
+    const kram_buf_t *raw;
+    size_t rejected;
+    block_batch_t *batch;
+} pack_check_t;
+
+static bool check_new_archive(const char *path, void *ctx);
+
+static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_t mode,
+                        uint64_t total, kram_pack_stats_t *stats, bool quiet) {
+    double start = kram_now_sec();
+    if (list->count > KRAM_MAX_FILES || total > (UINT16_MAX + 1ULL) * BLOCK_BYTES) {
+        fprintf(stderr, "Input exceeds KRAM block or file count limit.\n");
+        return false;
+    }
+    block_batch_t batch = {0};
+    unsigned budget = kram_work_mib(FOLDER_BUDGET_MIB);
+    size_t room = (size_t)(budget / (3 * FOLDER_BLOCK_MIB)) * FOLDER_BLOCK;
+    /* Keep a whole job together when it avoids a spool. Otherwise two
+     * blocks per worker at full parallelism are enough to keep the CPU busy. */
+    if (total > room && room > FOLDER_STREAM_BYTES) room = FOLDER_STREAM_BYTES;
+    bool folder = list->count > 1 && budget >= 128 && kram_cpu_count() > 1;
+    /* Consecutive whole-file batches together exceed one full batch.
+     * Reserve an extra partial block for each possible batch boundary. */
+    uint64_t count = (total + FOLDER_BLOCK - 1) / FOLDER_BLOCK;
+    if (total > room) count += 2 * (total / room) + 1;
+    if (count > UINT16_MAX + 1u) folder = false;
+    if (!folder) count = (total + BLOCK_BYTES - 1) / BLOCK_BYTES;
+    bool direct = folder && total <= room;
+    kram_output_t spool = {0}, dest = {0};
+    if (!kram_output_open(direct ? &dest : &spool, path)) return false;
+    kram_manifest_t man = {0};
+    man.version = KRAM_VERSION;
+    man.mode = mode;
+    man.total_raw_bytes = total;
+    man.files = calloc(list->count, sizeof(*man.files));
+    /* New data adds one span per file plus block crossings. Allow two
+     * extra partial blocks at each end of a file that can share ranges. */
+    size_t chunks = list->count + (size_t)count;
+    if (folder) {
+        for (size_t i = 0; i < list->count; i++)
+            if (list->items[i].size >= FOLDER_SHARE_MIN) chunks += 4;
+    }
+    man.chunks = calloc(chunks, sizeof(*man.chunks));
+    man.buckets = count ? calloc((size_t)count, sizeof(*man.buckets)) : NULL;
+    kram_buf_t header = {0}, packed = {0};
+    uint64_t offset = 0, size = 0;
+    bool ok = false;
+    uint8_t *raw = NULL;
+    folder_file_t *files = NULL;
+    if (!man.files || !man.chunks || (count && !man.buckets)) goto cleanup;
+    batch.mode = mode;
+    if (folder) {
+        batch.capacity = direct ? (size_t)count : room / FOLDER_BLOCK;
+        if (!direct) batch.group_sizes = calloc((size_t)count, sizeof(*batch.group_sizes));
+        batch.workers = worker_limit(budget / 3, mode == MODE_MAX || mode == MODE_NEURAL ? 6 : 3, 32);
+        kram_prog_span_init(&batch.progress, 0.02, 0.83, total * 4 + list->count * 4096ULL,
+                            "Compressing in blocks...");
+        files = calloc(list->count, sizeof(*files));
+        raw = malloc(total < room ? (size_t)total + 1 : room);
+        if (!files || !raw || !pack_folder_batches(list, files, raw, &man, &batch, spool.fp, &offset))
+            goto cleanup;
+    } else {
+        /* A single file can share repeated spans inside each batch. */
+        if (list->count == 1) batch.recipe_capacity = (size_t)count + 1;
+        batch.level = mode == MODE_FAST ? 4 : mode == MODE_BALANCED ? 7 : 17;
+        batch.workers = worker_limit(kram_work_mib(512), batch.level >= 17 ? 32 : 24, BLOCK_WORKERS);
+        batch.capacity = (size_t)batch.workers;
+        kram_prog_span_init(&batch.progress, 0.02, 0.83, total * 4, "Compressing in blocks...");
+        if (!pack_stream_blocks(list->items, list->count, &man, &batch, spool.fp, &offset)) goto cleanup;
+    }
+    if (!direct && (fflush(spool.fp) || kram_seek(spool.fp, 0, SEEK_SET))) goto cleanup;
     manifest_encode(&man, &header);
     if (header.len > KRAM_MANIFEST_LIMIT) goto cleanup;
     bool compressed = zstd_compress_buf(header.data, header.len, 5, false, &packed) && packed.len < header.len;
@@ -354,28 +615,47 @@ static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_
     prefix[KRAM_MAGIC_LEN] = compressed ? CODEC_ZSTD : CODEC_STORE;
     for (int j = 0; j < 4; j++) prefix[KRAM_MAGIC_LEN + 1 + j] = (uint8_t)(meta->len >> (8*j));
     size = sizeof(prefix) + meta->len + offset;
-    if (!kram_output_open(&dest, path)) goto cleanup;
+    if (!direct && !kram_output_open(&dest, path)) goto cleanup;
     ok = fwrite(prefix, 1, sizeof(prefix), dest.fp) == sizeof(prefix) &&
          fwrite(meta->data, 1, meta->len, dest.fp) == meta->len;
-    for (uint64_t pos = 0; ok && pos < offset;) {
-        size_t n = offset - pos > BLOCK_BYTES ? BLOCK_BYTES : (size_t)(offset - pos);
-        ok = fread(block->data, 1, n, spool.fp) == n && fwrite(block->data, 1, n, dest.fp) == n;
-        pos += n;
-        kram_progress_report(0.85 + 0.12 * (double)pos / offset, "Writing archive...");
+    if (direct) {
+        for (size_t i = 0; ok && i < man.n_buckets; i++) {
+            const kram_bucket_rec_t *b = &man.buckets[i];
+            const block_slot_t *slot = &batch.slots[i];
+            const uint8_t *data = b->codec == CODEC_STORE ? slot->raw.data : slot->packed.data;
+            size_t n = (size_t)b->compressed_size;
+            ok = fwrite(data, 1, n, dest.fp) == n;
+            kram_progress_report(0.85 + 0.12 * (i + 1) / man.n_buckets, "Writing archive...");
+        }
+    } else {
+        uint8_t *scratch = batch.slots[0].raw.data;
+        for (uint64_t pos = 0; ok && pos < offset;) {
+            size_t n = offset - pos > BLOCK_BYTES ? BLOCK_BYTES : (size_t)(offset - pos);
+            ok = fread(scratch, 1, n, spool.fp) == n && fwrite(scratch, 1, n, dest.fp) == n;
+            pos += n;
+            kram_progress_report(0.85 + 0.12 * (double)pos / offset, "Writing archive...");
+        }
     }
-    if (!ok) kram_output_abort(&dest);
 cleanup:
-    kram_output_abort(&spool);
+    if (!ok && dest.fp) kram_output_abort(&dest);
+    if (spool.fp) kram_output_abort(&spool);
+    free(files);
     buf_free(&header);
     buf_free(&packed);
+    if (ok && folder) {
+        pack_check_t check = { .manifest = &man, .rejected = SIZE_MAX, .batch = &batch };
+        ok = kram_output_finish_checked(&dest, check_new_archive, &check);
+    }
+    free(batch.group_sizes);
+    free(raw);
     for (size_t i = 0; i < batch.capacity; i++) {
-        buf_free(&batch.slots[i].raw);
+        if (!folder) buf_free(&batch.slots[i].raw);
         buf_free(&batch.slots[i].packed);
         zstd_free_block_context(batch.slots[i].zstd);
     }
     uint64_t shared = man.total_dedup_saved;
     manifest_free(&man);
-    if (!ok || !kram_output_finish(&dest, list->count, total)) return false;
+    if (!ok || (!folder && !kram_output_finish(&dest, list->count, total))) return false;
     if (stats) {
         stats->file_count = list->count;
         stats->total_raw_bytes = total;
@@ -388,14 +668,6 @@ cleanup:
                        list->count, total / 1048576.0, size / 1048576.0, path);
     return true;
 }
-
-typedef struct {
-    const kram_manifest_t *manifest;
-    const kram_buf_t *raw;
-    size_t rejected;
-} pack_check_t;
-
-static bool check_new_archive(const char *path, void *ctx);
 
 /* When a large final dictionary would overlap several MiB of finished
  * output, stage the completed buckets once, in archive order. Only the
@@ -432,7 +704,7 @@ static bool copy_staged(FILE *src, FILE *dest, size_t remaining) {
  * Keep the CPU results in memory so only a failed candidate needs replacing. */
 static bool write_solid(const char *path, kram_manifest_t *m, const bkt_comp_ctx_t *cpu,
                         kram_buf_t *neural, uint64_t *archive_size, bool *used_neural) {
-    pack_check_t check = { m, cpu->raw_bufs, SIZE_MAX };
+    pack_check_t check = { .manifest = m, .raw = cpu->raw_bufs, .rejected = SIZE_MAX };
     for (;;) {
         uint64_t offset = 0;
         *used_neural = false;
@@ -756,7 +1028,9 @@ typedef kram_reader_t reader_t;
 static void reader_close(reader_t *r) {
     if (r->fp) fclose(r->fp);
     if (r->cache) {
-        for (size_t i = 0; i < r->man.n_buckets; i++) buf_free(&r->cache[i]);
+        /* Zero capacity marks storage borrowed from the packing batch. */
+        for (size_t i = 0; i < r->man.n_buckets; i++)
+            if (r->cache[i].cap) buf_free(&r->cache[i]);
         free(r->cache);
     }
     manifest_free(&r->man);
@@ -870,7 +1144,40 @@ static bool reader_open(reader_t *r, const char *path) {
 typedef struct {
     reader_t *reader;
     size_t first;
+    bool parallel_read;
+#ifdef _WIN32
+    HANDLE handle;
+#endif
 } decode_batch_t;
+
+/* Read at an independent offset so one worker can decode while another
+ * reads. The original FILE's seek position is private to the caller. */
+static bool read_block_at(const decode_batch_t *batch, uint64_t at, uint8_t *data, size_t n) {
+#ifdef _WIN32
+    OVERLAPPED ov = {0};
+    ov.Offset = (DWORD)at;
+    ov.OffsetHigh = (DWORD)(at >> 32);
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return false;
+    DWORD done = 0;
+    bool ok = (ReadFile(batch->handle, data, (DWORD)n, NULL, &ov) ||
+               GetLastError() == ERROR_IO_PENDING) &&
+              GetOverlappedResult(batch->handle, &ov, &done, TRUE) && done == n;
+    CloseHandle(ov.hEvent);
+    return ok;
+#else
+    int fd = fileno(batch->reader->fp);
+    while (n) {
+        ssize_t got = pread(fd, data, n, (off_t)at);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        at += (size_t)got;
+        data += got;
+        n -= (size_t)got;
+    }
+    return true;
+#endif
+}
 
 /* A worker owns just one cache slot. The shared file handle, cache eviction
  * and error reporting stay on the calling thread. */
@@ -879,6 +1186,39 @@ static void decode_slot(size_t index, void *arg) {
     size_t id = batch->first + index;
     const kram_bucket_rec_t *b = &batch->reader->man.buckets[id];
     kram_buf_t *raw = &batch->reader->cache[id];
+    /* Read back the saved bytes even when we can reuse the write buffers.
+     * check_new_archive has checked all lengths and codecs against the writer. */
+    pack_check_t *check = batch->reader->check;
+    if (check && check->batch) {
+        block_slot_t *s = &check->batch->slots[index];
+        size_t n = (size_t)b->compressed_size;
+        if (b->codec != CODEC_STORE && n > s->packed.cap) {
+            uint8_t *p = realloc(s->packed.data, n);
+            if (!p) return;
+            s->packed.data = p;
+            s->packed.cap = n;
+        }
+        uint8_t *buf = b->codec == CODEC_STORE ? s->raw.data : s->packed.data;
+        if (batch->parallel_read) {
+            if (!read_block_at(batch, batch->reader->payload + b->payload_offset, buf, n)) return;
+        } else if (fread(buf, 1, n, batch->reader->fp) != n) return;
+        kram_buf_t decoded = { .data = s->raw.data, .cap = (size_t)b->raw_size };
+        if (b->codec != CODEC_STORE &&
+            (!backend_decompress_cpu(b->codec, buf, n, &decoded, decoded.cap) || decoded.len != b->raw_size))
+            return;
+        raw->data = decoded.data;
+        raw->len = (size_t)b->raw_size;
+        return;
+    }
+    if (batch->parallel_read) {
+        size_t n = (size_t)b->compressed_size;
+        raw->data = malloc(n);
+        if (!raw->data || !read_block_at(batch, batch->reader->payload + b->payload_offset, raw->data, n)) {
+            buf_free(raw);
+            return;
+        }
+        raw->cap = raw->len = n;
+    }
     if (b->codec == CODEC_STORE) return;
     kram_buf_t packed = *raw;
     buf_init(raw);
@@ -922,15 +1262,34 @@ static bool load_buckets(reader_t *r, size_t first, size_t count) {
         r->held += raw->cap;
         return true;
     }
-    for (size_t i = first; i < first + count; i++) {
-        size_t n = (size_t)r->man.buckets[i].compressed_size;
-        kram_buf_t *slot = &r->cache[i];
-        slot->data = malloc(n);
-        if (!slot->data || fread(slot->data, 1, n, r->fp) != n) return false;
-        slot->len = slot->cap = n;
+    decode_batch_t batch = { .reader = r, .first = first };
+    batch.parallel_read = count > 1 && r->decode_workers > 1 && r->man.n_files > 1 &&
+                          head->sclass == SCLASS_RAW_BINARY;
+#ifdef _WIN32
+    if (batch.parallel_read) {
+        HANDLE source = (HANDLE)_get_osfhandle(_fileno(r->fp));
+        batch.handle = ReOpenFile(source, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  FILE_FLAG_OVERLAPPED);
+        if (batch.handle == INVALID_HANDLE_VALUE) batch.parallel_read = false;
     }
-    decode_batch_t batch = { r, first };
-    kram_parallel_for(count, r->decode_workers, decode_slot, &batch);
+#endif
+    bool reuse = r->check && r->check->batch;
+    if (!batch.parallel_read && !reuse) {
+        for (size_t i = first; i < first + count; i++) {
+            size_t n = (size_t)r->man.buckets[i].compressed_size;
+            kram_buf_t *slot = &r->cache[i];
+            slot->data = malloc(n);
+            if (!slot->data) return false;
+            slot->cap = n;
+            if (fread(slot->data, 1, n, r->fp) != n) return false;
+            slot->len = n;
+        }
+    }
+    int workers = reuse && !batch.parallel_read ? 1 : r->decode_workers;
+    kram_parallel_for(count, workers, decode_slot, &batch);
+#ifdef _WIN32
+    if (batch.parallel_read) CloseHandle(batch.handle);
+#endif
     if (!r->held) r->first = first;
     for (size_t i = first; i < first + count; i++) {
         const kram_bucket_rec_t *b = &r->man.buckets[i];
@@ -959,16 +1318,32 @@ static const uint8_t *read_chunk(reader_t *r, const kram_chunk_rec_t *chunk) {
     kram_buf_t *raw = &r->cache[id];
     if (!raw->data) {
         if (r->pinned) return NULL;
+        if (r->check && r->check->batch) {
+            /* Each window reuses the same input and output storage. Drop
+             * every old view before overwriting any part of that storage. */
+            const block_batch_t *batch = r->check->batch;
+            size_t capacity = batch->capacity;
+            size_t count = r->man.n_buckets - id;
+            if (count > capacity) count = capacity;
+            if (r->man.n_buckets > capacity && batch->group_sizes && batch->group_sizes[id])
+                count = batch->group_sizes[id];
+            size_t old = r->man.n_buckets - r->first;
+            if (old > capacity) old = capacity;
+            memset(r->cache + r->first, 0, old * sizeof(*r->cache));
+            if (!load_buckets(r, id, count)) return NULL;
+            return raw->data + (size_t)chunk->offset_in_bucket;
+        }
         const kram_bucket_rec_t *b = &r->man.buckets[id];
         uint64_t needed = b->raw_size;
         size_t count = 1;
         /* Shared blocks have variable lengths and can be needed again. */
         if (r->read_ahead && (b->codec != CODEC_STORE || r->man.n_files > 1 || r->shared_cache) &&
             b->sclass == SCLASS_RAW_BINARY && b->raw_size <= BLOCK_BYTES &&
-            (r->shared_cache || b->raw_size == BLOCK_BYTES) &&
+            (r->shared_cache || r->man.n_files > 1 || b->raw_size == BLOCK_BYTES) &&
             b->compressed_size <= BLOCK_BYTES && b->codec <= CODEC_ZSTD) {
             if (b->codec != CODEC_STORE) needed += b->compressed_size;
-            while (count < (size_t)r->decode_workers && id + count < r->man.n_buckets) {
+            size_t window = r->man.n_files > 1 ? FOLDER_SLOTS : (size_t)r->decode_workers;
+            while (count < window && id + count < r->man.n_buckets) {
                 const kram_bucket_rec_t *next = &r->man.buckets[id + count];
                 if (r->cache[id + count].data || next->sclass != SCLASS_RAW_BINARY ||
                     next->raw_size > BLOCK_BYTES || next->compressed_size > BLOCK_BYTES ||
@@ -998,12 +1373,19 @@ static bool gather_stream(reader_t *r, const kram_stream_recipe_t *sr, kram_buf_
     const kram_chunk_rec_t *chunks = r->man.chunks;
     const kram_chunk_rec_t *first = &chunks[sr->chunk_ids[0]];
     if (r->pinned) {
-        uint64_t pos = first->offset_in_bucket;
+        /* Borrowed blocks from a single batch occupy one contiguous buffer. */
+        const kram_chunk_rec_t *prev = first;
         size_t i;
-        for (i = 0; i < sr->n_chunks; i++) {
+        for (i = 1; i < sr->n_chunks; i++) {
             const kram_chunk_rec_t *c = &chunks[sr->chunk_ids[i]];
-            if (c->bucket_id != first->bucket_id || c->offset_in_bucket != pos) break;
-            pos += c->len;
+            if (c->bucket_id == prev->bucket_id) {
+                if (prev->offset_in_bucket + prev->len != c->offset_in_bucket) break;
+            } else {
+                const kram_buf_t *a = &r->cache[prev->bucket_id], *b = &r->cache[c->bucket_id];
+                if (a->cap || b->cap || !a->data || !b->data ||
+                    a->data + prev->offset_in_bucket + prev->len != b->data + c->offset_in_bucket) break;
+            }
+            prev = c;
         }
         if (i == sr->n_chunks) {
             dst->data = (uint8_t *)read_chunk(r, first);
@@ -1123,7 +1505,7 @@ typedef struct {
     reader_t *reader;
     const char *dir;
     const size_t *indices;
-    size_t first;
+    size_t first, spread_count;
 #ifdef _WIN32
     volatile LONG failed, completed;
 #else
@@ -1138,6 +1520,14 @@ static void unpack_file(size_t i, void *arg) {
 #else
     if (__atomic_load_n(&jobs->failed, __ATOMIC_RELAXED)) return;
 #endif
+    /* Adjacent names often share a parent directory. Interleave 32 slices
+     * so writers spend less time waiting to create files in the same folder.
+     * Each of the first 'rem' slices has one extra file. */
+    if (jobs->spread_count >= 64) {
+        const size_t lanes = 32;
+        size_t lane = i % lanes, rem = jobs->spread_count % lanes;
+        i = lane * (jobs->spread_count / lanes) + (lane < rem ? lane : rem) + i / lanes;
+    }
     size_t index = jobs->indices ? jobs->indices[i] : jobs->first + i;
     bool ok = read_entry(jobs->reader, &jobs->reader->man.files[index], jobs->dir, NULL);
 #ifdef _WIN32
@@ -1231,7 +1621,8 @@ static uint32_t bucket_mask(const kram_manifest_t *m, const kram_tx_node_t *node
 
 static bool unpack_batch(reader_t *r, const char *dir, size_t *count,
                          const size_t *indices, size_t n, int workers) {
-    unpack_jobs_t jobs = { r, dir, indices, *count, 0, 0 };
+    size_t spread_count = dir && !indices && workers > 1 ? n : 0;
+    unpack_jobs_t jobs = { r, dir, indices, *count, spread_count, 0, 0 };
     kram_parallel_for(n, workers, unpack_file, &jobs);
     *count += (size_t)jobs.completed;
     return !jobs.failed;
@@ -1284,18 +1675,29 @@ static bool unpack_groups(reader_t *r, const char *dir, size_t *count,
     return *count == m->n_files;
 }
 
+/* Only simple, independent file recipes can share the block read-ahead
+ * window. The float transform also has a single stream and no file references. */
+static bool block_recipes(const reader_t *r) {
+    if (!r->largest_transform) return true;
+    if (r->largest_transform > 2 * BLOCK_BYTES) return false;
+    for (size_t i = 0; i < r->man.n_files; i++) {
+        const kram_tx_node_t *root = &r->man.files[i].root;
+        if (root->kind != TX_RAW && (root->kind != TX_FLOAT_SHUF ||
+                                    root->n_streams != 1 || root->n_children)) return false;
+    }
+    return true;
+}
+
 /* A streaming archive can have many files in one block. Only the caller
  * may refill the cache. Workers can share it until the next block is needed. */
 static bool unpack_blocks(reader_t *r, const char *dir, size_t *count, int workers) {
     const kram_manifest_t *m = &r->man;
     while (*count < m->n_files) {
         const kram_file_entry_t *f = &m->files[*count];
-        if (f->root.kind == TX_RAW) {
-            const kram_stream_recipe_t *s = f->root.streams;
-            if (s->n_chunks && !read_chunk(r, &m->chunks[s->chunk_ids[0]])) return false;
-        }
+        const kram_stream_recipe_t *stream = f->root.streams;
+        if (stream->n_chunks && !read_chunk(r, &m->chunks[stream->chunk_ids[0]])) return false;
         size_t end = *count;
-        while (end < m->n_files && m->files[end].root.kind == TX_RAW) {
+        while (end < m->n_files) {
             const kram_stream_recipe_t *s = m->files[end].root.streams;
             size_t i = 0;
             while (i < s->n_chunks && r->cache[m->chunks[s->chunk_ids[i]].bucket_id].data) i++;
@@ -1321,15 +1723,22 @@ static bool unpack_entries(reader_t *r, const char *dir, size_t *count) {
     const kram_manifest_t *m = &r->man;
     const size_t n = m->n_files;
     unsigned work_mib = kram_work_mib(512);
-    r->decode_workers = worker_limit(work_mib, 32, BLOCK_WORKERS);
-    r->read_ahead = (uint64_t)(work_mib > 192 ? 96 : work_mib / 2) * 1024 * 1024;
+    bool blocks = n > 1 && block_recipes(r);
+    r->decode_workers = blocks ? worker_limit(work_mib, 12, 32)
+                               : worker_limit(work_mib, 32, BLOCK_WORKERS);
+    unsigned ahead = work_mib / 2;
+    /* Extraction also needs space for concurrent output, while verification
+     * can spend the full read window on decoding the next batch. */
+    unsigned limit_mib = !blocks ? 96 : (dir ? 128 : 256);
+    if (ahead > limit_mib) ahead = limit_mib;
+    r->read_ahead = (uint64_t)ahead * 1024 * 1024;
     if (n == 1 && m->total_dedup_saved && !r->largest_transform) {
         /* A compacted batch holds at most 64 MiB of distinct data. */
         uint64_t keep = (uint64_t)(work_mib < 256 ? work_mib / 4 : 64) * 1024 * 1024;
         if (keep > CACHE_BYTES) r->shared_cache = keep;
     }
     bool solid = m->n_buckets <= SCLASS_COUNT && r->largest_transform <= SMALL_JOB_BYTES;
-    bool blocks = !r->largest_transform && n > 1 && r->decode_workers > 1;
+    blocks = blocks && r->decode_workers > 1;
     bool independent = !dir || n <= 1 || ((solid || blocks) && independent_targets(m));
     if (solid) {
         uint64_t total = 0;
@@ -1386,9 +1795,17 @@ static bool check_new_archive(const char *path, void *ctx) {
              b->compressed_size == orig->compressed_size && b->codec_meta.len == 0;
     }
     for (size_t i = 0; ok && i < r.man.n_files; i++)
-        ok = !memcmp(r.man.files[i].blake3, expected->files[i].blake3, 32);
-    size_t count;
-    ok = ok && unpack_entries(&r, NULL, &count);
+        ok = !memcmp(r.man.files[i].blake3, expected->files[i].blake3, 32) &&
+             !strcmp(r.man.files[i].path, expected->files[i].path);
+    size_t count = 0;
+    if (ok && check->batch) {
+        r.decode_workers = check->batch->workers;
+        int workers = worker_limit(kram_work_mib(FOLDER_BUDGET_MIB) / 3,
+                                   r.largest_transform ? 16 : 1, r.decode_workers);
+        ok = block_recipes(&r) && unpack_blocks(&r, NULL, &count, workers) && count == r.man.n_files;
+    } else if (ok) {
+        ok = unpack_entries(&r, NULL, &count);
+    }
     reader_close(&r);
     if (!ok && check->rejected == SIZE_MAX)
         fprintf(stderr, "Archive verification failed. Output discarded.\n");

@@ -16,13 +16,15 @@ If you have ever zipped up a folder of Word documents, PDFs, photos, or project 
 
 ### Large backups
 
-Kram checks available memory at each stage. It works on more files or blocks at once when there is room, then releases the work buffers. It uses one eighth of available memory to plan the work, up to 1 GiB for file preparation and parallel Balanced or Max compression, and 512 MiB or less for other stages. This is a scheduling estimate. Individual files, compression libraries and the optional neural model need their own space.
+Kram checks available memory at each stage. It uses one eighth of available memory to plan the work, up to 1 GiB for file preparation, large folder batches and parallel Balanced or Max compression. Other stages use 512 MiB or less for planning. These are scheduling estimates. File lists, compression libraries and the optional neural model need their own space.
 
 Balanced and Max can split large streams across CPU cores. Workers share recent text and executable data so they can find matches across boundaries. Max searches farther. The archive stays compatible with the existing KRAM v3 reader. Some inputs, especially text with distant repeats, can produce slightly larger archives when split.
 
 After each job, the Windows app asks the system to reclaim unused memory. Neural mode keeps its model loaded until you exit so the next job starts faster.
 
-For KRAM jobs above 64 MiB or 4,096 files, the writer hashes files incrementally and uses blocks of up to 8 MiB with Zstd or uncompressed storage. This supports files over 4 GiB. For a single large file, Kram can store repeated sections once within each batch when they account for at least half its bytes. It compares the sections byte for byte before sharing them and verifies the full file after writing. Large jobs skip the specialized transforms, global deduplication and GPU pass, so the archive can be larger. Allow temporary space beside the destination for up to twice the compressed size.
+KRAM jobs above 64 MiB or 4,096 files use Zstd or store blocks unchanged. With enough memory and multiple cores, Kram reads folders in parallel, groups related files and compresses 2 MiB blocks. It can keep up to 340 MiB of input together to avoid a second temporary file. Larger jobs reuse up to 128 MiB of input space per batch. Kram streams oversized files separately and reuses the work buffers to read back the saved archive and verify every file before publishing it.
+
+Within each folder batch, Kram compares bytes before sharing duplicate files or matching starts and ends. It also rearranges numeric data in eligible `.f32` and `.f64` files. Max looks farther for matches in this data. Single files and jobs that exceed the smaller block count or memory limits use blocks of up to 8 MiB. A single large file can share repeated sections when they cover at least half a batch. Large jobs skip the GPU pass and most specialized transforms. Repeats across batches can increase archive size. Allow temporary space beside the destination for up to twice the compressed size.
 
 ZIP, RAR and ARJ use a queue to keep files in order while compressing them in parallel. Verification and extraction can share a read buffer for archives up to 8 MiB with many small entries. Larger archives are read in parts. Some operations still need a complete entry in memory.
 
@@ -107,7 +109,7 @@ These measurements predate automatic verification. Current archive sizes and tim
 
 ## Regression checks
 
-After building, run `pwsh -File tests/regression.ps1`. Add `-Large` to test a file over 4 GiB with about 9 GiB free for the test. Add `-Neural` on a machine with the CUDA runtime and local Qwen2.5-0.5B model to compare neural and Max sizes, check an exact GPU restore and test behavior with an empty model cache. The tests use a temporary directory and clean it up afterward.
+After building, run `pwsh -File tests/regression.ps1`. Add `-Large` to test a folder spanning multiple batches and a file over 4 GiB. Allow about 11 GiB of free space for this run. Add `-Neural` on a machine with the CUDA runtime and local Qwen2.5-0.5B model to compare neural and Max sizes, check an exact GPU restore and test behavior with an empty model cache. The tests use a temporary directory and clean it up afterward.
 
 ## Installation
 

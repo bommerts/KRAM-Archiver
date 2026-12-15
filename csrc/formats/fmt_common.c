@@ -200,7 +200,7 @@ static bool in_list_push_ts(kram_in_list_t *fl, const char *rel, const char *ful
 static bool collect_item(const char *full, const char *rel, kram_in_list_t *fl, unsigned depth);
 
 static bool collect_child(const char *dir, const char *rel, const char *name,
-                          kram_in_list_t *fl, unsigned depth) {
+                          kram_in_list_t *fl, unsigned depth, const kram_in_file_t *info) {
     if (!strcmp(name, ".") || !strcmp(name, "..")) return true;
     size_t n = strlen(name), a = strlen(dir) + n + 2, b = strlen(rel) + n + 2;
     if (a > KRAM_PATH_CAP || b > KRAM_PATH_CAP) return false;
@@ -208,7 +208,9 @@ static bool collect_child(const char *dir, const char *rel, const char *name,
     if (!path) return false;
     snprintf(path, a, "%s/%s", dir, name);
     snprintf(path + a, b, "%s%s%s", rel, *rel ? "/" : "", name);
-    bool ok = collect_item(path, path + a, fl, depth + 1);
+    bool ok = info ? (depth < 100 && in_list_push_ts(fl, path + a, path, info->size,
+                                                     info->mtime_unix, info->dos_time))
+                   : collect_item(path, path + a, fl, depth + 1);
     if (!ok) fprintf(stderr, "Cannot include input: %s\n", path);
     free(path);
     return ok;
@@ -232,13 +234,24 @@ static bool collect_item(const char *full, const char *rel, kram_in_list_t *fl, 
     }
     wcscat(path, L"/*");
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(path, &fd);
+    HANDLE h = FindFirstFileExW(path, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER)
+        h = FindFirstFileW(path, &fd);
     if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
     do {
+        /* The directory query already supplied each file's attributes. */
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { ok = false; break; }
+        kram_in_file_t info = {0};
+        bool file = !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+        if (file) {
+            info.size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            info.mtime_unix = filetime_to_unix(&fd.ftLastWriteTime);
+            info.dos_time = filetime_to_dos(&fd.ftLastWriteTime);
+        }
         char name[1024];
         if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, fd.cFileName, -1,
                                  name, sizeof(name), NULL, NULL) ||
-            !collect_child(full, rel, name, fl, depth)) { ok = false; break; }
+            !collect_child(full, rel, name, fl, depth, file ? &info : NULL)) { ok = false; break; }
     } while (FindNextFileW(h, &fd));
     if (GetLastError() != ERROR_NO_MORE_FILES) ok = false;
     FindClose(h);
@@ -255,7 +268,7 @@ static bool collect_item(const char *full, const char *rel, kram_in_list_t *fl, 
         errno = 0;
         struct dirent *ent = readdir(d);
         if (!ent) { ok = errno == 0; break; }
-        if (!collect_child(full, rel, ent->d_name, fl, depth)) { ok = false; break; }
+        if (!collect_child(full, rel, ent->d_name, fl, depth, NULL)) { ok = false; break; }
     }
     closedir(d);
 #endif
