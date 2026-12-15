@@ -214,6 +214,46 @@ try {
     Invoke-KramTest @('unpack', "$root/rows.krm", "$root/rows")
     Assert-SameFile "$root/rows.csv" "$root/rows/rows.csv"
 
+    # Cross several LZMA2 piece boundaries and end with short pieces.
+    # Check that the saved predictors also work on the final audio block.
+    $parts = "$root/parts"
+    New-Item -ItemType Directory -Path $parts | Out-Null
+    $rng = [Random]::new(594)
+    $lines = [Text.StringBuilder]::new(3MB)
+    for ($i = 0; $i -lt 18000; $i++) {
+        $line = "sample $i reading $($rng.Next()) revision $($i % 153)"
+        [void]$lines.Append($line.PadRight(127)).Append([char]10)
+    }
+    [IO.File]::WriteAllText("$parts/records.txt", $lines.ToString() + 'tail')
+    $values = [double[]]::new(262155)
+    for ($i = 0; $i -lt $values.Length; $i++) { $values[$i] = [Math]::Sin($i / 93.0) }
+    $bytes = [byte[]]::new($values.Length * 8)
+    [Buffer]::BlockCopy($values, 0, $bytes, 0, $bytes.Length)
+    [IO.File]::WriteAllBytes("$parts/wave.f64", $bytes)
+    $pcm = [int16[]]::new(8217)
+    for ($i = 0; $i -lt $pcm.Length; $i++) { $pcm[$i] = 32000 * $values[$i] }
+    $wav = [byte[]]::new(44 + $pcm.Length * 2)
+    [Convert]::FromHexString('524946460000000057415645666D7420100000000100010080BB000000770100020010006461746100000000').CopyTo($wav, 0)
+    [BitConverter]::GetBytes([int]($wav.Length - 8)).CopyTo($wav, 4)
+    [BitConverter]::GetBytes([int]($wav.Length - 44)).CopyTo($wav, 40)
+    [Buffer]::BlockCopy($pcm, 0, $wav, 44, $wav.Length - 44)
+    [IO.File]::WriteAllBytes("$parts/tone.wav", $wav)
+    foreach ($mode in 'fast','balanced','max') {
+        $archive = "$root/parts-$mode.krm"
+        Invoke-KramTest @('pack', $parts, $archive, '--mode', $mode)
+        $layout = Invoke-KramTest @('info', $archive)
+        if ($layout -notmatch 'FloatPlanes' -or $layout -notmatch 'AudioResiduals' -or
+            $layout -notmatch 'TextProse') { throw "Expected transformed streams in $mode. $layout" }
+        if ($mode -ne 'fast' -and $layout -notmatch 'FloatPlanes\s+Lzma2') {
+            throw "Expected an LZMA2 float stream in $mode. $layout"
+        }
+        Invoke-KramTest @('verify', $archive)
+        Invoke-KramTest @('unpack', $archive, "$root/parts-$mode")
+        foreach ($name in 'records.txt','wave.f64','tone.wav') {
+            Assert-SameFile "$parts/$name" "$root/parts-$mode/$name"
+        }
+    }
+
     # Every region looks random in isolation. The last 512 KiB repeat
     # earlier bytes at an unaligned offset and must still compress.
     $noise = [byte[]]::new(2MB)
@@ -255,6 +295,21 @@ try {
         Invoke-KramTest @('unpack', "$root/staged.krm", "$root/staged-out")
         Assert-SameFile "$staged/data.bin" "$root/staged-out/data.bin"
         Assert-SameFile "$staged/values.csv" "$root/staged-out/values.csv"
+
+        # Repetition crosses block and batch boundaries at varying offsets.
+        $unit = [byte[]]::new(1MB + 71)
+        [Random]::new(741).NextBytes($unit)
+        $file = [IO.File]::Open("$root/shifted.bin", [IO.FileMode]::CreateNew)
+        try {
+            foreach ($i in 1..164) { $file.Write($unit) }
+            $file.WriteByte(196)
+        } finally { $file.Dispose() }
+        foreach ($mode in 'balanced','max') {
+            $archive = "$root/shifted-$mode.krm"
+            Invoke-KramTest @('pack', "$root/shifted.bin", $archive, '--mode', $mode)
+            Invoke-KramTest @('unpack', $archive, "$root/shifted-$mode")
+            Assert-SameFile "$root/shifted.bin" "$root/shifted-$mode/shifted.bin"
+        }
     }
 
     $many = "$root/many"

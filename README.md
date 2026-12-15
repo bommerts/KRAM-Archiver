@@ -16,11 +16,13 @@ If you have ever zipped up a folder of Word documents, PDFs, photos, or project 
 
 ### Large backups
 
-Kram checks available memory at each stage. It works on more files or blocks at once when there is room, then releases the work buffers. It uses one eighth of available memory to plan the work, up to 1 GiB for preparing files and 512 MiB or less for other stages. This is a scheduling estimate. Individual files, compression libraries and the optional neural model need their own space.
+Kram checks available memory at each stage. It works on more files or blocks at once when there is room, then releases the work buffers. It uses one eighth of available memory to plan the work, up to 1 GiB for file preparation and parallel Balanced or Max compression, and 512 MiB or less for other stages. This is a scheduling estimate. Individual files, compression libraries and the optional neural model need their own space.
+
+Balanced and Max can split large streams across CPU cores. Workers share recent text and executable data so they can find matches across boundaries. Max searches farther. The archive stays compatible with the existing KRAM v3 reader. Some inputs, especially text with distant repeats, can produce slightly larger archives when split.
 
 After each job, the Windows app asks the system to reclaim unused memory. Neural mode keeps its model loaded until you exit so the next job starts faster.
 
-For KRAM jobs above 64 MiB or 4,096 files, the writer hashes files incrementally and uses 8 MiB blocks with Zstd or uncompressed storage. This supports files over 4 GiB. Large jobs skip the specialized transforms, global deduplication and GPU pass, so the archive can be larger. Allow temporary space beside the destination for up to twice the compressed size.
+For KRAM jobs above 64 MiB or 4,096 files, the writer hashes files incrementally and uses blocks of up to 8 MiB with Zstd or uncompressed storage. This supports files over 4 GiB. For a single large file, Kram can store repeated sections once within each batch when they account for at least half its bytes. It compares the sections byte for byte before sharing them and verifies the full file after writing. Large jobs skip the specialized transforms, global deduplication and GPU pass, so the archive can be larger. Allow temporary space beside the destination for up to twice the compressed size.
 
 ZIP, RAR and ARJ use a queue to keep files in order while compressing them in parallel. Verification and extraction can share a read buffer for archives up to 8 MiB with many small entries. Larger archives are read in parts. Some operations still need a complete entry in memory.
 

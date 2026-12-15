@@ -77,16 +77,25 @@ static void fit_lpc_order(const int32_t *s, size_t n, int order, int16_t *qcoef)
     if (n <= (size_t)order + 4) return;
 
     double r[LPC_ORD + 1] = {0};
-    /* Hann-windowed autocorrelation for stability */
+    /* Taper each end of the fitting window to keep the cut between blocks
+     * from dominating the predictor. Encode the original samples below. */
+    double samples[WAV_BLK];
+    for (size_t i = 0; i < n; i++) samples[i] = s[i];
+    size_t edge = n / 32;
+    for (size_t i = 0; i < edge; i++) {
+        double weight = (double)i / (double)edge;
+        samples[i] *= weight;
+        samples[n - 1 - i] *= weight;
+    }
     for (int lag = 0; lag <= order; lag++) {
         double sum = 0.0;
         for (size_t i = (size_t)lag; i < n; i++) {
-            sum += (double)s[i] * (double)s[i - lag];
+            sum += samples[i] * samples[i - lag];
         }
         r[lag] = sum;
     }
     if (r[0] < 1.0) return;
-    r[0] *= 1.0001; /* tiny ridge for conditioning */
+    r[0] *= 1.000001; /* Keep the fit stable even on nearly periodic samples. */
 
     double a[LPC_ORD + 1] = {0};
     double an[LPC_ORD + 1] = {0};
@@ -96,8 +105,8 @@ static void fit_lpc_order(const int32_t *s, size_t n, int order, int16_t *qcoef)
         double num = r[m];
         for (int j = 1; j < m; j++) num -= a[j] * r[m - j];
         double k = num / (err + 1e-12);
-        if (k > 0.995) k = 0.995;
-        if (k < -0.995) k = -0.995;
+        if (k > 0.99999) k = 0.99999;
+        if (k < -0.99999) k = -0.99999;
         an[m] = k;
         for (int j = 1; j < m; j++) an[j] = a[j] - k * a[m - j];
         for (int j = 1; j <= m; j++) a[j] = an[j];
@@ -437,17 +446,25 @@ static void float_apply_mode(const uint8_t *data, size_t n, int elem, int mode, 
     free(tmp);
 }
 
-static double estimate_shannon_bytes(const uint8_t *buf, size_t n) {
+static double estimate_shannon_bytes(const uint8_t *buf, size_t n, uint32_t *pairs) {
     uint32_t cnt[256] = {0};
-    for (size_t i = 0; i < n; i++) cnt[buf[i]]++;
-    double h = 0.0;
-    double inv = 1.0 / (double)n;
-    for (int i = 0; i < 256; i++) {
-        if (cnt[i] > 0) {
-            double p = (double)cnt[i] * inv;
-            h -= (double)cnt[i] * log2(p);
+    /* Large samples can also estimate how well the preceding byte
+     * predicts the next one. Use H(pair) - H(previous) in that case. */
+    if (pairs) {
+        memset(pairs, 0, 65536 * sizeof(*pairs));
+        for (size_t i = 1; i < n; i++) {
+            cnt[buf[i - 1]]++;
+            pairs[rd_u16le(buf + i - 1)]++;
         }
+    } else {
+        for (size_t i = 0; i < n; i++) cnt[buf[i]]++;
     }
+    double h = 0.0;
+    for (size_t i = 0; i < 256; i++)
+        if (cnt[i] > 1) h += cnt[i] * log2((double)cnt[i]);
+    if (!pairs) return ((double)n * log2((double)n) - h) / 8.0;
+    for (size_t i = 0; i < 65536; i++)
+        if (pairs[i] > 1) h -= pairs[i] * log2((double)pairs[i]);
     return h / 8.0;
 }
 
@@ -459,16 +476,19 @@ bool tx_float_forward(const uint8_t *data, size_t len, int elem_size, kram_tx_ou
     /* Evaluate all 6 modes on sample (up to 65536 elements) via plane entropy */
     size_t sample_n = n < 65536 ? n : 65536;
     uint8_t *sample_buf = (uint8_t *)malloc(sample_n * (size_t)elem_size);
+    if (!sample_buf) return false;
+    uint32_t *pairs = sample_n == 65536 ? malloc(65536 * sizeof(*pairs)) : NULL;
     int best_mode = 0;
     double best_score = 1e30;
     for (int m = 0; m < 6; m++) {
         float_apply_mode(data, sample_n, elem_size, m, sample_buf);
         double score = 0.0;
         for (int b = 0; b < elem_size; b++) {
-            score += estimate_shannon_bytes(sample_buf + (size_t)b * sample_n, sample_n);
+            score += estimate_shannon_bytes(sample_buf + (size_t)b * sample_n, sample_n, pairs);
         }
         if (score < best_score) { best_score = score; best_mode = m; }
     }
+    free(pairs);
     free(sample_buf);
 
     kram_buf_t planes;

@@ -45,6 +45,124 @@ static size_t fastcdc_cut(const uint8_t *data, size_t len) {
     return max_len;
 }
 
+/* Split a batch into content-defined spans. An inserted byte should not
+ * prevent a later copy of the same data from sharing a chunk. */
+typedef struct raw_span {
+    const uint8_t *src;
+    size_t len;
+    uint32_t id;
+} raw_span_t;
+
+typedef struct {
+    kram_buf_t *block;
+    raw_span_t *spans;
+    size_t count;
+} raw_spans_t;
+
+static void find_spans(size_t index, void *ctx) {
+    raw_spans_t *s = (raw_spans_t *)ctx + index;
+    for (size_t pos = 0; pos < s->block->len; ) {
+        raw_span_t *span = &s->spans[s->count++];
+        span->src = s->block->data + pos;
+        span->len = fastcdc_cut(span->src, s->block->len - pos);
+        pos += span->len;
+    }
+}
+
+/* The current file owns every block in this batch. Only replace the
+ * original recipe for a substantial saving and bound the extra metadata. */
+size_t pool_share_blocks(kram_manifest_t *m, kram_buf_t **blocks, size_t count, size_t *capacity) {
+    const size_t max_refs = 1024u * 1024;
+    kram_stream_recipe_t *s = m->files[0].root.streams;
+    /* Reserve a reference for every original block still to be read.
+     * Both the reference list and the unique chunk list fit this bound. */
+    size_t reserved = s->n_chunks + 1 + (size_t)(m->total_raw_bytes / blocks[0]->len);
+    if (reserved + count > max_refs) return count;
+    size_t result = count;
+    size_t per_block = blocks[0]->len / CDC_MIN_SIZE + 1;
+    raw_spans_t *list = calloc(count, sizeof(*list));
+    raw_span_t *all = calloc(count * per_block, sizeof(*all));
+    raw_span_t **seen = calloc(65536, sizeof(*seen));
+    uint8_t *copy = NULL;
+    if (!list || !all || !seen) goto done;
+    init_gear_table();
+    for (size_t i = 0; i < count; i++) {
+        list[i].block = blocks[i];
+        list[i].spans = all + i * per_block;
+    }
+    kram_parallel_for(count, (int)count, find_spans, list);
+    size_t total = 0, unique = 0, refs = 0;
+    uint32_t next = (uint32_t)(m->n_chunks - count);
+    for (size_t i = 0; i < count; i++) {
+        total += blocks[i]->len;
+        refs += list[i].count;
+        for (size_t j = 0; j < list[i].count; j++) {
+            raw_span_t *x = list[i].spans + j;
+            if (x->len >= 16) {
+                uint64_t h = rd_u64le(x->src) ^ rd_u64le(x->src + x->len / 2);
+                size_t key = ((h + x->len) * 0x9e3779b185ebca87ULL) >> 48;
+                raw_span_t *prev = seen[key];
+                if (prev && prev->len == x->len && !memcmp(prev->src, x->src, x->len)) {
+                    x->id = prev->id;
+                    continue;
+                }
+                seen[key] = x;
+            }
+            x->id = next++;
+            unique += x->len;
+        }
+    }
+    size_t needed = reserved + refs;
+    if (unique > total / 2 || needed > max_refs) goto done;
+    copy = malloc(unique);
+    if (!copy) goto done;
+    if (needed > *capacity) {
+        size_t cap = needed > max_refs / 2 ? max_refs : needed * 2;
+        kram_chunk_rec_t *chunks = realloc(m->chunks, cap * sizeof(*chunks));
+        if (!chunks) goto done;
+        m->chunks = chunks;
+        uint32_t *ids = realloc(s->chunk_ids, cap * sizeof(*ids));
+        if (!ids) goto done;
+        s->chunk_ids = ids;
+        *capacity = cap;
+    }
+    s->n_chunks -= count;
+    m->n_chunks -= count;
+    size_t pos = 0, slot = 0;
+    /* An extra maximum chunk per slot guarantees the compacted data
+     * fits in the existing slots, even when no chunk can be split. */
+    size_t target = (unique + count - 1) / count + CDC_MAX_SIZE;
+    if (target < 512u * 1024) target = 512u * 1024;
+    for (size_t i = 0; i < count; i++) blocks[i]->len = 0;
+    for (size_t i = 0; i < count; i++) {
+        for (size_t j = 0; j < list[i].count; j++) {
+            raw_span_t *x = list[i].spans + j;
+            if (x->id == m->n_chunks) {
+                if (blocks[slot]->len + x->len > target) slot++;
+                memcpy(copy + pos, x->src, x->len);
+                pos += x->len;
+                m->chunks[m->n_chunks++] = (kram_chunk_rec_t){ (uint16_t)(m->n_buckets + slot),
+                                                               blocks[slot]->len, x->len };
+                blocks[slot]->len += x->len;
+            }
+            s->chunk_ids[s->n_chunks++] = x->id;
+        }
+    }
+    result = slot + 1;
+    pos = 0;
+    for (size_t i = 0; i < result; i++) {
+        memcpy(blocks[i]->data, copy + pos, blocks[i]->len);
+        pos += blocks[i]->len;
+    }
+    m->total_dedup_saved += total - unique;
+done:
+    free(copy);
+    free(seen);
+    free(all);
+    free(list);
+    return result;
+}
+
 typedef struct {
     uint8_t hash[32];
     uint32_t chunk_id;
@@ -207,7 +325,7 @@ void pool_add_stream(kram_chunk_pool_t *p, kram_sclass_t sc, kram_buf_t *input, 
 
 /* Sample long matches to find chunks that repeat distant passages (e.g.
  * documentation shared with source files). Insert those chunks after the
- * matching MiB of text so a small dictionary can still find the repeats.
+ * matching 512 KiB of text so a worker's history can find the repeats.
  * Only physical offsets change. File order, chunk IDs and recipes stay put. */
 typedef struct { size_t id, group; } text_chunk_t;
 
@@ -234,7 +352,7 @@ uint32_t pool_text_window(kram_chunk_pool_t *p) {
         const kram_chunk_rec_t *c = &p->chunks[i];
         if (c->bucket_id != SCLASS_TEXT_PROSE) continue;
         size_t start = (size_t)c->offset_in_bucket, end = start + (size_t)c->len;
-        size_t hits = 0, group = 2 * (start >> 20);
+        size_t hits = 0, group = 2 * (start >> 19);
         uint64_t positions = 0;
         for (size_t j = start; j + 32 <= end; j++) {
             const uint8_t *s = text->data + j;
@@ -250,7 +368,7 @@ uint32_t pool_text_window(kram_chunk_pool_t *p) {
         }
         /* One sample in 32, with at least 5 percent distant matches. */
         if (hits >= 2 && hits * 32 * 20 > c->len) {
-            group = 2 * (size_t)((positions / hits) >> 20) + 1;
+            group = 2 * (size_t)((positions / hits) >> 19) + 1;
             moved += (size_t)c->len;
         }
         order[n++] = (text_chunk_t){i, group};

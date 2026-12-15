@@ -114,6 +114,19 @@ done:
     return dense;
 }
 
+/* Fixed-width text records commonly put their line endings at the same
+ * position modulo 16. Allow for occasional headers and separators. */
+static bool aligned_records(const uint8_t *sample) {
+    size_t lines[16] = {0}, total = 0, peak = 0;
+    for (size_t i = 0; i < 65536; i++) {
+        if (sample[i] != '\n') continue;
+        size_t hits = ++lines[i & 15];
+        if (hits > peak) peak = hits;
+        total++;
+    }
+    return total >= 16 && peak * 8 >= total * 7;
+}
+
 bool zstd_compress_block(void **context, const uint8_t *src, size_t len, int level, kram_buf_t *dst) {
     dst->len = 0;
     if (dense_binary(src, len)) return true; /* Store the original block. */
@@ -121,10 +134,22 @@ bool zstd_compress_block(void **context, const uint8_t *src, size_t len, int lev
     ZSTD_CCtx *cctx = (ZSTD_CCtx *)*context;
     if (!cctx || ZSTD_isError(ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters)) ||
         ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level))) return false;
-    /* Max runs one search per frame with 8 MiB and 4 MiB match tables. */
-    if (level >= 17 &&
-        (ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_chainLog, 21)) ||
-         ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_hashLog, 20)))) return false;
+    /* Neighbouring records already supply close matches. Check both
+     * ends of the block before using smaller search tables. */
+    if (level >= 7 && len >= 2u * 1024 * 1024 && aligned_records(src) &&
+        aligned_records(src + len - 65536)) {
+        if (ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_hashLog, 17)) ||
+            ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_chainLog, 17)) ||
+            ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_searchLog, level == 7 ? 2 : 1)) ||
+            (level == 7 && ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_minMatch, 6)))) return false;
+    } else if (level == 7 && len >= 2u * 1024 * 1024) {
+        /* Look across the whole block with a short search at each probe. */
+        if (ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_strategy, ZSTD_lazy2)) ||
+            ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 23)) ||
+            ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_searchLog, 2))) return false;
+    } else if (level >= 17 &&
+               (ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_chainLog, 21)) ||
+                ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_hashLog, 20)))) return false;
     return zstd_compress_frame(cctx, src, len, dst);
 }
 
@@ -230,6 +255,86 @@ static bool zstd_decode(const uint8_t *src, size_t len, kram_buf_t *dst, size_t 
     }
     ZSTD_freeDCtx(dctx);
     return ok;
+}
+
+/* LZMA2 chunks can reset their coding state and continue reading from
+ * the dictionary. Give each worker the actual preceding bytes the
+ * decoder will have. Only the final chunk needs an end marker. */
+typedef struct {
+    const uint8_t *src;
+    size_t len, step, overlap;
+    lzma_options_lzma options;
+    kram_buf_t *parts;
+    kram_prog_span_t *span;
+    uint64_t weight;
+} lzma_jobs_t;
+
+static void compress_piece(size_t i, lzma_jobs_t *jobs) {
+    size_t offset = i * jobs->step;
+    size_t n = jobs->len - offset;
+    if (n > jobs->step) n = jobs->step;
+    size_t history = offset < jobs->overlap ? offset : jobs->overlap;
+    lzma_options_lzma opt = jobs->options;
+    opt.preset_dict = history ? jobs->src + offset - history : NULL;
+    opt.preset_dict_size = (uint32_t)history;
+    lzma_filter filters[] = {{ LZMA_FILTER_LZMA2, &opt }, { LZMA_VLI_UNKNOWN, NULL }};
+    kram_buf_t *part = &jobs->parts[i];
+    /* Raw LZMA2 has no API for its exact bound. Retry a short output
+     * buffer once, then let the other codecs compete if this part fails. */
+    size_t cap = n + 1024;
+    for (int attempt = 0; attempt < 2; attempt++, cap *= 2) {
+        part->data = malloc(cap);
+        if (!part->data) break;
+        lzma_ret ret = lzma_raw_buffer_encode(filters, NULL, jobs->src + offset, n,
+                                              part->data, &part->len, cap);
+        if (ret == LZMA_OK && part->len && !part->data[part->len - 1]) break;
+        buf_free(part);
+        if (ret != LZMA_BUF_ERROR) break;
+    }
+    kram_prog_span_add(jobs->span, n * jobs->weight);
+}
+
+/* Store one standard XZ block, so the v3 reader needs no special handling. */
+static bool wrap_pieces(lzma_jobs_t *jobs, size_t count, size_t limit, kram_buf_t *dst) {
+    lzma_filter filters[] = {{ LZMA_FILTER_LZMA2, &jobs->options }, { LZMA_VLI_UNKNOWN, NULL }};
+    lzma_block block = {0};
+    block.filters = filters;
+    block.uncompressed_size = jobs->len;
+    block.compressed_size = 1;
+    for (size_t i = 0; i < count; i++) {
+        if (!jobs->parts[i].len) return false;
+        block.compressed_size += jobs->parts[i].len - 1;
+    }
+    if (lzma_block_header_size(&block) != LZMA_OK) return false;
+    lzma_stream_flags flags = {0};
+    uint8_t header[LZMA_STREAM_HEADER_SIZE], bh[LZMA_BLOCK_HEADER_SIZE_MAX];
+    if (lzma_stream_header_encode(&flags, header) != LZMA_OK ||
+        lzma_block_header_encode(&block, bh) != LZMA_OK) return false;
+    lzma_index *index = lzma_index_init(NULL);
+    if (!index) return false;
+    /* One index record has two variable-length integers, padding and a CRC. */
+    uint8_t record[64], footer[LZMA_STREAM_HEADER_SIZE];
+    size_t size = 0;
+    bool ok = lzma_index_append(index, NULL, lzma_block_unpadded_size(&block), jobs->len) == LZMA_OK &&
+              lzma_index_buffer_encode(index, record, &size, sizeof(record)) == LZMA_OK;
+    lzma_index_end(index, NULL);
+    flags.backward_size = size;
+    if (!ok || lzma_stream_footer_encode(&flags, footer) != LZMA_OK) return false;
+
+    size_t cap = (size_t)lzma_block_total_size(&block) + sizeof(header) + size + sizeof(footer);
+    /* Avoid holding a second copy when STORE or Zstd already wins. */
+    if (cap >= limit) return false;
+    dst->data = malloc(cap);
+    if (!dst->data) return false;
+    dst->cap = cap;
+    buf_append(dst, header, sizeof(header));
+    buf_append(dst, bh, block.header_size);
+    for (size_t i = 0; i < count; i++) buf_append(dst, jobs->parts[i].data, jobs->parts[i].len - 1);
+    buf_push(dst, 0);
+    while (dst->len & 3) buf_push(dst, 0);
+    buf_append(dst, record, size);
+    buf_append(dst, footer, sizeof(footer));
+    return true;
 }
 
 static bool lzma2_compress_buf_prog(const uint8_t *src, size_t len, int level, kram_buf_t *dst,
@@ -414,6 +519,9 @@ typedef struct {
     kram_buf_t data;
 } cpu_candidate_t;
 
+/* Also the tie-breaking order for candidates with equal lengths. */
+enum { TRY_ZSTD, TRY_LZMA2, TRY_RANS_O0, TRY_RANS_O1, NUM_TRIALS };
+
 typedef struct {
     const uint8_t *raw;
     size_t len;
@@ -422,11 +530,54 @@ typedef struct {
     uint32_t window;
     kram_prog_span_t *span;
     int lzma_threads;
-    cpu_candidate_t *candidates;
+    cpu_candidate_t candidates[NUM_TRIALS];
+    size_t rans_limit;
+    bool fast_zstd;
 } cpu_competition_t;
 
+/* Give each worker the suffix of the history the decoder will have
+ * at this offset. KiB-aligned cuts also preserve LZMA position contexts. */
+static bool setup_pieces(const cpu_competition_t *ctx, lzma_jobs_t *jobs) {
+    if (ctx->len < 2u * 1024 * 1024) return false;
+    bool high = ctx->mode == MODE_MAX;
+    lzma_options_lzma opt;
+    if (lzma_lzma_preset(&opt, high ? 9 : 6)) return false;
+    opt.nice_len = high ? 96 : 64;
+    opt.depth = high ? 64 : 28;
+    size_t step, overlap = 0;
+    switch (ctx->sc) {
+        case SCLASS_TEXT_PROSE:
+            step = (high ? 960u : 672u) * 1024;
+            overlap = high ? 1408u * 1024 : step;
+            opt.nice_len = high ? 128 : 72;
+            opt.depth = high ? 80 : 40;
+            opt.pb = aligned_records(ctx->raw) ? 4 : 0;
+            break;
+        case SCLASS_EXECUTABLE_CODE:
+        case SCLASS_EXECUTABLE_DATA:
+            step = (high ? 1024u : 832u) * 1024;
+            overlap = (high ? 1024u : 512u) * 1024;
+            break;
+        case SCLASS_PIXEL_RESIDUALS:
+        case SCLASS_FLOAT_PLANES:
+            step = (high ? 768u : 512u) * 1024;
+            opt.pb = opt.lc = 0;
+            break;
+        case SCLASS_AUDIO_RESIDUALS:
+            step = 1024u * 1024;
+            break;
+        default:
+            return false;
+    }
+    opt.dict_size = (uint32_t)(step + overlap);
+    size_t count = 1 + (ctx->len - 1) / step;
+    *jobs = (lzma_jobs_t){ctx->raw, ctx->len, step, overlap, opt,
+                          calloc(count, sizeof(kram_buf_t)), ctx->span, ctx->candidates[TRY_LZMA2].weight};
+    return true;
+}
+
 static void compress_candidate(size_t index, void *arg) {
-    const cpu_competition_t *ctx = (const cpu_competition_t *)arg;
+    cpu_competition_t *ctx = arg;
     cpu_candidate_t *c = &ctx->candidates[index];
     if (!c->weight) return;
 
@@ -437,6 +588,10 @@ static void compress_candidate(size_t index, void *arg) {
         case CODEC_ZSTD: {
             int level = jpeg ? (ctx->mode == MODE_FAST ? 1 : 9) :
                         (ctx->mode == MODE_FAST ? 3 : (ctx->mode == MODE_BALANCED ? 15 : 19));
+            /* On transformed streams LZMA does the deep search. Keep a
+             * faster Zstd candidate to catch distant matches. */
+            if (ctx->fast_zstd && ctx->len >= 2u * 1024 * 1024)
+                level = ctx->mode == MODE_MAX ? 9 : 5;
             /* Balanced relies on Zstd alone for untransformed binary data. */
             if (cb.binary && level == 15 && ctx->len >= 2u * 1024 * 1024) level = 17;
             ok = zstd_compress_buf_prog(ctx->raw, ctx->len, level,
@@ -448,7 +603,7 @@ static void compress_candidate(size_t index, void *arg) {
                                          &c->data, &cb, ctx->lzma_threads, ctx->sc, ctx->window);
             break;
         case CODEC_RANS_O0:
-            ok = rans_compress_o0(ctx->raw, ctx->len, &c->data);
+            ok = rans_compress_o0_below(ctx->raw, ctx->len, &c->data, ctx->rans_limit);
             break;
         case CODEC_RANS_O1:
             ok = rans_compress_o1(ctx->raw, ctx->len, &c->data);
@@ -462,62 +617,165 @@ static void compress_candidate(size_t index, void *arg) {
     if (cb.reported < ctx->len) backend_prog_credit(&cb, ctx->len - cb.reported);
 }
 
-bool backend_compress_cpu_prog(kram_sclass_t sc, const uint8_t *raw, size_t len, kram_mode_t mode,
-                               kram_codec_t *out_codec, kram_buf_t *out_data,
-                               kram_prog_span_t *span, int max_threads, uint32_t window) {
-    buf_init(out_data);
-    *out_codec = CODEC_STORE;
-    if (len == 0) {
-        kram_prog_span_add(span, 4096ULL);
-        return true;
-    }
-
+static void init_competition(cpu_competition_t *ctx, kram_sclass_t sc, const uint8_t *raw, size_t len,
+                             kram_mode_t mode, kram_prog_span_t *span, uint32_t window) {
+    *ctx = (cpu_competition_t){ .raw = raw, .len = len, .mode = mode, .sc = sc,
+                                .window = window, .span = span, .lzma_threads = 1 };
+    if (!len) return;
     uint64_t wz, wl, wr0, wr1;
     backend_cpu_weights(sc, len, mode, &wz, &wl, &wr0, &wr1);
     if ((sc == SCLASS_RAW_BINARY || sc == SCLASS_AUDIO_RESIDUALS) && dense_binary(raw, len)) {
-        kram_prog_span_add(span, backend_cpu_work_units(sc, len, mode));
-        return true;
+        kram_prog_span_add(span, backend_cpu_work_units(sc, len, mode) - 4096);
+        return;
     }
     if (sc == SCLASS_RAW_BINARY && wl && len >= 8u * 1024 * 1024 && len <= UINT32_MAX &&
         !repeated_bytes(raw, len, 2u * 1024 * 1024))
-        window = 2u * 1024 * 1024;
-    /* The fixed order preserves tie breaking regardless of which worker finishes first. */
-    cpu_candidate_t trials[] = {
-        { CODEC_ZSTD,    wz,  {0} },
-        { CODEC_LZMA2,   wl,  {0} },
-        { CODEC_RANS_O0, wr0, {0} },
-        { CODEC_RANS_O1, wr1, {0} }
-    };
-    const size_t count = sizeof(trials) / sizeof(trials[0]);
+        ctx->window = 2u * 1024 * 1024;
+    ctx->candidates[TRY_ZSTD] = (cpu_candidate_t){ CODEC_ZSTD, wz, {0} };
+    ctx->candidates[TRY_LZMA2] = (cpu_candidate_t){ CODEC_LZMA2, wl, {0} };
+    ctx->candidates[TRY_RANS_O0] = (cpu_candidate_t){ CODEC_RANS_O0, wr0, {0} };
+    ctx->candidates[TRY_RANS_O1] = (cpu_candidate_t){ CODEC_RANS_O1, wr1, {0} };
+}
 
-    /* Larger rANS candidates have their own reverse buffers. Run those one at
-     * a time after the two heavy codecs to bound peak memory per bucket. */
-    size_t batch = len > 1024u * 1024 ? 2 : count;
-    int workers = 0;
-    for (size_t i = 0; i < batch; i++) if (trials[i].weight) workers++;
-    if (max_threads < 1) max_threads = 1;
-    if (workers > max_threads) workers = max_threads;
-    if (len < 262144) workers = 1;
-
-    cpu_competition_t ctx = { raw, len, mode, sc, window, span, max_threads - workers + 1, trials };
-    if (workers > 1) kram_parallel_for(batch, workers, compress_candidate, &ctx);
-    else batch = 0;
-
-    size_t best_len = len;
-    for (size_t i = 0; i < count; i++) {
-        if (i >= batch) compress_candidate(i, &ctx);
-        cpu_candidate_t *trial = &trials[i];
+/* Keep ties deterministic regardless of the order tasks finish. */
+static void finish_competition(cpu_competition_t *ctx, kram_codec_t *out_codec, kram_buf_t *out_data) {
+    buf_init(out_data);
+    *out_codec = CODEC_STORE;
+    size_t best_len = ctx->len;
+    for (size_t i = 0; i < NUM_TRIALS; i++) {
+        cpu_candidate_t *trial = &ctx->candidates[i];
         if (trial->data.len && trial->data.len < best_len) {
             buf_free(out_data);
             *out_data = trial->data;
             *out_codec = trial->codec;
             best_len = trial->data.len;
+        } else buf_free(&trial->data);
+    }
+    kram_prog_span_add(ctx->span, 4096ULL);
+}
+
+bool backend_compress_cpu_prog(kram_sclass_t sc, const uint8_t *raw, size_t len, kram_mode_t mode,
+                               kram_codec_t *out_codec, kram_buf_t *out_data,
+                               kram_prog_span_t *span, int max_threads, uint32_t window) {
+    cpu_competition_t ctx;
+    init_competition(&ctx, sc, raw, len, mode, span, window);
+    size_t batch = len > 1024u * 1024 ? TRY_RANS_O0 : NUM_TRIALS;
+    int workers = 0;
+    for (size_t i = 0; i < batch; i++) if (ctx.candidates[i].weight) workers++;
+    if (max_threads < 1) max_threads = 1;
+    if (workers > max_threads) workers = max_threads;
+    if (len < 262144) workers = 1;
+    ctx.lzma_threads = max_threads - workers + 1;
+    if (workers > 1) kram_parallel_for(batch, workers, compress_candidate, &ctx);
+    else batch = 0;
+    for (size_t i = batch; i < NUM_TRIALS; i++) {
+        /* Only use a competitor's size once its worker has finished. */
+        if (i == TRY_RANS_O0) ctx.rans_limit = ctx.candidates[TRY_ZSTD].data.len;
+        compress_candidate(i, &ctx);
+    }
+    finish_competition(&ctx, out_codec, out_data);
+    return true;
+}
+
+typedef struct {
+    cpu_competition_t *ctx;
+    lzma_jobs_t *parts;
+    size_t index, cost;
+} cpu_task_t;
+
+static int compare_tasks(const void *a, const void *b) {
+    const cpu_task_t *x = a, *y = b;
+    return (x->cost < y->cost) - (x->cost > y->cost);
+}
+
+static void run_task(size_t i, void *arg) {
+    const cpu_task_t *t = (const cpu_task_t *)arg + i;
+    if (t->parts) compress_piece(t->index, t->parts);
+    else compress_candidate(t->index, t->ctx);
+}
+
+/* Use one queue for the whole batch. Each worker either compresses a
+ * piece or tries a competing codec. The most expensive jobs start first. */
+void backend_compress_batch(const kram_cpu_bucket_t *buckets, size_t count, kram_mode_t mode,
+                            kram_prog_span_t *span, unsigned work_mib) {
+    cpu_competition_t trials[SCLASS_COUNT];
+    lzma_jobs_t jobs[SCLASS_COUNT] = {0};
+    /* Retain the competing outputs until all workers have stopped. Allow
+     * for the largest active match table on each worker. */
+    size_t n = 0, capacity = count * NUM_TRIALS;
+    uint64_t retained = 0;
+    uint64_t peak = 12u * 1024 * 1024;
+    for (size_t i = 0; i < count; i++) {
+        const kram_cpu_bucket_t *b = &buckets[i];
+        cpu_competition_t *ctx = &trials[i];
+        init_competition(ctx, b->sc, b->raw->data, b->raw->len, mode, span, b->window);
+        ctx->fast_zstd = ctx->candidates[TRY_LZMA2].weight && b->sc != SCLASS_RAW_BINARY;
+        retained += (uint64_t)ctx->len * 4;
+        if (!ctx->candidates[TRY_LZMA2].weight) continue;
+        lzma_jobs_t *j = &jobs[i];
+        if (setup_pieces(ctx, j)) {
+            if (!j->parts) {
+                kram_prog_span_add(span, ctx->len * ctx->candidates[TRY_LZMA2].weight);
+                ctx->candidates[TRY_LZMA2].weight = 0;
+                ctx->fast_zstd = false;
+                continue;
+            }
+            capacity += 1 + (j->len - 1) / j->step;
+            lzma_filter filters[] = {{ LZMA_FILTER_LZMA2, &j->options }, { LZMA_VLI_UNKNOWN, NULL }};
+            uint64_t bytes = lzma_raw_encoder_memusage(filters);
+            if (bytes > peak) peak = bytes;
         } else {
-            buf_free(&trial->data);
+            size_t window = ctx->window && ctx->window < ctx->len ? ctx->window : ctx->len;
+            retained += (uint64_t)window * 16;
         }
     }
-    kram_prog_span_add(span, 4096ULL);
-    return true;
+
+    uint64_t budget = (uint64_t)work_mib * 1024 * 1024;
+    int workers = budget > retained ? (int)((budget - retained) / peak) : 1;
+    if (workers < 1) workers = 1;
+    /* Sort by estimated search work. Warming a history costs less than
+     * encoding it, and Zstd and rANS are faster per input byte. */
+    cpu_task_t *tasks = calloc(capacity, sizeof(*tasks));
+    for (size_t i = 0; i < count; i++) {
+        cpu_competition_t *ctx = &trials[i];
+        lzma_jobs_t *j = &jobs[i];
+        for (size_t k = 0; k < NUM_TRIALS; k++) {
+            cpu_candidate_t *c = &ctx->candidates[k];
+            if (!c->weight) continue;
+            if (c->codec == CODEC_LZMA2 && j->parts) {
+                for (size_t p = 0; p * j->step < j->len; p++) {
+                    size_t cost = j->len - p * j->step;
+                    if (cost > j->step) cost = j->step;
+                    size_t prev = p * j->step < j->overlap ? p * j->step : j->overlap;
+                    cost += prev / 2;
+                    if (ctx->sc == SCLASS_FLOAT_PLANES) cost = cost * 2 / 3;
+                    if (tasks) tasks[n++] = (cpu_task_t){ctx, j, p, cost};
+                    else compress_piece(p, j);
+                }
+            } else {
+                size_t cost = ctx->len;
+                if (c->codec == CODEC_ZSTD) cost /= 16;
+                if (c->codec == CODEC_RANS_O0 || c->codec == CODEC_RANS_O1) cost /= 32;
+                if (tasks) tasks[n++] = (cpu_task_t){ctx, NULL, k, cost};
+                else compress_candidate(k, ctx);
+            }
+        }
+    }
+    if (n > 1) qsort(tasks, n, sizeof(*tasks), compare_tasks);
+    kram_parallel_for(n, workers, run_task, tasks);
+    free(tasks);
+    for (size_t i = 0; i < count; i++) {
+        lzma_jobs_t *j = &jobs[i];
+        if (j->parts) {
+            size_t pieces = 1 + (j->len - 1) / j->step;
+            cpu_candidate_t *candidates = trials[i].candidates;
+            size_t zstd = candidates[TRY_ZSTD].data.len;
+            wrap_pieces(j, pieces, zstd ? zstd : j->len, &candidates[TRY_LZMA2].data);
+            for (size_t k = 0; k < pieces; k++) buf_free(&j->parts[k]);
+            free(j->parts);
+        }
+        finish_competition(&trials[i], buckets[i].codec, buckets[i].packed);
+    }
 }
 
 bool backend_compress_cpu(kram_sclass_t sc, const uint8_t *raw, size_t len, kram_mode_t mode,

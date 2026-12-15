@@ -185,17 +185,13 @@ typedef struct {
     size_t staged[SCLASS_COUNT];
 } bkt_comp_ctx_t;
 
-static bool neural_eligible_class(kram_sclass_t sc);
+static bool neural_eligible_class(kram_sclass_t sc) {
+    return (sc == SCLASS_TEXT_PROSE || sc == SCLASS_SOURCE_CODE ||
+            sc == SCLASS_XML_MARKUP || sc == SCLASS_STRUCTURED_TEXT);
+}
 
-static void par_compress_bucket(size_t job, void *arg) {
-    bkt_comp_ctx_t *ctx = (bkt_comp_ctx_t *)arg;
-    /* Start the longest job in this batch first, so smaller jobs can
-     * finish alongside it even when only two workers fit. */
-    size_t i = ctx->order[ctx->end - 1 - job];
+static void release_bucket(bkt_comp_ctx_t *ctx, size_t i) {
     kram_buf_t *raw = &ctx->raw_bufs[i], *packed = &ctx->comp_bufs[i];
-    backend_compress_cpu_prog(ctx->classes[i], raw->data, raw->len,
-                              ctx->mode, &ctx->codecs[i], &ctx->comp_bufs[i], ctx->span, ctx->threads,
-                              ctx->window[i]);
     bool retain = ctx->retain_neural && neural_eligible_class(ctx->classes[i]);
     if (ctx->codecs[i] == CODEC_STORE) {
         if (retain) buf_append(packed, raw->data, raw->len);
@@ -204,9 +200,16 @@ static void par_compress_bucket(size_t job, void *arg) {
     if (!retain) buf_free(raw);
 }
 
-static bool neural_eligible_class(kram_sclass_t sc) {
-    return (sc == SCLASS_TEXT_PROSE || sc == SCLASS_SOURCE_CODE ||
-            sc == SCLASS_XML_MARKUP || sc == SCLASS_STRUCTURED_TEXT);
+static void par_compress_bucket(size_t job, void *arg) {
+    bkt_comp_ctx_t *ctx = (bkt_comp_ctx_t *)arg;
+    /* Start the longest job in this batch first, so smaller jobs can
+     * finish alongside it even when only two workers fit. */
+    size_t i = ctx->order[ctx->end - 1 - job];
+    kram_buf_t *raw = &ctx->raw_bufs[i];
+    backend_compress_cpu_prog(ctx->classes[i], raw->data, raw->len,
+                              ctx->mode, &ctx->codecs[i], &ctx->comp_bufs[i], ctx->span, ctx->threads,
+                              ctx->window[i]);
+    release_bucket(ctx, i);
 }
 
 /* Large jobs use ordinary v3 raw recipes. Spool compressed buckets beside
@@ -222,7 +225,7 @@ typedef struct {
 
 typedef struct {
     block_slot_t slots[BLOCK_WORKERS];
-    size_t full, capacity;
+    size_t full, capacity, recipe_capacity;
     int level;
     kram_prog_span_t progress;
 } block_batch_t;
@@ -237,6 +240,13 @@ static void compress_block(size_t i, void *arg) {
 
 /* Only the calling thread updates offsets and writes to the spool, always in input order. */
 static bool flush_blocks(FILE *spool, kram_manifest_t *m, block_batch_t *batch, uint64_t *offset) {
+    if (batch->recipe_capacity && batch->full >= 4) {
+        kram_buf_t *blocks[BLOCK_WORKERS];
+        for (size_t i = 0; i < batch->full; i++) blocks[i] = &batch->slots[i].raw;
+        uint64_t before = m->total_dedup_saved;
+        batch->full = pool_share_blocks(m, blocks, batch->full, &batch->recipe_capacity);
+        kram_prog_span_add(&batch->progress, 3 * (m->total_dedup_saved - before));
+    }
     kram_parallel_for(batch->full, (int)batch->capacity, compress_block, batch);
     for (size_t i = 0; i < batch->full; i++) {
         block_slot_t *slot = &batch->slots[i];
@@ -276,6 +286,8 @@ static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_
     man.buckets = count ? (kram_bucket_rec_t *)calloc((size_t)count, sizeof(*man.buckets)) : NULL;
     kram_buf_t header = {0}, packed = {0};
     block_batch_t batch = {0};
+    /* In a single file, each pending block owns one provisional chunk. */
+    if (list->count == 1) batch.recipe_capacity = (size_t)count + 1;
     batch.level = mode == MODE_FAST ? 4 : (mode == MODE_BALANCED ? 7 : 17);
     batch.capacity = (size_t)worker_limit(kram_work_mib(512), batch.level >= 17 ? 32 : 24, BLOCK_WORKERS);
     uint64_t offset = 0, size = 0;
@@ -361,13 +373,14 @@ cleanup:
         buf_free(&batch.slots[i].packed);
         zstd_free_block_context(batch.slots[i].zstd);
     }
+    uint64_t shared = man.total_dedup_saved;
     manifest_free(&man);
     if (!ok || !kram_output_finish(&dest, list->count, total)) return false;
     if (stats) {
         stats->file_count = list->count;
         stats->total_raw_bytes = total;
         stats->archive_bytes = size;
-        stats->dedup_saved_bytes = 0;
+        stats->dedup_saved_bytes = shared;
         stats->elapsed_sec = kram_now_sec() - start;
     }
     kram_progress_report(1.0, "Done");
@@ -611,7 +624,8 @@ bool kram_pack_list(const kram_in_list_t *in_list, const char *output_path, kram
                         comp_units, "Compressing buckets...");
     /* LZMA's search tables use several times the dictionary size. Charge
      * for both candidates while they compete on independent buckets. */
-    work_mib = kram_work_mib(512);
+    unsigned compression_mib = kram_work_mib(1024);
+    work_mib = compression_mib > 512 ? 512 : compression_mib;
     const bool fast = cpu_m == MODE_FAST;
     const size_t batch_limit = (size_t)work_mib * 1024 * 1024 / (fast ? 8 : 16);
     const int workers = worker_limit(work_mib, fast ? 16 : 64, fast ? 16 : 8);
@@ -628,9 +642,20 @@ bool kram_pack_list(const kram_in_list_t *in_list, const char *output_path, kram
             ready = false;
             break;
         }
-        bctx.threads = fast ? 1 : worker_limit(work_mib, 64, end - first == 1 ? 3 : 2);
-        bctx.end = end;
-        kram_parallel_for(end - first, workers, par_compress_bucket, &bctx);
+        if ((mode == MODE_BALANCED || mode == MODE_MAX) && compression_mib >= 192 && workers > 1) {
+            kram_cpu_bucket_t jobs[SCLASS_COUNT];
+            for (size_t j = first; j < end; j++) {
+                size_t i = bctx.order[j];
+                jobs[j - first] = (kram_cpu_bucket_t){ bkt_classes[i], &bkt_raw[i], bctx.window[i],
+                                                      &bkt_codecs[i], &bkt_comp[i] };
+            }
+            backend_compress_batch(jobs, end - first, mode, bctx.span, compression_mib);
+            for (size_t j = first; j < end; j++) release_bucket(&bctx, bctx.order[j]);
+        } else {
+            bctx.threads = fast ? 1 : worker_limit(work_mib, 64, end - first == 1 ? 3 : 2);
+            bctx.end = end;
+            kram_parallel_for(end - first, workers, par_compress_bucket, &bctx);
+        }
         first = end;
     }
 
@@ -719,7 +744,7 @@ struct kram_reader {
     uint64_t size, payload;
     kram_manifest_t man;
     kram_buf_t *cache;
-    uint64_t held, largest_transform, read_ahead;
+    uint64_t held, largest_transform, read_ahead, shared_cache;
     size_t first;
     int decode_workers;
     bool neural_decode_failed, pinned;
@@ -937,9 +962,10 @@ static const uint8_t *read_chunk(reader_t *r, const kram_chunk_rec_t *chunk) {
         const kram_bucket_rec_t *b = &r->man.buckets[id];
         uint64_t needed = b->raw_size;
         size_t count = 1;
-        /* A single stored file has no parallel decoding or file writes. */
-        if (r->read_ahead && (b->codec != CODEC_STORE || r->man.n_files > 1) &&
-            b->sclass == SCLASS_RAW_BINARY && b->raw_size == BLOCK_BYTES &&
+        /* Shared blocks have variable lengths and can be needed again. */
+        if (r->read_ahead && (b->codec != CODEC_STORE || r->man.n_files > 1 || r->shared_cache) &&
+            b->sclass == SCLASS_RAW_BINARY && b->raw_size <= BLOCK_BYTES &&
+            (r->shared_cache || b->raw_size == BLOCK_BYTES) &&
             b->compressed_size <= BLOCK_BYTES && b->codec <= CODEC_ZSTD) {
             if (b->codec != CODEC_STORE) needed += b->compressed_size;
             while (count < (size_t)r->decode_workers && id + count < r->man.n_buckets) {
@@ -954,7 +980,8 @@ static const uint8_t *read_chunk(reader_t *r, const kram_chunk_rec_t *chunk) {
                 count++;
             }
         }
-        while (r->held && r->held + needed > CACHE_BYTES) {
+        uint64_t limit = r->shared_cache ? r->shared_cache : CACHE_BYTES;
+        while (r->held && r->held + needed > limit) {
             kram_buf_t *old = &r->cache[r->first];
             r->held -= old->cap;
             buf_free(old);
@@ -1058,6 +1085,14 @@ static bool read_entry(reader_t *r, const kram_file_entry_t *f, const char *dir,
             const kram_chunk_rec_t *chunk = &r->man.chunks[s->chunk_ids[i]];
             const uint8_t *data = read_chunk(r, chunk);
             size_t n = (size_t)chunk->len;
+            /* Feed adjacent spans to the hash and output in a single call. */
+            while (i + 1 < s->n_chunks) {
+                const kram_chunk_rec_t *next = &r->man.chunks[s->chunk_ids[i + 1]];
+                if (next->bucket_id != chunk->bucket_id || next->offset_in_bucket != chunk->offset_in_bucket + n)
+                    break;
+                n += (size_t)next->len;
+                i++;
+            }
             if (!data || (dir && fwrite(data, 1, n, file.fp) != n)) { ok = false; break; }
             blake3_hasher_update(&hash, data, n);
             if (preview) buf_append(preview, data, n);
@@ -1288,6 +1323,11 @@ static bool unpack_entries(reader_t *r, const char *dir, size_t *count) {
     unsigned work_mib = kram_work_mib(512);
     r->decode_workers = worker_limit(work_mib, 32, BLOCK_WORKERS);
     r->read_ahead = (uint64_t)(work_mib > 192 ? 96 : work_mib / 2) * 1024 * 1024;
+    if (n == 1 && m->total_dedup_saved && !r->largest_transform) {
+        /* A compacted batch holds at most 64 MiB of distinct data. */
+        uint64_t keep = (uint64_t)(work_mib < 256 ? work_mib / 4 : 64) * 1024 * 1024;
+        if (keep > CACHE_BYTES) r->shared_cache = keep;
+    }
     bool solid = m->n_buckets <= SCLASS_COUNT && r->largest_transform <= SMALL_JOB_BYTES;
     bool blocks = !r->largest_transform && n > 1 && r->decode_workers > 1;
     bool independent = !dir || n <= 1 || ((solid || blocks) && independent_targets(m));

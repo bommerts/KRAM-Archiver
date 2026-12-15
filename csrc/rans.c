@@ -129,12 +129,25 @@ static inline void rans_renorm(uint32_t *state, const uint8_t **ptr, const uint8
  * Order-0 4-Way Interleaved rANS
  * ============================================================================ */
 bool rans_compress_o0(const uint8_t *src, size_t src_len, kram_buf_t *dst) {
-    buf_write_uvarint(dst, src_len);
-    if (src_len == 0) return true;
+    return rans_compress_o0_below(src, src_len, dst, 0);
+}
 
+bool rans_compress_o0_below(const uint8_t *src, size_t src_len, kram_buf_t *dst, size_t limit) {
     uint32_t counts[256] = {0};
     for (size_t i = 0; i < src_len; i++) counts[src[i]]++;
 
+    /* A static byte model cannot beat the empirical entropy except for
+     * integer rounding. In rans_put the quotient is at least L / M = 2048,
+     * so log2(1 + 1/2048) bits per byte covers that loss. Round up again
+     * and ignore the table and final state bytes to keep the bound safe. */
+    if (limit && src_len >= 262144 && src_len <= UINT32_MAX) {
+        double bits = 0;
+        for (int i = 0; i < 256; i++)
+            if (counts[i]) bits += counts[i] * log2((double)src_len / counts[i]);
+        if (bits >= (double)limit * 8 + (double)src_len / 512) return false;
+    }
+    buf_write_uvarint(dst, src_len);
+    if (src_len == 0) return true;
     uint16_t freqs[256], cum[257];
     normalize_freqs(counts, freqs, cum, 256);
     write_freq_table(dst, freqs, 256);

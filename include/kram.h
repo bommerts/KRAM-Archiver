@@ -274,6 +274,7 @@ const char *kram_get_basename(const char *path);
  * Pure C 64-bit Bit-Level rANS Entropy Coders (#3 upgrade!)
  * ============================================================================ */
 bool rans_compress_o0(const uint8_t *src, size_t src_len, kram_buf_t *dst);
+bool rans_compress_o0_below(const uint8_t *src, size_t src_len, kram_buf_t *dst, size_t limit);
 bool rans_decompress_o0(const uint8_t *src, size_t src_len, kram_buf_t *dst);
 
 /* Order-1 context-adaptive rANS (256 contexts -> crushes small IDs, residuals, columns!) */
@@ -428,6 +429,7 @@ bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out);
 
 typedef struct kram_chunk_pool kram_chunk_pool_t;
 uint32_t pool_text_window(kram_chunk_pool_t *p);
+size_t pool_share_blocks(kram_manifest_t *m, kram_buf_t **blocks, size_t count, size_t *capacity);
 kram_chunk_pool_t *pool_create(size_t file_count);
 void pool_destroy(kram_chunk_pool_t *p);
 void pool_add_stream(kram_chunk_pool_t *p, kram_sclass_t sc, kram_buf_t *input, kram_stream_recipe_t *out_recipe);
@@ -446,6 +448,16 @@ bool lzma2_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst);
 bool lzma2_decode_file(FILE *fp, size_t len, kram_buf_t *dst, size_t expected);
 
 uint64_t backend_cpu_work_units(kram_sclass_t sc, size_t len, kram_mode_t mode);
+typedef struct {
+    kram_sclass_t sc;
+    const kram_buf_t *raw;
+    uint32_t window;
+    kram_codec_t *codec;
+    kram_buf_t *packed;
+} kram_cpu_bucket_t;
+
+void backend_compress_batch(const kram_cpu_bucket_t *buckets, size_t count, kram_mode_t mode,
+                            kram_prog_span_t *span, unsigned work_mib);
 /* For CODEC_STORE the caller already owns the bytes. Leave out_data empty. */
 bool backend_compress_cpu_prog(kram_sclass_t sc, const uint8_t *raw, size_t len, kram_mode_t mode,
                                kram_codec_t *out_codec, kram_buf_t *out_data,
