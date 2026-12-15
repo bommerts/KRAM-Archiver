@@ -37,35 +37,38 @@ static inline void bsw_flush(bsw_t *w) {
 
 typedef struct {
     const uint8_t *data;
-    size_t len;
-    size_t pos;
+    size_t len, pos;
     uint64_t acc;
     int bits;
 } bsr_t;
 
-static inline void bsr_init(bsr_t *r, const uint8_t *d, size_t l) {
-    r->data = d; r->len = l; r->pos = 0; r->acc = 0; r->bits = 0;
-}
-static inline uint32_t bsr_get(bsr_t *r, int n) {
-    if (n <= 0) return 0;
-    while (r->bits < n) {
-        uint8_t b = (r->pos < r->len) ? r->data[r->pos++] : 0;
-        r->acc = (r->acc << 8) | b;
-        r->bits += 8;
+/* Keep unread bits at the high end of the accumulator. WAV fields use at
+ * most 20 bits, so a refill always has room for another four bytes. */
+static inline bool bsr_fill(bsr_t *r) {
+    if (r->len - r->pos >= 4) {
+        r->acc |= (uint64_t)rd_u32be(r->data + r->pos) << (32 - r->bits);
+        r->bits += 32;
+        r->pos += 4;
+    } else {
+        if (r->pos == r->len) return false;
+        while (r->pos < r->len) {
+            r->bits += 8;
+            r->acc |= (uint64_t)r->data[r->pos++] << (64 - r->bits);
+        }
     }
+    return true;
+}
+
+static inline bool bsr_get(bsr_t *r, int n, uint32_t *value) {
+    if (r->bits < n && (!bsr_fill(r) || r->bits < n)) return false;
+    *value = n ? (uint32_t)(r->acc >> (64 - n)) : 0;
+    r->acc <<= n;
     r->bits -= n;
-    return (uint32_t)((r->acc >> r->bits) & ((1ULL << n) - 1ULL));
-}
-static inline uint32_t bsr_get_unary0(bsr_t *r) {
-    uint32_t q = 0;
-    while (bsr_get(r, 1) == 0) {
-        q++;
-        if (q > 1000000) break;
-    }
-    return q;
+    return true;
 }
 
 #define WAV_BLK 4096
+#define WAV_PARTS 16
 #define LPC_ORD 10
 #define LPC_SHIFT 10
 
@@ -110,139 +113,128 @@ static void fit_lpc_order(const int32_t *s, size_t n, int order, int16_t *qcoef)
     }
 }
 
-static void encode_rice_partition(bsw_t *bw, const int32_t *res, size_t n) {
-    /* Pick optimal Rice k in 0..14 (15 = raw escape) */
-    uint64_t best_bits = UINT64_MAX;
-    int best_k = 15;
-    for (int k = 0; k <= 14; k++) {
-        uint64_t bits = 0;
-        bool too_big = false;
-        for (size_t i = 0; i < n; i++) {
-            uint32_t z = (uint32_t)zigzag_enc(res[i]);
-            uint32_t q = z >> k;
-            if (q > 64) { too_big = true; break; }
-            bits += (uint64_t)q + 1 + (uint64_t)k;
-        }
-        if (!too_big && bits < best_bits) {
-            best_bits = bits;
-            best_k = k;
-        }
+static bool encode_rice_partition(bsw_t *bw, const int32_t *res, size_t n) {
+    uint32_t z[WAV_BLK / WAV_PARTS], peak = 0;
+    for (size_t i = 0; i < n; i++) {
+        z[i] = (uint32_t)zigzag_enc(res[i]);
+        if (z[i] > peak) peak = z[i];
+    }
+    /* A quotient above 64 even at k=14 also exceeds the 20-bit escape.
+     * Decline this transform so the original PCM is preserved. */
+    if ((peak >> 14) > 64) return false;
+    int best_k = 0;
+    while ((peak >> best_k) > 64) best_k++;
+    uint32_t best_bits = UINT32_MAX;
+    for (int k = best_k; k <= 14; k++) {
+        uint32_t bits = (uint32_t)n * (1u + k);
+        for (size_t i = 0; i < n; i++) bits += z[i] >> k;
+        /* Each additional remainder bit saves fewer or equal unary bits. */
+        if (bits >= best_bits) break;
+        best_bits = bits;
+        best_k = k;
     }
     bsw_put(bw, (uint32_t)best_k, 4);
-    if (best_k == 15) {
-        for (size_t i = 0; i < n; i++) {
-            uint32_t z = (uint32_t)zigzag_enc(res[i]);
-            bsw_put(bw, z, 20);
-        }
-    } else {
-        uint32_t mask = (best_k == 0) ? 0u : ((1u << best_k) - 1u);
-        for (size_t i = 0; i < n; i++) {
-            uint32_t z = (uint32_t)zigzag_enc(res[i]);
-            uint32_t q = z >> best_k;
-            while (q > 16) { bsw_put(bw, 0, 16); q -= 16; }
-            bsw_put(bw, 1u, (int)q + 1); /* q zeros followed by 1 */
-            if (best_k > 0) bsw_put(bw, z & mask, best_k);
-        }
+    uint32_t stop = 1u << best_k;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t q = z[i] >> best_k;
+        while (q > 16) { bsw_put(bw, 0, 16); q -= 16; }
+        bsw_put(bw, stop | (z[i] & (stop - 1)), (int)q + 1 + best_k);
     }
+    return true;
 }
 
-static void decode_rice_partition(bsr_t *br, int32_t *res, size_t n) {
-    int k = (int)bsr_get(br, 4);
-    if (k == 15) {
-        for (size_t i = 0; i < n; i++) {
-            uint32_t z = bsr_get(br, 20);
-            res[i] = (int32_t)zigzag_dec(z);
+static bool decode_rice_partition(bsr_t *br, int32_t *res, size_t n) {
+    uint32_t k;
+    if (!bsr_get(br, 4, &k)) return false;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t z;
+        if (k == 15) {
+            if (!bsr_get(br, 20, &z)) return false;
+        } else {
+            uint32_t q = 0;
+            while (!br->acc) {
+                q += br->bits;
+                br->bits = 0;
+                if (q > 64 || !bsr_fill(br)) return false;
+            }
+            int zeros = 63 - (int)kram_bsr64(br->acc);
+            q += zeros;
+            br->acc <<= zeros + 1;
+            br->bits -= zeros + 1;
+            if (q > 64 || !bsr_get(br, (int)k, &z)) return false;
+            z |= q << k;
         }
-    } else {
-        for (size_t i = 0; i < n; i++) {
-            uint32_t q = bsr_get_unary0(br);
-            uint32_t rem = (k > 0) ? bsr_get(br, k) : 0;
-            uint32_t z = (q << k) | rem;
-            res[i] = (int32_t)zigzag_dec(z);
-        }
+        res[i] = (int32_t)zigzag_dec(z);
     }
+    return true;
 }
 
-static void encode_audio_channel(const int32_t *samples, size_t total, kram_buf_t *out) {
+static int32_t lpc_predict(const int32_t *blk, size_t i, const int16_t *q, int order) {
+    int64_t acc = 0;
+    for (int j = 0; j < order; j++) acc += (int64_t)q[j] * blk[i - 1 - j];
+    return (int32_t)(acc >> LPC_SHIFT);
+}
+
+static bool encode_audio_channel(const uint8_t *pcm, size_t frames, int channels,
+                                 int channel, kram_buf_t *out) {
     bsw_t bw;
     bsw_init(&bw, out);
-    int32_t res[WAV_BLK];
-    size_t off = 0;
-    while (off < total) {
-        size_t n = (total - off > WAV_BLK) ? WAV_BLK : (total - off);
-        const int32_t *blk = samples + off;
-        int ord = (n > LPC_ORD + 8) ? LPC_ORD : 0;
-        bsw_put(&bw, (uint32_t)ord, 4);
-        if (ord > 0) {
-            int16_t q[LPC_ORD];
-            fit_lpc_order(blk, n, ord, q);
-            for (int j = 0; j < ord; j++) bsw_put(&bw, (uint16_t)q[j], 16);
-            /* Warmup samples verbatim (signed 18-bit -> fits Mid/Side of 16-bit PCM!) */
-            for (int i = 0; i < ord; i++) bsw_put(&bw, (uint32_t)(blk[i] & 0x3FFFF), 18);
-            for (size_t i = (size_t)ord; i < n; i++) {
-                int64_t acc = 0;
-                for (int j = 0; j < ord; j++) acc += (int64_t)q[j] * (int64_t)blk[i - 1 - j];
-                int32_t pred = (int32_t)(acc >> LPC_SHIFT);
-                res[i - ord] = blk[i] - pred;
+    int32_t blk[WAV_BLK];
+    while (frames) {
+        size_t n = frames > WAV_BLK ? WAV_BLK : frames;
+        for (size_t i = 0; i < n; i++, pcm += channels * 2) {
+            int32_t left = (int16_t)rd_u16le(pcm);
+            if (channels == 1) blk[i] = left;
+            else {
+                int32_t right = (int16_t)rd_u16le(pcm + 2);
+                blk[i] = channel ? left - right : floor_div2(left + right);
             }
-            size_t rlen = n - (size_t)ord;
-            size_t npart = 16;
-            size_t pbase = rlen / npart;
-            size_t rem_p = rlen % npart;
-            size_t pos = 0;
-            for (size_t p = 0; p < npart; p++) {
-                size_t plen = pbase + (p < rem_p ? 1 : 0);
-                if (plen > 0) encode_rice_partition(&bw, res + pos, plen);
-                pos += plen;
-            }
-        } else {
-            for (size_t i = 0; i < n; i++) bsw_put(&bw, (uint32_t)(blk[i] & 0x3FFFF), 18);
         }
-        off += n;
+        frames -= n;
+        int order = n > LPC_ORD + 8 ? LPC_ORD : 0;
+        bsw_put(&bw, (uint32_t)order, 4);
+        int16_t q[LPC_ORD];
+        if (order) {
+            fit_lpc_order(blk, n, order, q);
+            for (int j = 0; j < order; j++) bsw_put(&bw, (uint16_t)q[j], 16);
+        }
+        size_t warm = order ? (size_t)order : n;
+        for (size_t i = 0; i < warm; i++) bsw_put(&bw, (uint32_t)blk[i], 18);
+        /* Predict backwards so the original preceding samples remain available. */
+        for (size_t i = n; i-- > warm; ) blk[i] -= lpc_predict(blk, i, q, order);
+        size_t count = n - warm;
+        for (size_t p = 0, pos = warm; pos < n; p++) {
+            size_t len = count / WAV_PARTS + (p < count % WAV_PARTS);
+            if (!encode_rice_partition(&bw, blk + pos, len)) return false;
+            pos += len;
+        }
     }
     bsw_flush(&bw);
+    return true;
 }
 
-static bool decode_audio_channel(const uint8_t *src, size_t slen, size_t total, int32_t *samples) {
-    bsr_t br;
-    bsr_init(&br, src, slen);
-    int32_t res[WAV_BLK];
-    size_t off = 0;
-    while (off < total) {
-        size_t n = (total - off > WAV_BLK) ? WAV_BLK : (total - off);
-        int32_t *blk = samples + off;
-        int ord = (int)bsr_get(&br, 4);
-        if (ord > LPC_ORD) return false;
-        if (ord > 0) {
-            int16_t q[LPC_ORD];
-            for (int j = 0; j < ord; j++) q[j] = (int16_t)bsr_get(&br, 16);
-            for (int i = 0; i < ord; i++) {
-                uint32_t u = bsr_get(&br, 18);
-                blk[i] = (u & 0x20000u) ? (int32_t)(u | 0xFFFC0000u) : (int32_t)u;
-            }
-            size_t rlen = n - (size_t)ord;
-            size_t npart = 16;
-            size_t pbase = rlen / npart;
-            size_t rem_p = rlen % npart;
-            size_t pos = 0;
-            for (size_t p = 0; p < npart; p++) {
-                size_t plen = pbase + (p < rem_p ? 1 : 0);
-                if (plen > 0) decode_rice_partition(&br, res + pos, plen);
-                pos += plen;
-            }
-            for (size_t i = (size_t)ord; i < n; i++) {
-                int64_t acc = 0;
-                for (int j = 0; j < ord; j++) acc += (int64_t)q[j] * (int64_t)blk[i - 1 - j];
-                int32_t pred = (int32_t)(acc >> LPC_SHIFT);
-                blk[i] = pred + res[i - ord];
-            }
-        } else {
-            for (size_t i = 0; i < n; i++) {
-                uint32_t u = bsr_get(&br, 18);
-                blk[i] = (u & 0x20000u) ? (int32_t)(u | 0xFFFC0000u) : (int32_t)u;
-            }
-        }
-        off += n;
+static bool decode_audio_block(bsr_t *br, size_t n, int32_t *blk) {
+    uint32_t order, u;
+    if (!bsr_get(br, 4, &order) || order > LPC_ORD || order > n) return false;
+    int16_t q[LPC_ORD];
+    for (uint32_t j = 0; j < order; j++) {
+        if (!bsr_get(br, 16, &u)) return false;
+        q[j] = (int16_t)u;
+    }
+    size_t warm = order ? order : n;
+    for (size_t i = 0; i < warm; i++) {
+        if (!bsr_get(br, 18, &u)) return false;
+        blk[i] = (int32_t)(u ^ 0x20000u) - 0x20000;
+    }
+    size_t count = n - warm;
+    for (size_t p = 0, pos = warm; pos < n; p++) {
+        size_t len = count / WAV_PARTS + (p < count % WAV_PARTS);
+        if (!decode_rice_partition(br, blk + pos, len)) return false;
+        pos += len;
+    }
+    for (size_t i = warm; i < n; i++) {
+        blk[i] += lpc_predict(blk, i, q, (int)order);
+        if (blk[i] < -65535 || blk[i] > 65535) return false;
     }
     return true;
 }
@@ -278,49 +270,28 @@ bool tx_wav_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
     if (data_len < frame_sz * 32 || (data_len % frame_sz) != 0) return false;
     size_t nframes = data_len / frame_sz;
 
-    int32_t *ch0 = (int32_t *)malloc(nframes * sizeof(int32_t));
-    int32_t *ch1 = (channels == 2) ? (int32_t *)malloc(nframes * sizeof(int32_t)) : NULL;
-    if (!ch0 || (channels == 2 && !ch1)) { free(ch0); free(ch1); return false; }
-
-    const uint8_t *pcm = data + data_off;
-    if (channels == 1) {
-        for (size_t i = 0; i < nframes; i++) ch0[i] = (int16_t)rd_u16le(pcm + i * 2);
-    } else {
-        for (size_t i = 0; i < nframes; i++) {
-            int32_t L = (int16_t)rd_u16le(pcm + i * 4);
-            int32_t R = (int16_t)rd_u16le(pcm + i * 4 + 2);
-            ch0[i] = floor_div2(L + R); /* Mid */
-            ch1[i] = L - R;             /* Side */
+    /* Each channel ends on a byte boundary. Append directly to one stream. */
+    kram_buf_t encoded, skel;
+    buf_init_cap(&encoded, data_len);
+    size_t first = 0;
+    for (int c = 0; c < channels; c++) {
+        if (!encode_audio_channel(data + data_off, nframes, channels, c, &encoded)) {
+            buf_free(&encoded);
+            return false;
         }
+        if (!c) first = encoded.len;
     }
-
-    kram_buf_t skel, bs0, bs1;
-    buf_init_cap(&skel, data_off + (len - data_off - data_len) + 16);
+    buf_init_cap(&skel, len - data_len);
     buf_append(&skel, data, data_off);
-    if (data_off + data_len < len) buf_append(&skel, data + data_off + data_len, len - data_off - data_len);
-
-    buf_init_cap(&bs0, data_len / 2);
-    encode_audio_channel(ch0, nframes, &bs0);
-    buf_init(&bs1);
-    if (channels == 2) {
-        buf_reserve(&bs1, data_len / 2);
-        encode_audio_channel(ch1, nframes, &bs1);
-    }
-    free(ch0); free(ch1);
-
+    buf_append(&skel, data + data_off + data_len, len - data_off - data_len);
     tx_out_init(out, TX_WAV_PCM);
     buf_push(&out->meta, (uint8_t)channels);
     buf_write_uvarint(&out->meta, data_off);
     buf_write_uvarint(&out->meta, nframes);
-    buf_write_uvarint(&out->meta, bs0.len);
-    buf_write_uvarint(&out->meta, bs1.len);
-
-    /* Combine both bitstreams into one SCLASS_AUDIO_RESIDUALS stream */
-    if (bs1.len > 0) buf_append(&bs0, bs1.data, bs1.len);
-    buf_free(&bs1);
-
+    buf_write_uvarint(&out->meta, first);
+    buf_write_uvarint(&out->meta, encoded.len - first);
     tx_out_add_stream(out, SCLASS_SKELETON, &skel);
-    tx_out_add_stream(out, SCLASS_AUDIO_RESIDUALS, &bs0);
+    tx_out_add_stream(out, SCLASS_AUDIO_RESIDUALS, &encoded);
     return true;
 }
 
@@ -336,33 +307,51 @@ bool tx_wav_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     if ((channels != 1 && channels != 2) || nframes > 128u * 1024 * 1024 ||
         streams[0].len < data_off || b0len > streams[1].len || b1len != streams[1].len - b0len) return false;
 
-    int32_t *ch0 = (int32_t *)malloc((size_t)nframes * sizeof(int32_t));
-    int32_t *ch1 = (channels == 2) ? (int32_t *)malloc((size_t)nframes * sizeof(int32_t)) : NULL;
-    if (!ch0 || (channels == 2 && !ch1)) { free(ch0); free(ch1); return false; }
+    uint64_t min_bytes = (nframes + 7) / 8;
+    if (mpos != mlen || !nframes || b0len < min_bytes ||
+        (channels == 2 ? b1len < min_bytes : b1len != 0)) return false;
 
-    bool ok = decode_audio_channel(streams[1].data, (size_t)b0len, (size_t)nframes, ch0);
-    if (ok && channels == 2) {
-        ok = decode_audio_channel(streams[1].data + b0len, (size_t)b1len, (size_t)nframes, ch1);
-    }
-    if (!ok) { free(ch0); free(ch1); return false; }
-
-    buf_append(out, streams[0].data, (size_t)data_off);
-    buf_reserve(out, (size_t)nframes * channels * 2);
-    if (channels == 1) {
-        for (size_t i = 0; i < (size_t)nframes; i++) buf_append_u16le(out, (uint16_t)(int16_t)ch0[i]);
-    } else {
-        for (size_t i = 0; i < (size_t)nframes; i++) {
-            int32_t M = ch0[i], S = ch1[i];
-            int32_t R = M - floor_div2(S);
-            int32_t L = R + S;
-            buf_append_u16le(out, (uint16_t)(int16_t)L);
-            buf_append_u16le(out, (uint16_t)(int16_t)R);
+    bsr_t br[2] = {
+        { streams[1].data, (size_t)b0len, 0, 0, 0 },
+        { streams[1].data + b0len, (size_t)b1len, 0, 0, 0 }
+    };
+    int32_t blk[2][WAV_BLK];
+    size_t pcm_bytes = (size_t)nframes * channels * 2;
+    if (streams[0].len > SIZE_MAX - pcm_bytes) return false;
+    size_t total = streams[0].len + pcm_bytes;
+    if (!out->cap) buf_init_cap(out, total);
+    else buf_reserve(out, total);
+    uint8_t *dest = out->data + out->len;
+    uint8_t *pcm = dest + data_off;
+    while (nframes) {
+        size_t n = nframes > WAV_BLK ? WAV_BLK : (size_t)nframes;
+        for (int c = 0; c < channels; c++)
+            if (!decode_audio_block(&br[c], n, blk[c])) return false;
+        for (size_t i = 0; i < n; i++) {
+            int32_t left = blk[0][i], right = 0;
+            if (channels == 2) {
+                right = left - floor_div2(blk[1][i]);
+                left = right + blk[1][i];
+            }
+            if (left < INT16_MIN || left > INT16_MAX || right < INT16_MIN || right > INT16_MAX)
+                return false;
+            *pcm++ = (uint8_t)left;
+            *pcm++ = (uint8_t)((uint16_t)left >> 8);
+            if (channels == 2) {
+                *pcm++ = (uint8_t)right;
+                *pcm++ = (uint8_t)((uint16_t)right >> 8);
+            }
         }
+        nframes -= n;
     }
-    if (streams[0].len > data_off) {
-        buf_append(out, streams[0].data + data_off, streams[0].len - (size_t)data_off);
-    }
-    free(ch0); free(ch1);
+    /* Only zero padding can remain in the last byte of each channel. */
+    for (int c = 0; c < channels; c++)
+        if (br[c].pos != br[c].len || br[c].bits >= 8 || br[c].acc) return false;
+
+    if (data_off) memcpy(dest, streams[0].data, (size_t)data_off);
+    if (streams[0].len > data_off)
+        memcpy(pcm, streams[0].data + data_off, streams[0].len - (size_t)data_off);
+    out->len += total;
     return true;
 }
 

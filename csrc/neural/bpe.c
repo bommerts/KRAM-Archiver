@@ -453,7 +453,7 @@ bool bpe_encode(const kram_bpe_t *bpe, const uint8_t *data, size_t len, uint32_t
 }
 
 bool bpe_decode(const kram_bpe_t *bpe, const uint32_t *ids, size_t n, kram_buf_t *out) {
-    buf_reserve(out, n * 4);
+    if (!out->cap) buf_reserve(out, n * 4);
     for (size_t i = 0; i < n; i++) {
         uint32_t tid = ids[i];
         if (tid >= bpe->vocab_size || !bpe->vocab[tid].bytes) return false;

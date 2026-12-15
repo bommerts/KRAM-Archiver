@@ -1,7 +1,11 @@
 #include "kram.h"
 #include "blake3.h"
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 /* ============================================================================
@@ -50,23 +54,71 @@ static int cmp_file_item(const void *a, const void *b) {
     return strcmp(fa->rel_path, fb->rel_path);
 }
 
+/* Size each phase separately. No worker or compression buffer stays alive
+ * between operations. */
+static int worker_limit(unsigned budget_mib, unsigned mib_per_worker, int cap) {
+    int cores = kram_cpu_count();
+    if (cap > cores) cap = cores;
+    unsigned slots = budget_mib / mib_per_worker;
+    if (slots < (unsigned)cap) cap = (int)slots;
+    return cap > 0 ? cap : 1;
+}
+
 typedef struct {
     kram_buf_t raw;
-    uint64_t raw_size;
+    size_t last_use;
     uint8_t hash[32];
     kram_tx_out_t tx;
     int32_t delta_base_idx; /* >= 0 if candidate for depth-1 delta */
     bool ok;
 } pack_file_work_t;
 
+/* Sort an index only. The first occurrence of a name is always a non-delta base. */
+typedef struct {
+    const char *name;
+    size_t index;
+} name_index_t;
+
+static int compare_names(const void *a, const void *b) {
+    const name_index_t *x = a, *y = b;
+    int order = _stricmp(x->name, y->name);
+    return order ? order : (x->index > y->index) - (x->index < y->index);
+}
+
+static void find_delta_bases(const file_list_t *fl, pack_file_work_t *work) {
+    if (fl->count < 2) return;
+    name_index_t *names = malloc(fl->count * sizeof(*names));
+    if (!names) return; /* Plain transforms remain valid without deltas. */
+    for (size_t i = 0; i < fl->count; i++) {
+        names[i].name = kram_get_basename(fl->items[i].rel_path);
+        names[i].index = i;
+    }
+    qsort(names, fl->count, sizeof(*names), compare_names);
+    for (size_t first = 0, next = 1; next < fl->count; next++) {
+        if (_stricmp(names[first].name, names[next].name)) {
+            first = next;
+            continue;
+        }
+        size_t i = names[next].index, j = names[first].index;
+        uint64_t a = fl->items[i].size, b = fl->items[j].size;
+        if (a && b && a <= b * 3 && b <= a * 3) {
+            work[i].delta_base_idx = (int32_t)j;
+            work[j].last_use = i;
+        }
+    }
+    free(names);
+}
+
 typedef struct {
     file_list_t *fl;
     pack_file_work_t *work;
     kram_prog_span_t *span;
+    size_t first;
 } read_ctx_t;
 
 static void par_read_hash(size_t i, void *arg) {
     read_ctx_t *ctx = (read_ctx_t *)arg;
+    i += ctx->first;
     pack_file_work_t *w = &ctx->work[i];
     buf_init(&w->raw);
     w->ok = kram_read_file(ctx->fl->items[i].full_path, &w->raw) &&
@@ -77,34 +129,34 @@ static void par_read_hash(size_t i, void *arg) {
 
 static void par_transform(size_t i, void *arg) {
     read_ctx_t *ctx = (read_ctx_t *)arg;
+    i += ctx->first;
     pack_file_work_t *w = &ctx->work[i];
     if (!w->ok) return;
     uint64_t weight = (uint64_t)w->raw.len + 4096ULL;
     if (w->delta_base_idx >= 0) {
         pack_file_work_t *base = &ctx->work[w->delta_base_idx];
-        if (tx_delta_forward((uint32_t)w->delta_base_idx, base->raw.data, base->raw.len,
+        if (memcmp(w->hash, base->hash, 32) &&
+            tx_delta_forward((uint32_t)w->delta_base_idx, base->raw.data, base->raw.len,
                              w->raw.data, w->raw.len, &w->tx)) {
             kram_prog_span_add(ctx->span, weight);
             return;
         }
     }
-    tx_forward(ctx->fl->items[i].rel_path, w->raw.data, w->raw.len, 0, &w->tx);
+    tx_forward(ctx->fl->items[i].rel_path, &w->raw, 0, w->last_use != 0, &w->tx);
     kram_prog_span_add(ctx->span, weight);
 }
 
-static void pool_ingest_tx(kram_chunk_pool_t *pool, const kram_tx_out_t *src, kram_tx_node_t *dst) {
+static void pool_ingest_tx(kram_chunk_pool_t *pool, kram_tx_out_t *src, kram_tx_node_t *dst) {
     memset(dst, 0, sizeof(*dst));
     dst->kind = src->kind;
-    buf_init(&dst->meta);
-    if (src->meta.len > 0) buf_append(&dst->meta, src->meta.data, src->meta.len);
+    dst->meta = src->meta;
+    buf_init(&src->meta);
 
     dst->n_streams = src->n_streams;
     if (src->n_streams > 0) {
         dst->streams = (kram_stream_recipe_t *)calloc(src->n_streams, sizeof(kram_stream_recipe_t));
         for (size_t i = 0; i < src->n_streams; i++) {
-            pool_add_stream(pool, src->streams[i].sclass,
-                            src->streams[i].data.data, src->streams[i].data.len,
-                            &dst->streams[i]);
+            pool_add_stream(pool, src->streams[i].sclass, &src->streams[i].data, &dst->streams[i]);
         }
     }
 
@@ -124,16 +176,32 @@ typedef struct {
     kram_buf_t *comp_bufs;
     kram_mode_t mode;
     kram_prog_span_t *span;
+    int threads;
+    size_t order[SCLASS_COUNT];
+    bool retain_neural;
+    uint32_t window[SCLASS_COUNT];
+    size_t end;
+    kram_output_t spool;
+    size_t staged[SCLASS_COUNT];
 } bkt_comp_ctx_t;
 
-static void par_compress_bucket(size_t i, void *arg) {
+static bool neural_eligible_class(kram_sclass_t sc);
+
+static void par_compress_bucket(size_t job, void *arg) {
     bkt_comp_ctx_t *ctx = (bkt_comp_ctx_t *)arg;
-    /* In Neural mode, first compute CPU baseline (LZMA2/Zstd/rANS) for every bucket;
-     * then neural GPU runs sequentially on eligible high-entropy text/code/xml buckets
-     * and only replaces CPU if strictly smaller! */
-    kram_mode_t cpu_m = (ctx->mode == MODE_NEURAL) ? MODE_MAX : ctx->mode;
-    backend_compress_cpu_prog(ctx->classes[i], ctx->raw_bufs[i].data, ctx->raw_bufs[i].len,
-                              cpu_m, &ctx->codecs[i], &ctx->comp_bufs[i], ctx->span);
+    /* Start the longest job in this batch first, so smaller jobs can
+     * finish alongside it even when only two workers fit. */
+    size_t i = ctx->order[ctx->end - 1 - job];
+    kram_buf_t *raw = &ctx->raw_bufs[i], *packed = &ctx->comp_bufs[i];
+    backend_compress_cpu_prog(ctx->classes[i], raw->data, raw->len,
+                              ctx->mode, &ctx->codecs[i], &ctx->comp_bufs[i], ctx->span, ctx->threads,
+                              ctx->window[i]);
+    bool retain = ctx->retain_neural && neural_eligible_class(ctx->classes[i]);
+    if (ctx->codecs[i] == CODEC_STORE) {
+        if (retain) buf_append(packed, raw->data, raw->len);
+        else { *packed = *raw; buf_init(raw); }
+    }
+    if (!retain) buf_free(raw);
 }
 
 static bool neural_eligible_class(kram_sclass_t sc) {
@@ -145,25 +213,48 @@ static bool neural_eligible_class(kram_sclass_t sc) {
  * the target so the header can be written once their exact sizes are known. */
 #define BLOCK_BYTES (8u * 1024 * 1024)
 #define SMALL_JOB_BYTES (64u * 1024 * 1024)
+#define BLOCK_WORKERS 16
 
-static bool write_block(FILE *spool, kram_manifest_t *m, kram_buf_t *block, uint64_t *offset) {
-    kram_bucket_rec_t *b = &m->buckets[m->n_buckets];
-    b->id = (uint16_t)m->n_buckets++;
-    b->raw_size = block->len;
-    b->payload_offset = *offset;
-    b->sclass = SCLASS_RAW_BINARY;
-    kram_buf_t packed = {0};
-    int level = m->mode == MODE_FAST ? 3 : (m->mode == MODE_BALANCED ? 7 : 15);
-    bool compressed = zstd_compress_buf(block->data, block->len, level, false, &packed)
-                      && packed.len < block->len;
-    const kram_buf_t *src = compressed ? &packed : block;
-    b->codec = compressed ? CODEC_ZSTD : CODEC_STORE;
-    b->compressed_size = src->len;
-    *offset += src->len;
-    bool ok = fwrite(src->data, 1, src->len, spool) == src->len;
-    buf_free(&packed);
-    block->len = 0;
-    return ok;
+typedef struct {
+    kram_buf_t raw, packed;
+    void *zstd;
+} block_slot_t;
+
+typedef struct {
+    block_slot_t slots[BLOCK_WORKERS];
+    size_t full, capacity;
+    int level;
+    kram_prog_span_t progress;
+} block_batch_t;
+
+static void compress_block(size_t i, void *arg) {
+    block_batch_t *batch = arg;
+    block_slot_t *slot = &batch->slots[i];
+    if (!zstd_compress_block(&slot->zstd, slot->raw.data, slot->raw.len, batch->level, &slot->packed))
+        slot->packed.len = 0;
+    kram_prog_span_add(&batch->progress, 3 * slot->raw.len);
+}
+
+/* Only the calling thread updates offsets and writes to the spool, always in input order. */
+static bool flush_blocks(FILE *spool, kram_manifest_t *m, block_batch_t *batch, uint64_t *offset) {
+    kram_parallel_for(batch->full, (int)batch->capacity, compress_block, batch);
+    for (size_t i = 0; i < batch->full; i++) {
+        block_slot_t *slot = &batch->slots[i];
+        bool compressed = slot->packed.len && slot->packed.len < slot->raw.len;
+        const kram_buf_t *src = compressed ? &slot->packed : &slot->raw;
+        kram_bucket_rec_t *b = &m->buckets[m->n_buckets];
+        b->id = (uint16_t)m->n_buckets++;
+        b->raw_size = slot->raw.len;
+        b->payload_offset = *offset;
+        b->sclass = SCLASS_RAW_BINARY;
+        b->codec = compressed ? CODEC_ZSTD : CODEC_STORE;
+        b->compressed_size = src->len;
+        if (fwrite(src->data, 1, src->len, spool) != src->len) return false;
+        *offset += src->len;
+        slot->raw.len = 0;
+    }
+    batch->full = 0;
+    return true;
 }
 
 static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_t mode,
@@ -183,13 +274,17 @@ static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_
     man.files = (kram_file_entry_t *)calloc(list->count, sizeof(*man.files));
     man.chunks = (kram_chunk_rec_t *)calloc(list->count + (size_t)count, sizeof(*man.chunks));
     man.buckets = count ? (kram_bucket_rec_t *)calloc((size_t)count, sizeof(*man.buckets)) : NULL;
-    kram_buf_t block = {0}, header = {0}, packed = {0};
+    kram_buf_t header = {0}, packed = {0};
+    block_batch_t batch = {0};
+    batch.level = mode == MODE_FAST ? 4 : (mode == MODE_BALANCED ? 7 : 17);
+    batch.capacity = (size_t)worker_limit(kram_work_mib(512), batch.level >= 17 ? 32 : 24, BLOCK_WORKERS);
     uint64_t offset = 0, size = 0;
     bool ok = false;
     if (!man.files || !man.chunks || (count && !man.buckets)) goto cleanup;
-    buf_init_cap(&block, BLOCK_BYTES);
-    kram_prog_span_t span;
-    kram_prog_span_init(&span, 0.02, 0.83, total, "Compressing in blocks...");
+    kram_buf_t *block = &batch.slots[0].raw;
+    buf_init_cap(block, BLOCK_BYTES);
+    /* Reading a larger batch must not report compression as already done. */
+    kram_prog_span_init(&batch.progress, 0.02, 0.83, total * 4, "Compressing in blocks...");
     for (size_t i = 0; i < list->count; i++) {
         const kram_in_file_t *item = &list->items[i];
         kram_file_entry_t *f = &man.files[man.n_files++];
@@ -209,29 +304,35 @@ static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_
         blake3_hasher_init(&hash);
         uint64_t left = item->size;
         while (left) {
-            size_t n = BLOCK_BYTES - block.len;
+            if (!block->data) buf_init_cap(block, BLOCK_BYTES);
+            size_t n = BLOCK_BYTES - block->len;
             if (n > left) n = (size_t)left;
-            if (fread(block.data + block.len, 1, n, fp) != n) { fclose(fp); goto cleanup; }
-            blake3_hasher_update(&hash, block.data + block.len, n);
+            if (fread(block->data + block->len, 1, n, fp) != n) { fclose(fp); goto cleanup; }
+            blake3_hasher_update(&hash, block->data + block->len, n);
             kram_chunk_rec_t *chunk = &man.chunks[man.n_chunks];
             s->chunk_ids[s->n_chunks++] = (uint32_t)man.n_chunks++;
-            chunk->bucket_id = (uint16_t)man.n_buckets;
-            chunk->offset_in_bucket = block.len;
+            chunk->bucket_id = (uint16_t)(man.n_buckets + batch.full);
+            chunk->offset_in_bucket = block->len;
             chunk->len = n;
-            block.len += n;
+            block->len += n;
             left -= n;
-            if (block.len == BLOCK_BYTES && !write_block(spool.fp, &man, &block, &offset)) {
-                fclose(fp);
-                goto cleanup;
+            kram_prog_span_add(&batch.progress, n);
+            if (block->len == BLOCK_BYTES) {
+                if (++batch.full == batch.capacity && !flush_blocks(spool.fp, &man, &batch, &offset)) {
+                    fclose(fp);
+                    goto cleanup;
+                }
+                block = &batch.slots[batch.full].raw;
             }
-            kram_prog_span_add(&span, n);
         }
         bool complete = fgetc(fp) == EOF && !ferror(fp);
         fclose(fp);
         if (!complete) goto cleanup;
         blake3_hasher_finalize(&hash, f->blake3, 32);
     }
-    if (block.len && !write_block(spool.fp, &man, &block, &offset)) goto cleanup;
+    if (block->len) batch.full++;
+    if (batch.full && !flush_blocks(spool.fp, &man, &batch, &offset)) goto cleanup;
+    block = &batch.slots[0].raw;
     if (fflush(spool.fp) || kram_seek(spool.fp, 0, SEEK_SET)) goto cleanup;
     manifest_encode(&man, &header);
     if (header.len > KRAM_MANIFEST_LIMIT) goto cleanup;
@@ -246,7 +347,7 @@ static bool stream_pack(const kram_in_list_t *list, const char *path, kram_mode_
          fwrite(meta->data, 1, meta->len, dest.fp) == meta->len;
     for (uint64_t pos = 0; ok && pos < offset;) {
         size_t n = offset - pos > BLOCK_BYTES ? BLOCK_BYTES : (size_t)(offset - pos);
-        ok = fread(block.data, 1, n, spool.fp) == n && fwrite(block.data, 1, n, dest.fp) == n;
+        ok = fread(block->data, 1, n, spool.fp) == n && fwrite(block->data, 1, n, dest.fp) == n;
         pos += n;
         kram_progress_report(0.85 + 0.12 * (double)pos / offset, "Writing archive...");
     }
@@ -255,7 +356,11 @@ cleanup:
     kram_output_abort(&spool);
     buf_free(&header);
     buf_free(&packed);
-    buf_free(&block);
+    for (size_t i = 0; i < batch.capacity; i++) {
+        buf_free(&batch.slots[i].raw);
+        buf_free(&batch.slots[i].packed);
+        zstd_free_block_context(batch.slots[i].zstd);
+    }
     manifest_free(&man);
     if (!ok || !kram_output_finish(&dest, list->count, total)) return false;
     if (stats) {
@@ -269,6 +374,100 @@ cleanup:
     if (!quiet) printf("Packed and verified %zu files (%.2f MB -> %.2f MB) -> %s\n",
                        list->count, total / 1048576.0, size / 1048576.0, path);
     return true;
+}
+
+typedef struct {
+    const kram_manifest_t *manifest;
+    const kram_buf_t *raw;
+    size_t rejected;
+} pack_check_t;
+
+static bool check_new_archive(const char *path, void *ctx);
+
+/* When a large final dictionary would overlap several MiB of finished
+ * output, stage the completed buckets once, in archive order. Only the
+ * small-job path uses this spool and its contents cannot exceed the sum
+ * of the input bucket lengths. Neural trials retain their CPU fallback. */
+static bool stage_completed(bkt_comp_ctx_t *cpu, size_t n, const char *path) {
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) total += cpu->comp_bufs[i].len;
+    if (total < 4u * 1024 * 1024) return true;
+    if (!kram_output_open(&cpu->spool, path)) return false;
+    FILE *fp = cpu->spool.fp;
+    for (size_t i = 0; i < n; i++) {
+        kram_buf_t *data = &cpu->comp_bufs[i];
+        if (!data->len) continue;
+        if (fwrite(data->data, 1, data->len, fp) != data->len) return false;
+        cpu->staged[i] = data->len;
+        buf_free(data);
+    }
+    return !fflush(fp) && !kram_seek(fp, 0, SEEK_SET);
+}
+
+static bool copy_staged(FILE *src, FILE *dest, size_t remaining) {
+    uint8_t buf[65536];
+    while (remaining) {
+        size_t n = remaining < sizeof(buf) ? remaining : sizeof(buf);
+        if (fread(buf, 1, n, src) != n || fwrite(buf, 1, n, dest) != n) return false;
+        remaining -= n;
+    }
+    return true;
+}
+
+/* A neural candidate is tentative until the normal on-disk verification has
+ * compared its decoded bytes with the original and checked every file hash.
+ * Keep the CPU results in memory so only a failed candidate needs replacing. */
+static bool write_solid(const char *path, kram_manifest_t *m, const bkt_comp_ctx_t *cpu,
+                        kram_buf_t *neural, uint64_t *archive_size, bool *used_neural) {
+    pack_check_t check = { m, cpu->raw_bufs, SIZE_MAX };
+    for (;;) {
+        uint64_t offset = 0;
+        *used_neural = false;
+        for (size_t i = 0; i < m->n_buckets; i++) {
+            kram_bucket_rec_t *b = &m->buckets[i];
+            b->codec = neural[i].len ? CODEC_NEURAL_GPU : cpu->codecs[i];
+            b->compressed_size = neural[i].len ? neural[i].len :
+                                 cpu->staged[i] ? cpu->staged[i] : cpu->comp_bufs[i].len;
+            b->payload_offset = offset;
+            offset += b->compressed_size;
+            if (neural[i].len) *used_neural = true;
+        }
+        kram_buf_t raw = {0}, packed = {0};
+        manifest_encode(m, &raw);
+        if (raw.len > KRAM_MANIFEST_LIMIT) { buf_free(&raw); return false; }
+        uint8_t codec = m->mode == MODE_FAST ? CODEC_ZSTD : CODEC_LZMA2;
+        bool compressed = codec == CODEC_ZSTD ?
+            zstd_compress_buf(raw.data, raw.len, 9, false, &packed) :
+            lzma2_compress_buf(raw.data, raw.len, 6, &packed);
+        if (!compressed || packed.len >= raw.len) codec = CODEC_STORE;
+        const kram_buf_t *meta = codec == CODEC_STORE ? &raw : &packed;
+        uint8_t prefix[KRAM_MAGIC_LEN + 5] = KRAM_MAGIC;
+        prefix[KRAM_MAGIC_LEN] = codec;
+        wr_u32le(prefix + KRAM_MAGIC_LEN + 1, (uint32_t)meta->len);
+        *archive_size = sizeof(prefix) + meta->len + offset;
+        kram_output_t dest;
+        bool opened = kram_output_open(&dest, path);
+        bool ok = opened && fwrite(prefix, 1, sizeof(prefix), dest.fp) == sizeof(prefix) &&
+                  fwrite(meta->data, 1, meta->len, dest.fp) == meta->len;
+        buf_free(&raw);
+        buf_free(&packed);
+        if (!opened) return false;
+        for (size_t i = 0; ok && i < m->n_buckets; i++) {
+            const kram_buf_t *src = neural[i].len ? &neural[i] : &cpu->comp_bufs[i];
+            ok = cpu->staged[i] ? copy_staged(cpu->spool.fp, dest.fp, cpu->staged[i]) :
+                 fwrite(src->data, 1, src->len, dest.fp) == src->len;
+            kram_progress_report(0.95 + 0.03 * (i + 1) / m->n_buckets, "Writing archive...");
+        }
+        if (!ok) { kram_output_abort(&dest); return false; }
+        if (!*used_neural) {
+            for (size_t i = 0; i < m->n_buckets; i++) buf_free(&cpu->comp_bufs[i]);
+            return kram_output_finish(&dest, m->n_files, m->total_raw_bytes);
+        }
+        check.rejected = SIZE_MAX;
+        if (kram_output_finish_checked(&dest, check_new_archive, &check)) return true;
+        if (check.rejected >= m->n_buckets || !neural[check.rejected].len) return false;
+        buf_free(&neural[check.rejected]);
+    }
 }
 
 bool kram_pack_list(const kram_in_list_t *in_list, const char *output_path, kram_mode_t mode,
@@ -301,198 +500,187 @@ bool kram_pack_list(const kram_in_list_t *in_list, const char *output_path, kram
 
     qsort(fl.items, fl.count, sizeof(file_item_t), cmp_file_item);
 
-    pack_file_work_t *work = (pack_file_work_t *)calloc(fl.count, sizeof(pack_file_work_t));
+    pack_file_work_t *work = calloc(fl.count, sizeof(*work));
+    if (!work) { flist_free(&fl); return false; }
     for (size_t i = 0; i < fl.count; i++) work[i].delta_base_idx = -1;
+    find_delta_bases(&fl, work);
 
-    kram_prog_span_t read_span;
-    kram_prog_span_init(&read_span, 0.02, 0.10, read_units, "Reading & hashing files...");
-    read_ctx_t rctx = { &fl, work, &read_span };
-    kram_parallel_for(fl.count, kram_cpu_count(), par_read_hash, &rctx);
-
-    uint64_t total_raw = 0;
-    uint64_t tx_units = 0;
-    for (size_t i = 0; i < fl.count; i++) {
-        if (!work[i].ok) {
-            fprintf(stderr, "Error reading file: %s\n", fl.items[i].full_path);
-            for (size_t j = 0; j < fl.count; j++) buf_free(&work[j].raw);
-            free(work); flist_free(&fl); return false;
-        }
-        total_raw += work[i].raw.len;
-        tx_units += (uint64_t)work[i].raw.len + 4096ULL;
-    }
-
-    /* Depth-1 DeltaRef detection across ANY earlier file with the same basename
-     * (preserves full directory/crate locality while catching versioned backups!). */
-    for (size_t i = 1; i < fl.count; i++) {
-        const char *bi = kram_get_basename(fl.items[i].rel_path);
-        for (size_t j = 0; j < i; j++) {
-            if (work[j].delta_base_idx >= 0) continue; /* keep depth <= 1 */
-            if (_stricmp(kram_get_basename(fl.items[j].rel_path), bi) == 0) {
-                if (memcmp(work[i].hash, work[j].hash, 32) != 0) {
-                    /* Only delta if sizes are within 3x of each other (avoids unrelated mod.rs) */
-                    size_t a = work[i].raw.len, b = work[j].raw.len;
-                    if (a > 0 && b > 0 && a <= b * 3 && b <= a * 3) {
-                        work[i].delta_base_idx = (int32_t)j;
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    /* Parallel reversible transform stage */
-    kram_prog_span_t tx_span;
-    kram_prog_span_init(&tx_span, 0.12, 0.13, tx_units, "Running domain transforms...");
-    rctx.span = &tx_span;
-    kram_parallel_for(fl.count, 4, par_transform, &rctx);
-
-    /* Free raw file bytes immediately after transforms finish! */
-    for (size_t i = 0; i < fl.count; i++) {
-        work[i].raw_size = work[i].raw.len;
-        buf_free(&work[i].raw);
-    }
-
-    /* Deduplicate & pool streams into typed global buckets */
-    kram_prog_span_t dedup_span;
-    kram_prog_span_init(&dedup_span, 0.25, 0.09, tx_units + 4096ULL, "Deduplicating streams...");
     kram_chunk_pool_t *pool = pool_create(fl.count);
-    kram_manifest_t man;
-    memset(&man, 0, sizeof(man));
+    kram_manifest_t man = {0};
     man.version = KRAM_VERSION;
     man.mode = mode;
-    man.total_raw_bytes = total_raw;
-    man.n_files = fl.count;
-    man.files = (kram_file_entry_t *)calloc(fl.count, sizeof(kram_file_entry_t));
+    man.total_raw_bytes = bytes;
+    man.files = calloc(fl.count, sizeof(*man.files));
 
-    for (size_t i = 0; i < fl.count; i++) {
-        man.files[i].path = _strdup(fl.items[i].rel_path);
-        man.files[i].raw_size = work[i].raw_size;
-        memcpy(man.files[i].blake3, work[i].hash, 32);
-        pool_ingest_tx(pool, &work[i].tx, &man.files[i].root);
-        tx_out_free(&work[i].tx);
-        kram_prog_span_add(&dedup_span, work[i].raw_size + 4096ULL);
+    /* Keep just one batch and any earlier file still needed for a delta.
+     * The pool sees exactly the same order, regardless of batch boundaries. */
+    kram_prog_span_t prep;
+    kram_prog_span_init(&prep, 0.02, 0.32, 3 * read_units, "Reading and transforming files...");
+    read_ctx_t ctx = { &fl, work, &prep, 0 };
+    /* Allow up to 16 simultaneous transforms. A nested archive gets
+     * 64 MiB of the scheduling budget even when its input is small. */
+    unsigned work_mib = kram_work_mib(1024);
+    uint64_t prep_bytes = (uint64_t)(work_mib / 8) * 1024 * 1024;
+    int prep_workers = worker_limit(work_mib, 16, 16);
+    int nested_workers = worker_limit(work_mib, 64, 16);
+    int image_workers = worker_limit(work_mib, 32, 16);
+    while (man.files && man.n_files < fl.count) {
+        size_t first = ctx.first = man.n_files;
+        size_t end = first;
+        uint64_t batch_size = 0;
+        do {
+            batch_size += fl.items[end++].size;
+        } while (end < fl.count && end - first < 1024 &&
+                 batch_size + fl.items[end].size <= prep_bytes);
+        kram_parallel_for(end - first, prep_workers, par_read_hash, &ctx);
+        size_t j = first;
+        while (j < end && work[j].ok) j++;
+        if (j != end) {
+            fprintf(stderr, "Error reading file: %s\n", fl.items[j].full_path);
+            break;
+        }
+        /* Image and nested archive transforms may temporarily expand small
+         * inputs many times over. Limit simultaneous scratch buffers. */
+        int tx_workers = prep_workers;
+        for (size_t i = first; i < end; i++) {
+            const kram_buf_t *raw = &work[i].raw;
+            if (raw->len < 4) continue;
+            const uint8_t *p = raw->data;
+            if (tx_workers > image_workers && p[0] == 0xff && p[1] == 0xd8) tx_workers = image_workers;
+            if (tx_workers > nested_workers && (!memcmp(p, "PK\x03\x04", 4) ||
+                (p[0] == 0x1f && p[1] == 0x8b))) tx_workers = nested_workers;
+        }
+        kram_parallel_for(end - first, tx_workers, par_transform, &ctx);
+        for (size_t i = first; i < end; i++) {
+            if (!work[i].last_use) buf_free(&work[i].raw);
+            int32_t base = work[i].delta_base_idx;
+            if (base >= 0 && work[base].last_use == i) buf_free(&work[base].raw);
+            kram_file_entry_t *file = &man.files[man.n_files++];
+            file->path = fl.items[i].rel_path;
+            fl.items[i].rel_path = NULL;
+            file->raw_size = fl.items[i].size;
+            memcpy(file->blake3, work[i].hash, 32);
+            pool_ingest_tx(pool, &work[i].tx, &file->root);
+            tx_out_free(&work[i].tx);
+            kram_prog_span_add(&prep, file->raw_size + 4096ULL);
+        }
+    }
+    if (man.n_files != fl.count) {
+        for (size_t i = 0; i < fl.count; i++) buf_free(&work[i].raw);
+        free(work);
+        pool_destroy(pool);
+        manifest_free(&man);
+        flist_free(&fl);
+        return false;
     }
     free(work);
+    uint64_t total_raw = bytes;
     kram_sclass_t *bkt_classes = NULL;
     kram_buf_t *bkt_raw = NULL;
     size_t n_buckets = 0;
+    uint32_t text_window = (mode == MODE_BALANCED || mode == MODE_MAX) ? pool_text_window(pool) : 0;
     pool_build_buckets(pool, &bkt_classes, &bkt_raw, &n_buckets,
                        &man.chunks, &man.n_chunks, &man.total_dedup_saved);
     pool_destroy(pool);
-    kram_prog_span_add(&dedup_span, 4096ULL);
 
-    kram_codec_t *bkt_codecs = n_buckets ? (kram_codec_t *)calloc(n_buckets, sizeof(kram_codec_t)) : NULL;
-    kram_buf_t   *bkt_comp   = n_buckets ? (kram_buf_t *)calloc(n_buckets, sizeof(kram_buf_t)) : NULL;
-
-    bool do_neural = (mode == MODE_NEURAL && kram_neural_available());
-    kram_mode_t cpu_m = (mode == MODE_NEURAL) ? MODE_MAX : mode;
+    /* Keep the input for a bucket only until its last candidate is ready.
+     * Small buckets finish first to leave space for large match tables. */
+    kram_codec_t bkt_codecs[SCLASS_COUNT] = {0};
+    kram_buf_t bkt_comp[SCLASS_COUNT] = {0}, neural[SCLASS_COUNT] = {0};
+    kram_mode_t cpu_m = mode == MODE_NEURAL ? MODE_MAX : mode;
+    kram_prog_span_t comp_span;
+    bkt_comp_ctx_t bctx = { .classes = bkt_classes, .raw_bufs = bkt_raw, .codecs = bkt_codecs,
+                            .comp_bufs = bkt_comp, .mode = cpu_m, .span = &comp_span,
+                            .retain_neural = mode == MODE_NEURAL };
+    size_t lengths[SCLASS_COUNT], cost[SCLASS_COUNT];
     uint64_t comp_units = 0;
     for (size_t i = 0; i < n_buckets; i++) {
-        comp_units += backend_cpu_work_units(bkt_classes[i], bkt_raw[i].len, cpu_m);
-    }
-    double cpu_span_frac = do_neural ? 0.42 : 0.58;
-    kram_prog_span_t comp_span;
-    kram_prog_span_init(&comp_span, 0.34, cpu_span_frac, comp_units, "Compressing buckets...");
-    bkt_comp_ctx_t bctx = { bkt_classes, bkt_raw, bkt_codecs, bkt_comp, mode, &comp_span };
-    /* Each LZMA encoder has its own dictionary and match finder. */
-    kram_parallel_for(n_buckets, cpu_m == MODE_FAST ? 4 : 2, par_compress_bucket, &bctx);
-
-    /* Keep only the smaller representation after a byte-for-byte round trip. */
-    bool used_neural = false;
-    if (do_neural) {
-        uint64_t n_units = 0;
-        for (size_t i = 0; i < n_buckets; i++) {
-            if (!neural_eligible_class(bkt_classes[i]) || bkt_raw[i].len < 2048) continue;
-            double cpu_bpb = (double)bkt_comp[i].len / (double)bkt_raw[i].len;
-            if (cpu_bpb < 0.08) continue;
-            n_units += (uint64_t)bkt_raw[i].len;
+        lengths[i] = bkt_raw[i].len;
+        if (bkt_classes[i] == SCLASS_TEXT_PROSE) bctx.window[i] = text_window;
+        if (bkt_classes[i] == SCLASS_FLOAT_PLANES && cpu_m != MODE_FAST) bctx.window[i] = 1024u * 1024;
+        cost[i] = bctx.window[i] && bctx.window[i] < lengths[i] ? bctx.window[i] : lengths[i];
+        comp_units += backend_cpu_work_units(bkt_classes[i], lengths[i], cpu_m);
+        size_t j = i;
+        while (j && lengths[bctx.order[j-1]] > lengths[i]) {
+            bctx.order[j] = bctx.order[j-1];
+            j--;
         }
-        kram_prog_span_t n_span;
-        kram_prog_span_init(&n_span, 0.76, 0.16, n_units, "Running neural GPU pass...");
-        for (size_t i = 0; i < n_buckets; i++) {
-            if (!neural_eligible_class(bkt_classes[i])) continue;
-            if (bkt_raw[i].len < 2048) continue;
-            /* Smart pre-filter: if CPU LZMA2 already crushed it below 0.08 b/B (ultra-repetitive),
-             * LLM cannot beat LZMA2's long-range exact matches -> skip GPU time! */
-            double cpu_bpb = (double)bkt_comp[i].len / (double)bkt_raw[i].len;
-            if (cpu_bpb < 0.08) continue;
+        bctx.order[j] = i;
+    }
+    kram_prog_span_init(&comp_span, 0.34, mode == MODE_NEURAL ? 0.42 : 0.58,
+                        comp_units, "Compressing buckets...");
+    /* LZMA's search tables use several times the dictionary size. Charge
+     * for both candidates while they compete on independent buckets. */
+    work_mib = kram_work_mib(512);
+    const bool fast = cpu_m == MODE_FAST;
+    const size_t batch_limit = (size_t)work_mib * 1024 * 1024 / (fast ? 8 : 16);
+    const int workers = worker_limit(work_mib, fast ? 16 : 64, fast ? 16 : 8);
+    bool ready = true;
+    size_t first = 0;
+    while (first < n_buckets) {
+        size_t end = first, queued = 0;
+        do {
+            queued += cost[bctx.order[end++]];
+        } while (end < n_buckets && queued + cost[bctx.order[end]] <= batch_limit);
+        if (end == n_buckets && cost[bctx.order[end - 1]] >= BLOCK_BYTES &&
+            mode != MODE_FAST && mode != MODE_NEURAL &&
+            !stage_completed(&bctx, n_buckets, output_path)) {
+            ready = false;
+            break;
+        }
+        bctx.threads = fast ? 1 : worker_limit(work_mib, 64, end - first == 1 ? 3 : 2);
+        bctx.end = end;
+        kram_parallel_for(end - first, workers, par_compress_bucket, &bctx);
+        first = end;
+    }
 
-            kram_buf_t ncomp = {0}, checked = {0};
-            if (kram_neural_compress(bkt_raw[i].data, bkt_raw[i].len, nopts, &ncomp) &&
-                ncomp.len < bkt_comp[i].len &&
-                kram_neural_decompress(ncomp.data, ncomp.len, &checked) &&
-                checked.len == bkt_raw[i].len &&
-                !memcmp(checked.data, bkt_raw[i].data, checked.len)) {
-                buf_free(&bkt_comp[i]);
-                bkt_comp[i] = ncomp;
-                bkt_codecs[i] = CODEC_NEURAL_GPU;
-                used_neural = true;
-            } else {
-                buf_free(&ncomp);
+    /* Decide eligibility before starting CUDA. A missing model, tiny input or
+     * very repetitive text should cost only the normal CPU pass. */
+    if (mode == MODE_NEURAL) {
+        uint64_t units = 0;
+        bool eligible[SCLASS_COUNT] = {0};
+        for (size_t i = 0; i < n_buckets; i++) {
+            eligible[i] = neural_eligible_class(bkt_classes[i]) && bkt_raw[i].len >= 2048 &&
+                          (double)bkt_comp[i].len / (double)bkt_raw[i].len >= 0.08;
+            if (eligible[i]) units += bkt_raw[i].len;
+        }
+        if (units) {
+            kram_prog_span_t n_span;
+            kram_prog_span_init(&n_span, 0.76, 0.16, units, "Running neural GPU pass...");
+            for (size_t i = 0; i < n_buckets; i++) {
+                if (!eligible[i]) continue;
+                if (!kram_neural_compress(bkt_raw[i].data, bkt_raw[i].len, nopts, &neural[i]) ||
+                    neural[i].len >= bkt_comp[i].len)
+                    buf_free(&neural[i]);
+                kram_prog_span_add(&n_span, bkt_raw[i].len);
             }
-            buf_free(&checked);
-            kram_prog_span_add(&n_span, (uint64_t)bkt_raw[i].len);
         }
     }
 
     kram_progress_report(0.92, "Finalizing archive...");
-
-    /* Populate manifest bucket records and compute payload offsets. */
-    man.n_buckets = n_buckets;
-    man.buckets = n_buckets ? (kram_bucket_rec_t *)calloc(n_buckets, sizeof(kram_bucket_rec_t)) : NULL;
-    uint64_t pay_off = 0;
-    for (size_t i = 0; i < n_buckets; i++) {
+    man.buckets = n_buckets ? calloc(n_buckets, sizeof(*man.buckets)) : NULL;
+    if (man.buckets) man.n_buckets = n_buckets;
+    for (size_t i = 0; i < man.n_buckets; i++) {
         man.buckets[i].id = (uint16_t)i;
         man.buckets[i].sclass = bkt_classes[i];
-        man.buckets[i].codec = bkt_codecs[i];
-        man.buckets[i].raw_size = bkt_raw[i].len;
-        man.buckets[i].compressed_size = bkt_comp[i].len;
-        man.buckets[i].payload_offset = pay_off;
-        pay_off += bkt_comp[i].len;
+        man.buckets[i].raw_size = lengths[i];
+        if (!neural[i].len) buf_free(&bkt_raw[i]);
+    }
+    size_t file_count = fl.count;
+    uint64_t saved = man.total_dedup_saved, archive_size = 0;
+    bool used_neural = false;
+    bool wrote = ready && man.n_buckets == n_buckets &&
+                 write_solid(output_path, &man, &bctx, neural, &archive_size, &used_neural);
+    if (bctx.spool.fp) kram_output_abort(&bctx.spool);
+    for (size_t i = 0; i < n_buckets; i++) {
         buf_free(&bkt_raw[i]);
+        buf_free(&bkt_comp[i]);
+        buf_free(&neural[i]);
     }
     free(bkt_raw);
     free(bkt_classes);
-    free(bkt_codecs);
-
-    /* Compress manifest itself with Zstd (or LZMA2 in max/neural) */
-    kram_buf_t man_raw, man_comp;
-    buf_init(&man_raw);
-    buf_init(&man_comp);
-    manifest_encode(&man, &man_raw);
-    uint8_t man_codec = (mode == MODE_FAST) ? CODEC_ZSTD : CODEC_LZMA2;
-    bool mok = (man_codec == CODEC_ZSTD) ?
-               zstd_compress_buf(man_raw.data, man_raw.len, 9, false, &man_comp) :
-               lzma2_compress_buf(man_raw.data, man_raw.len, 6, &man_comp);
-    if (!mok || man_comp.len >= man_raw.len) {
-        man_codec = CODEC_STORE;
-        man_comp.len = 0;
-        buf_append(&man_comp, man_raw.data, man_raw.len);
-    }
-    buf_free(&man_raw);
-
-    /* Assemble final .krm archive file:
-     *   [6B magic "KRAM\x02\x00"][1B man_codec][4B man_comp_len][man_comp][bucket payloads...] */
-    kram_buf_t out_file;
-    buf_init_cap(&out_file, 16 + man_comp.len + (size_t)pay_off);
-    buf_append(&out_file, KRAM_MAGIC, KRAM_MAGIC_LEN);
-    buf_push(&out_file, man_codec);
-    buf_append_u32le(&out_file, (uint32_t)man_comp.len);
-    buf_append(&out_file, man_comp.data, man_comp.len);
-    buf_free(&man_comp);
-
-    for (size_t i = 0; i < n_buckets; i++) {
-        buf_append(&out_file, bkt_comp[i].data, bkt_comp[i].len);
-        buf_free(&bkt_comp[i]);
-    }
-    free(bkt_comp);
-
-    size_t archive_size = out_file.len;
-    size_t file_count = fl.count;
-    uint64_t saved = man.total_dedup_saved;
     manifest_free(&man);
     flist_free(&fl);
-    bool wrote = kram_write_archive(output_path, &out_file, file_count, total_raw);
     double elapsed = kram_now_sec() - t0;
 
     if (stats) {
@@ -513,25 +701,32 @@ bool kram_pack_list(const kram_in_list_t *in_list, const char *output_path, kram
                elapsed, elapsed > 0 ? mb / elapsed : 0.0, output_path);
     }
 
-    buf_free(&out_file);
     return wrote;
 }
 
 /* ============================================================================
  * Unpack & Verify
  * ============================================================================ */
-#define CACHE_BYTES (128u * 1024 * 1024)
+#define CACHE_BYTES (12u * 1024 * 1024)
 #define MAX_BUFFERED_BYTES (512u * 1024 * 1024)
 
 typedef struct {
+    uint64_t volume, file, size, modified, changed;
+} file_stamp_t;
+
+struct kram_reader {
     FILE *fp;
     uint64_t size, payload;
     kram_manifest_t man;
     kram_buf_t *cache;
-    uint64_t held;
+    uint64_t held, largest_transform, read_ahead;
     size_t first;
-    bool neural_decode_failed;
-} reader_t;
+    int decode_workers;
+    bool neural_decode_failed, pinned;
+    pack_check_t *check;
+    file_stamp_t stamp;
+};
+typedef kram_reader_t reader_t;
 
 static void reader_close(reader_t *r) {
     if (r->fp) fclose(r->fp);
@@ -567,7 +762,8 @@ static bool valid_node(const kram_tx_node_t *node, const kram_manifest_t *m, siz
     return true;
 }
 
-static bool valid_layout(const kram_manifest_t *m, uint64_t payload_size) {
+static bool valid_layout(reader_t *r, uint64_t payload_size) {
+    const kram_manifest_t *m = &r->man;
     uint64_t next = 0, remaining = m->total_raw_bytes;
     for (size_t i = 0; i < m->n_buckets; i++) {
         const kram_bucket_rec_t *b = &m->buckets[i];
@@ -593,13 +789,24 @@ static bool valid_layout(const kram_manifest_t *m, uint64_t payload_size) {
         uint64_t budget = raw ? f->raw_size : MAX_BUFFERED_BYTES;
         if ((!raw && f->raw_size > MAX_BUFFERED_BYTES) ||
             !valid_node(&f->root, m, i, true, &budget) || (raw && budget)) return false;
+        /* Deduplication can hide how much data a transform has to rebuild.
+         * Count its streams, output, and any earlier file it references. */
+        if (raw) continue;
+        uint64_t scratch = f->raw_size + MAX_BUFFERED_BYTES - budget;
+        if (f->root.kind == TX_DELTA_REF) {
+            uint32_t base;
+            if (!tx_delta_base_idx(f->root.meta.data, f->root.meta.len, &base)) return false;
+            uint64_t size = m->files[base].raw_size;
+            scratch = size > SMALL_JOB_BYTES ? size : scratch + size;
+        }
+        if (scratch > r->largest_transform) r->largest_transform = scratch;
     }
     return remaining == 0;
 }
 
-static bool reader_open(reader_t *r, const char *path) {
+static bool reader_open_file(reader_t *r, FILE *fp) {
     memset(r, 0, sizeof(*r));
-    r->fp = kram_open_read(path);
+    r->fp = fp;
     if (!r->fp) return false;
     uint8_t hdr[KRAM_MAGIC_LEN + 5];
     kram_buf_t decoded = {0};
@@ -616,7 +823,7 @@ static bool reader_open(reader_t *r, const char *path) {
     if (!meta || fread(meta, 1, n, r->fp) != n ||
         !backend_decompress_cpu(codec, meta, n, &decoded, KRAM_MANIFEST_LIMIT) ||
         !manifest_decode(decoded.data, decoded.len, &r->man) ||
-        !valid_layout(&r->man, r->size - r->payload)) goto fail;
+        !valid_layout(r, r->size - r->payload)) goto fail;
     if (r->man.n_buckets) {
         r->cache = (kram_buf_t *)calloc(r->man.n_buckets, sizeof(*r->cache));
         if (!r->cache) goto fail;
@@ -631,111 +838,209 @@ fail:
     return false;
 }
 
-static const uint8_t *read_chunk(reader_t *r, const kram_chunk_rec_t *chunk) {
-    size_t id = chunk->bucket_id;
-    kram_buf_t *raw = &r->cache[id];
-    const kram_bucket_rec_t *b = &r->man.buckets[id];
-    if (!raw->data) {
-        while (r->held && r->held + b->raw_size > CACHE_BYTES) {
-            kram_buf_t *old = &r->cache[r->first];
-            r->held -= old->len;
-            buf_free(old);
-            r->first = (r->first + 1) % r->man.n_buckets;
-        }
-        size_t n = (size_t)b->compressed_size;
-        if (kram_seek(r->fp, (int64_t)(r->payload + b->payload_offset), SEEK_SET)) return NULL;
-        uint8_t *bytes = (uint8_t *)malloc(n);
-        if (!bytes || fread(bytes, 1, n, r->fp) != n) { free(bytes); return NULL; }
-        kram_codec_t codec = b->codec;
-        size_t skip = 0;
-        /* Older CPU1 archives carry a recovery copy after the neural payload. */
-        if (b->codec_meta.len) {
-            const uint8_t *p = b->codec_meta.data;
-            codec = (kram_codec_t)p[4];
-            skip = (size_t)rd_u64le(p + 5);
-            uint8_t hash[32];
-            kram_blake3(bytes, skip, hash);
-            if (memcmp(hash, p + 13, 32)) { free(bytes); return NULL; }
-        }
-        bool ok;
-        if (codec == CODEC_STORE && n - skip == b->raw_size && !skip) {
-            raw->data = bytes;
-            raw->len = raw->cap = n;
-            bytes = NULL;
-            ok = true;
-        } else if (codec == CODEC_NEURAL_GPU) {
-            ok = kram_neural_decompress(bytes, n, raw);
-            if (!ok) {
+static bool reader_open(reader_t *r, const char *path) {
+    return reader_open_file(r, kram_open_read(path));
+}
+
+typedef struct {
+    reader_t *reader;
+    size_t first;
+} decode_batch_t;
+
+/* A worker owns just one cache slot. The shared file handle, cache eviction
+ * and error reporting stay on the calling thread. */
+static void decode_slot(size_t index, void *arg) {
+    const decode_batch_t *batch = arg;
+    size_t id = batch->first + index;
+    const kram_bucket_rec_t *b = &batch->reader->man.buckets[id];
+    kram_buf_t *raw = &batch->reader->cache[id];
+    if (b->codec == CODEC_STORE) return;
+    kram_buf_t packed = *raw;
+    buf_init(raw);
+    kram_codec_t codec = b->codec;
+    size_t skip = 0;
+    bool ok = true;
+    /* Older CPU1 archives carry a recovery copy after the neural payload. */
+    if (b->codec_meta.len) {
+        const uint8_t *p = b->codec_meta.data;
+        codec = (kram_codec_t)p[4];
+        skip = (size_t)rd_u64le(p + 5);
+        uint8_t hash[32];
+        kram_blake3(packed.data, skip, hash);
+        ok = !memcmp(hash, p + 13, 32);
+    }
+    if (ok) {
+        raw->data = malloc((size_t)b->raw_size);
+        if (raw->data) raw->cap = (size_t)b->raw_size;
+        else ok = false;
+    }
+    if (ok && codec == CODEC_NEURAL_GPU)
+        ok = kram_neural_decompress(packed.data, packed.len, raw);
+    else if (ok)
+        ok = backend_decompress_cpu(codec, packed.data + skip, packed.len - skip, raw, (size_t)b->raw_size);
+    buf_free(&packed);
+    if (!ok || raw->len != b->raw_size) buf_free(raw);
+}
+
+static bool load_buckets(reader_t *r, size_t first, size_t count) {
+    if (!count) return true;
+    int64_t start = (int64_t)(r->payload + r->man.buckets[first].payload_offset);
+    if (kram_seek(r->fp, start, SEEK_SET)) return false;
+    const kram_bucket_rec_t *head = &r->man.buckets[first];
+    if (count == 1 && head->codec == CODEC_LZMA2) {
+        kram_buf_t *raw = &r->cache[first];
+        raw->data = malloc((size_t)head->raw_size);
+        if (!raw->data) return false;
+        raw->cap = (size_t)head->raw_size;
+        if (!lzma2_decode_file(r->fp, (size_t)head->compressed_size, raw, raw->cap)) return false;
+        if (!r->held) r->first = first;
+        r->held += raw->cap;
+        return true;
+    }
+    for (size_t i = first; i < first + count; i++) {
+        size_t n = (size_t)r->man.buckets[i].compressed_size;
+        kram_buf_t *slot = &r->cache[i];
+        slot->data = malloc(n);
+        if (!slot->data || fread(slot->data, 1, n, r->fp) != n) return false;
+        slot->len = slot->cap = n;
+    }
+    decode_batch_t batch = { r, first };
+    kram_parallel_for(count, r->decode_workers, decode_slot, &batch);
+    if (!r->held) r->first = first;
+    for (size_t i = first; i < first + count; i++) {
+        const kram_bucket_rec_t *b = &r->man.buckets[i];
+        kram_buf_t *raw = &r->cache[i];
+        if (b->codec == CODEC_NEURAL_GPU && !b->codec_meta.len) {
+            if (r->check) {
+                const kram_buf_t *original = &r->check->raw[i];
+                if (!raw->data || raw->len != original->len ||
+                    memcmp(raw->data, original->data, raw->len)) {
+                    r->check->rejected = i;
+                    return false;
+                }
+            } else if (!raw->data) {
                 r->neural_decode_failed = true;
                 fprintf(stderr, "Neural decoding failed. Check for a compatible NVIDIA GPU and the matching model.\n");
             }
-        } else {
-            ok = backend_decompress_cpu(codec, bytes + skip, n - skip, raw, (size_t)b->raw_size);
         }
-        free(bytes);
-        if (!ok || raw->len != b->raw_size) { buf_free(raw); return NULL; }
-        if (!r->held) r->first = id;
-        r->held += raw->len;
+        if (!raw->data) return false;
+        r->held += raw->cap;
+    }
+    return true;
+}
+
+static const uint8_t *read_chunk(reader_t *r, const kram_chunk_rec_t *chunk) {
+    size_t id = chunk->bucket_id;
+    kram_buf_t *raw = &r->cache[id];
+    if (!raw->data) {
+        if (r->pinned) return NULL;
+        const kram_bucket_rec_t *b = &r->man.buckets[id];
+        uint64_t needed = b->raw_size;
+        size_t count = 1;
+        /* A single stored file has no parallel decoding or file writes. */
+        if (r->read_ahead && (b->codec != CODEC_STORE || r->man.n_files > 1) &&
+            b->sclass == SCLASS_RAW_BINARY && b->raw_size == BLOCK_BYTES &&
+            b->compressed_size <= BLOCK_BYTES && b->codec <= CODEC_ZSTD) {
+            if (b->codec != CODEC_STORE) needed += b->compressed_size;
+            while (count < (size_t)r->decode_workers && id + count < r->man.n_buckets) {
+                const kram_bucket_rec_t *next = &r->man.buckets[id + count];
+                if (r->cache[id + count].data || next->sclass != SCLASS_RAW_BINARY ||
+                    next->raw_size > BLOCK_BYTES || next->compressed_size > BLOCK_BYTES ||
+                    next->codec > CODEC_ZSTD) break;
+                uint64_t extra = next->raw_size;
+                if (next->codec != CODEC_STORE) extra += next->compressed_size;
+                if (needed + extra > r->read_ahead) break;
+                needed += extra;
+                count++;
+            }
+        }
+        while (r->held && r->held + needed > CACHE_BYTES) {
+            kram_buf_t *old = &r->cache[r->first];
+            r->held -= old->cap;
+            buf_free(old);
+            r->first = (r->first + 1) % r->man.n_buckets;
+        }
+        if (!load_buckets(r, id, count)) return NULL;
     }
     return raw->data + (size_t)chunk->offset_in_bucket;
+}
+/* Pinned buckets cannot be evicted during a batch. Use a read-only view
+ * for contiguous chunks and allocate a copy only for scattered streams. */
+static bool gather_stream(reader_t *r, const kram_stream_recipe_t *sr, kram_buf_t *dst) {
+    if (!sr->n_chunks) return true;
+    const kram_chunk_rec_t *chunks = r->man.chunks;
+    const kram_chunk_rec_t *first = &chunks[sr->chunk_ids[0]];
+    if (r->pinned) {
+        uint64_t pos = first->offset_in_bucket;
+        size_t i;
+        for (i = 0; i < sr->n_chunks; i++) {
+            const kram_chunk_rec_t *c = &chunks[sr->chunk_ids[i]];
+            if (c->bucket_id != first->bucket_id || c->offset_in_bucket != pos) break;
+            pos += c->len;
+        }
+        if (i == sr->n_chunks) {
+            dst->data = (uint8_t *)read_chunk(r, first);
+            dst->len = (size_t)sr->raw_len;
+            return dst->data != NULL; /* Zero capacity marks a borrowed view. */
+        }
+    }
+    buf_init_cap(dst, (size_t)sr->raw_len);
+    for (size_t i = 0; i < sr->n_chunks; i++) {
+        const kram_chunk_rec_t *c = &chunks[sr->chunk_ids[i]];
+        const uint8_t *data = read_chunk(r, c);
+        if (!data) return false;
+        buf_append(dst, data, (size_t)c->len);
+    }
+    return true;
 }
 
 static bool reconstruct_node(reader_t *r, const kram_tx_node_t *node, kram_buf_t *out) {
     const kram_manifest_t *man = &r->man;
-    /* Gather streams from deduplicated chunk pool */
-    kram_buf_t *streams = node->n_streams ? (kram_buf_t *)calloc(node->n_streams, sizeof(kram_buf_t)) : NULL;
+    kram_buf_t *streams = node->n_streams ? calloc(node->n_streams, sizeof(*streams)) : NULL;
     if (node->n_streams && !streams) return false;
+    bool ok = false;
     for (size_t s = 0; s < node->n_streams; s++) {
-        const kram_stream_recipe_t *sr = &node->streams[s];
-        buf_init_cap(&streams[s], (size_t)sr->raw_len);
-        for (size_t c = 0; c < sr->n_chunks; c++) {
-            uint32_t cid = sr->chunk_ids[c];
-            if (cid >= man->n_chunks) { goto fail_s; }
-            const kram_chunk_rec_t *cr = &man->chunks[cid];
-            const uint8_t *data = read_chunk(r, cr);
-            if (!data) goto fail_s;
-            buf_append(&streams[s], data, (size_t)cr->len);
-        }
+        if (!gather_stream(r, &node->streams[s], &streams[s])) goto done;
+    }
+    if (node->kind == TX_RAW && streams[0].cap) {
+        *out = streams[0];
+        buf_init(&streams[0]);
+        ok = true;
+        goto done;
     }
 
     if (node->kind == TX_DELTA_REF) {
         uint32_t bidx = 0;
         kram_buf_t base = {0};
-        bool ok = tx_delta_base_idx(node->meta.data, node->meta.len, &bidx) &&
-                  man->files[bidx].raw_size <= MAX_BUFFERED_BYTES &&
-                  reconstruct_node(r, &man->files[bidx].root, &base) &&
-                  tx_delta_inverse(node->meta.data, node->meta.len, streams, node->n_streams,
-                                   base.data, base.len, out);
+        ok = tx_delta_base_idx(node->meta.data, node->meta.len, &bidx) &&
+             man->files[bidx].raw_size <= MAX_BUFFERED_BYTES &&
+             reconstruct_node(r, &man->files[bidx].root, &base) &&
+             tx_delta_inverse(node->meta.data, node->meta.len, streams, node->n_streams,
+                              base.data, base.len, out);
         buf_free(&base);
-        for (size_t s = 0; s < node->n_streams; s++) buf_free(&streams[s]);
-        free(streams);
-        return ok;
+        goto done;
     }
 
-    kram_buf_t *children = node->n_children ? (kram_buf_t *)calloc(node->n_children, sizeof(kram_buf_t)) : NULL;
-    if (node->n_children && !children) goto fail_s;
-    bool ok = true;
+    kram_buf_t *children = node->n_children ? calloc(node->n_children, sizeof(*children)) : NULL;
+    if (node->n_children && !children) goto done;
+    ok = true;
     for (size_t ch = 0; ch < node->n_children; ch++) {
-        buf_init(&children[ch]);
         if (!reconstruct_node(r, &node->children[ch], &children[ch])) {
-            ok = false; break;
+            ok = false;
+            break;
         }
     }
     if (ok) {
         ok = tx_inverse(node->kind, node->meta.data, node->meta.len,
                         streams, node->n_streams, children, node->n_children, out);
     }
-
     for (size_t ch = 0; ch < node->n_children; ch++) buf_free(&children[ch]);
     free(children);
-    for (size_t s = 0; s < node->n_streams; s++) buf_free(&streams[s]);
+done:
+    for (size_t s = 0; s < node->n_streams; s++)
+        if (streams[s].cap) buf_free(&streams[s]);
     free(streams);
     return ok;
-
-fail_s:
-    for (size_t s = 0; s < node->n_streams; s++) buf_free(&streams[s]);
-    free(streams);
-    return false;
 }
 
 static bool read_entry(reader_t *r, const kram_file_entry_t *f, const char *dir, kram_buf_t *preview) {
@@ -759,11 +1064,12 @@ static bool read_entry(reader_t *r, const kram_file_entry_t *f, const char *dir,
         }
     } else {
         kram_buf_t data = {0};
+        if (f->raw_size <= BLOCK_BYTES) buf_init_cap(&data, (size_t)f->raw_size);
         ok = reconstruct_node(r, &f->root, &data) && data.len == f->raw_size;
         if (ok && data.len) {
             blake3_hasher_update(&hash, data.data, data.len);
             if (dir && fwrite(data.data, 1, data.len, file.fp) != data.len) ok = false;
-            if (preview) buf_append(preview, data.data, data.len);
+            if (preview) { *preview = data; buf_init(&data); }
         }
         buf_free(&data);
     }
@@ -778,6 +1084,277 @@ static bool read_entry(reader_t *r, const kram_file_entry_t *f, const char *dir,
     return !dir || kram_output_finish(&file, 0, 0);
 }
 
+typedef struct {
+    reader_t *reader;
+    const char *dir;
+    const size_t *indices;
+    size_t first;
+#ifdef _WIN32
+    volatile LONG failed, completed;
+#else
+    int failed, completed;
+#endif
+} unpack_jobs_t;
+
+static void unpack_file(size_t i, void *arg) {
+    unpack_jobs_t *jobs = arg;
+#ifdef _WIN32
+    if (InterlockedCompareExchange(&jobs->failed, 0, 0)) return;
+#else
+    if (__atomic_load_n(&jobs->failed, __ATOMIC_RELAXED)) return;
+#endif
+    size_t index = jobs->indices ? jobs->indices[i] : jobs->first + i;
+    bool ok = read_entry(jobs->reader, &jobs->reader->man.files[index], jobs->dir, NULL);
+#ifdef _WIN32
+    if (ok) InterlockedIncrement(&jobs->completed);
+    else InterlockedExchange(&jobs->failed, 1);
+#else
+    if (ok) __atomic_fetch_add(&jobs->completed, 1, __ATOMIC_RELAXED);
+    else __atomic_store_n(&jobs->failed, 1, __ATOMIC_RELAXED);
+#endif
+}
+
+/* Fall back to manifest order for aliases and file/directory conflicts.
+ * Map separators to the lowest nonzero character so a path sorts directly
+ * before its descendants even when other names share its prefix. */
+#ifdef _WIN32
+typedef wchar_t target_char_t;
+#else
+typedef char target_char_t;
+#endif
+
+typedef struct {
+    target_char_t *name;
+    size_t len;
+} target_key_t;
+
+static int compare_targets(const void *a, const void *b) {
+    const target_key_t *x = a, *y = b;
+    size_t n = x->len < y->len ? x->len : y->len;
+#ifdef _WIN32
+    int cmp = CompareStringOrdinal(x->name, (int)n, y->name, (int)n, TRUE) - CSTR_EQUAL;
+#else
+    int cmp = memcmp(x->name, y->name, n);
+#endif
+    return cmp ? cmp : (x->len > y->len) - (x->len < y->len);
+}
+
+static bool independent_targets(const kram_manifest_t *m) {
+    target_key_t *keys = calloc(m->n_files, sizeof(*keys));
+    if (!keys) return false;
+    bool ok = false;
+    for (size_t i = 0; i < m->n_files; i++) {
+        const char *path = m->files[i].path;
+        size_t cap = strlen(path) + 1;
+        target_char_t *name = keys[i].name = malloc(cap * sizeof(*name));
+        if (!name) goto done;
+#ifdef _WIN32
+        if (!kram_wpath(path, name, cap) || strchr(path, '~')) goto done;
+#else
+        memcpy(name, path, cap);
+#endif
+        size_t j = 0;
+        for (; name[j]; j++) {
+            if (name[j] == 1) goto done;
+            if (name[j] == '/' || name[j] == '\\') name[j] = 1;
+            if (name[j] == '.' && (!j || name[j-1] == 1) &&
+                (!name[j+1] || name[j+1] == '/' || name[j+1] == '\\')) goto done;
+        }
+        if (!j || name[j-1] == 1) goto done;
+        keys[i].len = j;
+    }
+    qsort(keys, m->n_files, sizeof(*keys), compare_targets);
+    for (size_t i = 1; i < m->n_files; i++) {
+        size_t len = keys[i-1].len;
+        if (keys[i].len < len || (keys[i].name[len] && keys[i].name[len] != 1)) continue;
+        target_key_t prefix = { keys[i].name, len };
+        if (!compare_targets(&keys[i-1], &prefix)) goto done;
+    }
+    ok = true;
+done:
+    for (size_t i = 0; i < m->n_files; i++) free(keys[i].name);
+    free(keys);
+    return ok;
+}
+
+/* A solid archive has at most one bucket per class. Include nested streams
+ * and the earlier file needed by a delta in the same read-only batch. */
+static uint32_t bucket_mask(const kram_manifest_t *m, const kram_tx_node_t *node) {
+    uint32_t mask = 0;
+    for (size_t s = 0; s < node->n_streams; s++) {
+        const kram_stream_recipe_t *stream = &node->streams[s];
+        for (size_t c = 0; c < stream->n_chunks; c++)
+            mask |= 1u << m->chunks[stream->chunk_ids[c]].bucket_id;
+    }
+    for (size_t i = 0; i < node->n_children; i++)
+        mask |= bucket_mask(m, &node->children[i]);
+    uint32_t base;
+    if (node->kind == TX_DELTA_REF && tx_delta_base_idx(node->meta.data, node->meta.len, &base))
+        mask |= bucket_mask(m, &m->files[base].root);
+    return mask;
+}
+
+static bool unpack_batch(reader_t *r, const char *dir, size_t *count,
+                         const size_t *indices, size_t n, int workers) {
+    unpack_jobs_t jobs = { r, dir, indices, *count, 0, 0 };
+    kram_parallel_for(n, workers, unpack_file, &jobs);
+    *count += (size_t)jobs.completed;
+    return !jobs.failed;
+}
+
+static bool unpack_groups(reader_t *r, const char *dir, size_t *count,
+                          uint8_t *groups, size_t *indices, int workers) {
+    const kram_manifest_t *m = &r->man;
+    uint32_t required[SCLASS_COUNT + 1] = {0};
+    /* Group by the largest shared bucket, keeping file order within a group.
+     * The last group contains empty files and needs no decoded bytes. */
+    for (size_t i = 0; i < m->n_files; i++) {
+        uint32_t mask = bucket_mask(m, &m->files[i].root);
+        size_t group = m->n_buckets;
+        for (size_t j = 0; j < m->n_buckets; j++) {
+            if ((mask & (1u << j)) &&
+                (group == m->n_buckets || m->buckets[j].raw_size > m->buckets[group].raw_size))
+                group = j;
+        }
+        groups[i] = (uint8_t)group;
+        required[group] |= mask;
+    }
+
+    for (size_t g = 0; g <= m->n_buckets; g++) {
+        size_t n = 0;
+        for (size_t i = 0; i < m->n_files; i++)
+            if (groups[i] == g) indices[n++] = i;
+        if (!n) continue;
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < m->n_buckets; i++) {
+            if (required[g] & (1u << i)) bytes += m->buckets[i].raw_size;
+            else {
+                r->held -= r->cache[i].cap;
+                buf_free(&r->cache[i]);
+            }
+        }
+        /* A large primary bucket must be decoded anyway. Keep its small
+         * dependencies beside it to avoid reloading it for every file. */
+        uint64_t primary = g < m->n_buckets ? m->buckets[g].raw_size : 0;
+        r->pinned = bytes <= CACHE_BYTES || bytes - primary <= CACHE_BYTES / 2;
+        if (r->pinned) {
+            /* Decode the largest first, before smaller buffers occupy RAM. */
+            if (g < m->n_buckets && !r->cache[g].data && !load_buckets(r, g, 1)) return false;
+            for (size_t i = 0; i < m->n_buckets; i++)
+                if ((required[g] & (1u << i)) && !r->cache[i].data && !load_buckets(r, i, 1))
+                    return false;
+        }
+        if (!unpack_batch(r, dir, count, indices, n, r->pinned ? workers : 1)) return false;
+    }
+    return *count == m->n_files;
+}
+
+/* A streaming archive can have many files in one block. Only the caller
+ * may refill the cache. Workers can share it until the next block is needed. */
+static bool unpack_blocks(reader_t *r, const char *dir, size_t *count, int workers) {
+    const kram_manifest_t *m = &r->man;
+    while (*count < m->n_files) {
+        const kram_file_entry_t *f = &m->files[*count];
+        if (f->root.kind == TX_RAW) {
+            const kram_stream_recipe_t *s = f->root.streams;
+            if (s->n_chunks && !read_chunk(r, &m->chunks[s->chunk_ids[0]])) return false;
+        }
+        size_t end = *count;
+        while (end < m->n_files && m->files[end].root.kind == TX_RAW) {
+            const kram_stream_recipe_t *s = m->files[end].root.streams;
+            size_t i = 0;
+            while (i < s->n_chunks && r->cache[m->chunks[s->chunk_ids[i]].bucket_id].data) i++;
+            if (i != s->n_chunks) break;
+            end++;
+        }
+        if (end - *count < 2) {
+            /* Files spanning the cache boundary continue streaming in order. */
+            if (!read_entry(r, f, dir, NULL)) return false;
+            (*count)++;
+        } else {
+            r->pinned = true;
+            bool ok = unpack_batch(r, dir, count, NULL, end - *count, workers);
+            r->pinned = false;
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
+static bool unpack_entries(reader_t *r, const char *dir, size_t *count) {
+    *count = 0;
+    const kram_manifest_t *m = &r->man;
+    const size_t n = m->n_files;
+    unsigned work_mib = kram_work_mib(512);
+    r->decode_workers = worker_limit(work_mib, 32, BLOCK_WORKERS);
+    r->read_ahead = (uint64_t)(work_mib > 192 ? 96 : work_mib / 2) * 1024 * 1024;
+    bool solid = m->n_buckets <= SCLASS_COUNT && r->largest_transform <= SMALL_JOB_BYTES;
+    bool blocks = !r->largest_transform && n > 1 && r->decode_workers > 1;
+    bool independent = !dir || n <= 1 || ((solid || blocks) && independent_targets(m));
+    if (solid) {
+        uint64_t total = 0;
+        bool neural = false;
+        for (size_t i = 0; i < m->n_buckets; i++) {
+            const kram_bucket_rec_t *b = &m->buckets[i];
+            total += b->raw_size;
+            if (b->codec == CODEC_NEURAL_GPU) neural = true;
+        }
+        /* Keep the cache immutable while independent files are restored.
+         * Reserve room for each worker's temporary buffers. */
+        unsigned scratch_mib = (unsigned)((2 * r->largest_transform + 1048575) >> 20);
+        int workers = independent && (dir || m->total_raw_bytes >= 262144)
+                    ? worker_limit(work_mib, scratch_mib < 16 ? 16 : scratch_mib, 24) : 1;
+        /* Always do a single GPU decode. CPU jobs can fall back to groups
+         * when the full decoded archive would use too much memory. */
+        uint64_t limit = (uint64_t)work_mib * 1024 * 1024 / 4;
+        if (neural || limit > SMALL_JOB_BYTES) limit = SMALL_JOB_BYTES;
+        if (total <= limit && r->size - r->payload <= limit) {
+            if (!load_buckets(r, 0, m->n_buckets)) return false;
+            r->pinned = true;
+            return unpack_batch(r, dir, count, NULL, n, workers);
+        }
+        if (independent && !neural && total <= SMALL_JOB_BYTES) {
+            uint8_t *groups = malloc(n);
+            size_t *indices = malloc(n * sizeof(*indices));
+            if (groups && indices) {
+                bool ok = unpack_groups(r, dir, count, groups, indices, workers);
+                free(groups);
+                free(indices);
+                return ok;
+            }
+            free(groups);
+            free(indices);
+        }
+    }
+    if (blocks && independent)
+        return unpack_blocks(r, dir, count, worker_limit(work_mib, 16, dir ? 12 : 24));
+    while (*count < n && read_entry(r, &m->files[*count], dir, NULL)) (*count)++;
+    return *count == n;
+}
+
+static bool check_new_archive(const char *path, void *ctx) {
+    pack_check_t *check = ctx;
+    const kram_manifest_t *expected = check->manifest;
+    reader_t r;
+    if (!reader_open(&r, path)) return false;
+    r.check = check;
+    bool ok = r.man.n_buckets == expected->n_buckets && r.man.n_files == expected->n_files &&
+              r.man.total_raw_bytes == expected->total_raw_bytes;
+    for (size_t i = 0; ok && i < r.man.n_buckets; i++) {
+        const kram_bucket_rec_t *b = &r.man.buckets[i], *orig = &expected->buckets[i];
+        ok = b->codec == orig->codec && b->raw_size == orig->raw_size &&
+             b->compressed_size == orig->compressed_size && b->codec_meta.len == 0;
+    }
+    for (size_t i = 0; ok && i < r.man.n_files; i++)
+        ok = !memcmp(r.man.files[i].blake3, expected->files[i].blake3, 32);
+    size_t count;
+    ok = ok && unpack_entries(&r, NULL, &count);
+    reader_close(&r);
+    if (!ok && check->rejected == SIZE_MAX)
+        fprintf(stderr, "Archive verification failed. Output discarded.\n");
+    return ok;
+}
+
 bool kram_unpack(const char *archive_path, const char *dir, kram_unpack_stats_t *stats, bool quiet) {
     double start = kram_now_sec();
     reader_t r;
@@ -785,9 +1362,8 @@ bool kram_unpack(const char *archive_path, const char *dir, kram_unpack_stats_t 
         fprintf(stderr, "Invalid or unsupported KRAM archive: %s\n", archive_path);
         return false;
     }
-    size_t count = 0;
-    while (count < r.man.n_files && read_entry(&r, &r.man.files[count], dir, NULL)) count++;
-    bool ok = count == r.man.n_files;
+    size_t count;
+    bool ok = unpack_entries(&r, dir, &count);
     double elapsed = kram_now_sec() - start;
     if (stats) {
         stats->file_count = r.man.n_files;
@@ -896,17 +1472,103 @@ bool kram_list_krm(const char *archive_path, kram_arc_listing_t *out) {
     return true;
 }
 
+static const kram_file_entry_t *find_entry(const reader_t *r, const char *entry_path) {
+    for (size_t i = 0; i < r->man.n_files; i++) {
+        const kram_file_entry_t *f = &r->man.files[i];
+        if (!strcmp(f->path, entry_path)) return f;
+    }
+    return NULL;
+}
+
 bool kram_extract_one_krm(const char *archive_path, const char *entry_path, kram_buf_t *out) {
     buf_init(out);
     reader_t r;
     if (!reader_open(&r, archive_path)) return false;
-    bool ok = false;
-    for (size_t i = 0; i < r.man.n_files; i++) {
-        if (!strcmp(r.man.files[i].path, entry_path)) {
-            ok = read_entry(&r, &r.man.files[i], NULL, out);
-            break;
-        }
-    }
+    const kram_file_entry_t *f = find_entry(&r, entry_path);
+    bool ok = f && read_entry(&r, f, NULL, out);
     reader_close(&r);
+    return ok;
+}
+
+/* Capture the identity of the open file, including metadata change time so
+ * replacing an archive with one of the same size and date invalidates it. */
+static bool file_stamp(FILE *fp, file_stamp_t *stamp) {
+#ifdef _WIN32
+    HANDLE file = (HANDLE)_get_osfhandle(_fileno(fp));
+    BY_HANDLE_FILE_INFORMATION info;
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandle(file, &info) ||
+        !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) return false;
+    stamp->volume = info.dwVolumeSerialNumber;
+    stamp->file = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    stamp->size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+    stamp->modified = basic.LastWriteTime.QuadPart;
+    stamp->changed = basic.ChangeTime.QuadPart;
+#else
+    struct stat st;
+    if (fstat(fileno(fp), &st)) return false;
+    stamp->volume = st.st_dev;
+    stamp->file = st.st_ino;
+    stamp->size = st.st_size;
+    stamp->modified = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + st.st_mtim.tv_nsec;
+    stamp->changed = (uint64_t)st.st_ctim.tv_sec * 1000000000ULL + st.st_ctim.tv_nsec;
+#endif
+    return true;
+}
+
+bool kram_preview_current(kram_reader_t *reader, const char *archive_path) {
+    if (!reader) return false;
+    FILE *fp = kram_open_read(archive_path);
+    if (!fp) return false;
+    file_stamp_t stamp;
+    bool ok = file_stamp(fp, &stamp) && !memcmp(&stamp, &reader->stamp, sizeof(stamp));
+    fclose(fp);
+    return ok;
+}
+
+void kram_preview_close(kram_reader_t **reader) {
+    if (!reader || !*reader) return;
+    reader_close(*reader);
+    free(*reader);
+    *reader = NULL;
+}
+
+bool kram_preview_krm(kram_reader_t **reader, const char *archive_path, const char *entry_path,
+                      uint64_t listed_size, uint32_t checksum, kram_buf_t *out) {
+    buf_init(out);
+    FILE *fp = kram_open_read(archive_path);
+    file_stamp_t stamp;
+    if (!fp) {
+        kram_preview_close(reader);
+        return false;
+    }
+    /* A filesystem without reliable identity information can still serve a
+     * verified preview. Never retain that reader across selections. */
+    bool cacheable = file_stamp(fp, &stamp);
+    reader_t *r = *reader;
+    if (r && cacheable && !memcmp(&stamp, &r->stamp, sizeof(stamp))) {
+        r->fp = fp;
+    } else {
+        kram_preview_close(reader);
+        r = malloc(sizeof(*r));
+        if (!r) { fclose(fp); return false; }
+        if (!reader_open_file(r, fp)) { free(r); return false; }
+        if (cacheable) r->stamp = stamp;
+        *reader = r;
+    }
+    const kram_file_entry_t *f = find_entry(r, entry_path);
+    bool ok = f && f->raw_size == listed_size && rd_u32le(f->blake3) == checksum &&
+              read_entry(r, f, NULL, out);
+    /* Keep only decoded data between selections, never a lock on the archive. */
+    fclose(r->fp);
+    r->fp = NULL;
+    if (ok && cacheable) ok = kram_preview_current(r, archive_path);
+    if (!ok || !cacheable) {
+        if (!ok) buf_free(out);
+        kram_preview_close(reader);
+    } else if (r->held > CACHE_BYTES) {
+        for (size_t i = 0; i < r->man.n_buckets; i++) buf_free(&r->cache[i]);
+        r->held = 0;
+    }
     return ok;
 }

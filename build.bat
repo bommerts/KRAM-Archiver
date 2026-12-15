@@ -20,6 +20,16 @@ if not defined VSCMD_VER (
 mkdir obj 2>nul
 mkdir obj\gui 2>nul
 
+rem Refresh older scalar builds without rebuilding the other codecs.
+if not exist vendor\obj\blake3\blake3_avx512.obj (
+    call vendor\build_vendor.bat blake3
+    if errorlevel 1 exit /b 1
+)
+if not exist vendor\obj\lzma\fast_match.ok (
+    call vendor\build_vendor.bat lzma
+    if errorlevel 1 exit /b 1
+)
+
 echo [1/4] Compiling Windows icon and DPI manifest resources...
 rc /nologo /fo obj\kram_cli.res csrc\gui\kram_cli.rc
 if errorlevel 1 exit /b 1

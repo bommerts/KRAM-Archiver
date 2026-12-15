@@ -891,6 +891,12 @@ static DWORD WINAPI prog_worker_thread(LPVOID arg) {
         }
     }
 
+    /* All workers have finished. Return unused heap pages between jobs
+     * without evicting active data, such as previews or the neural model. */
+#ifdef HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION trim = { HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0 };
+    HeapSetInformation(GetProcessHeap(), HeapOptimizeResources, &trim, sizeof(trim));
+#endif
     PostMessageW(st->hwnd, WM_KRAM_OP_DONE, 0, 0);
     return 0;
 }

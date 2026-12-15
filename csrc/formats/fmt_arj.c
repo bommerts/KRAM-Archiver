@@ -61,10 +61,6 @@ static inline uint32_t arj_br_peek(arj_br_t *br, int n) {
     return (uint32_t)((br->bitbuf >> (br->nbits - n)) & ((1ULL << n) - 1));
 }
 
-static inline void arj_br_drop(arj_br_t *br, int n) {
-    br->nbits -= n;
-}
-
 static inline uint32_t arj_br_get(arj_br_t *br, int n) {
     if (n == 0) return 0;
     uint32_t v = arj_br_peek(br, n);
@@ -190,6 +186,18 @@ static bool arj_read_c_len(arj_br_t *br, const arj_htab_t *pt, arj_htab_t *out) 
 /* ============================================================================
  * ARJ Methods 1-3 Decompressor (LH7-style 26 KB LZSS + Block Huffman)
  * ============================================================================ */
+static void arj_copy_match(kram_buf_t *out, size_t dist, size_t len) {
+    uint8_t *dst = out->data + out->len;
+    const uint8_t *src = dst - dist;
+    if (dist >= len) memcpy(dst, src, len);
+    else if (dist == 1) memset(dst, *src, len);
+    else {
+        /* Overlap deliberately repeats bytes produced earlier in this match. */
+        for (size_t i = 0; i < len; i++) dst[i] = src[i];
+    }
+    out->len += len;
+}
+
 static bool arj_decompress_m13(const uint8_t *src, size_t src_len, size_t orig_size, kram_buf_t *out) {
     buf_reserve(out, orig_size);
     arj_br_t br;
@@ -224,10 +232,7 @@ static bool arj_decompress_m13(const uint8_t *src, size_t src_len, size_t orig_s
             }
             size_t dist = (size_t)offset + 1;
             if (dist > out->len || out->len + mlen > orig_size) return false;
-            for (size_t k = 0; k < mlen; k++) {
-                out->data[out->len] = out->data[out->len - dist];
-                out->len++;
-            }
+            arj_copy_match(out, dist, mlen);
         }
     }
     return (out->len == orig_size);
@@ -272,10 +277,7 @@ static bool arj_decompress_m4(const uint8_t *src, size_t src_len, size_t orig_si
             uint32_t offset = arj_m4_decode_ptr(&br);
             size_t dist = (size_t)offset + 1;
             if (dist > out->len || out->len + mlen > orig_size) return false;
-            for (size_t k = 0; k < mlen; k++) {
-                out->data[out->len] = out->data[out->len - dist];
-                out->len++;
-            }
+            arj_copy_match(out, dist, mlen);
         }
     }
     return (out->len == orig_size);
@@ -327,13 +329,14 @@ static void arj_m4_encode_ptr(arj_bw_t *bw, uint32_t offset) {
     arj_bw_put(bw, 13, offset - plus);
 }
 
-static void arj_compress_m4(const uint8_t *src, size_t len, kram_buf_t *out, kram_prog_span_t *span) {
+static bool arj_compress_m4(const uint8_t *src, size_t len, kram_buf_t *out, kram_prog_span_t *span) {
     const size_t max_win = 15872;
     const int max_chain = 16;
-    int32_t *head = (int32_t *)malloc(ARJ_HASH_SIZE * sizeof(int32_t));
-    int32_t *prev = (int32_t *)malloc(max_win * sizeof(int32_t));
+    /* Each chain link is written before its position becomes a head. */
+    int32_t *head = malloc((ARJ_HASH_SIZE + (len < max_win ? len : max_win)) * sizeof(*head));
+    if (!head) return false;
+    int32_t *prev = head + ARJ_HASH_SIZE;
     for (size_t i = 0; i < ARJ_HASH_SIZE; i++) head[i] = -1;
-    for (size_t i = 0; i < max_win; i++) prev[i] = -1;
 
     arj_bw_t bw;
     arj_bw_init(&bw, out);
@@ -353,8 +356,7 @@ static void arj_compress_m4(const uint8_t *src, size_t len, kram_buf_t *out, kra
                 const uint8_t *a = src + cur;
                 const uint8_t *b = src + pos;
                 if (a[best_len] == b[best_len] && a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) {
-                    size_t ml = 3;
-                    while (ml < max_l && a[ml] == b[ml]) ml++;
+                    size_t ml = kram_match_len(a, b, 3, max_l);
                     if (ml > best_len) {
                         best_len = ml;
                         best_dist = dist;
@@ -391,7 +393,7 @@ static void arj_compress_m4(const uint8_t *src, size_t len, kram_buf_t *out, kra
     }
     arj_bw_flush(&bw);
     free(head);
-    free(prev);
+    return true;
 }
 
 /* ============================================================================
@@ -556,15 +558,15 @@ static void arj_emit_m1_block(arj_bw_t *bw, const arj_tok_t *toks, size_t ntoks)
     }
 }
 
-static void arj_compress_m1(const uint8_t *src, size_t len, int max_chain, kram_buf_t *out,
+static bool arj_compress_m1(const uint8_t *src, size_t len, int max_chain, kram_buf_t *out,
                             kram_prog_span_t *span) {
     const size_t max_win = ARJ_DDICSIZ;
     const size_t blk_cap = 16384;
-    int32_t *head = (int32_t *)malloc(ARJ_HASH_SIZE * sizeof(int32_t));
-    int32_t *prev = (int32_t *)malloc(max_win * sizeof(int32_t));
-    arj_tok_t *toks = (arj_tok_t *)malloc(blk_cap * sizeof(arj_tok_t));
+    int32_t *head = malloc((ARJ_HASH_SIZE + (len < max_win ? len : max_win)) * sizeof(*head));
+    arj_tok_t *toks = malloc((len < blk_cap ? len : blk_cap) * sizeof(*toks));
+    if (!head || !toks) { free(head); free(toks); return false; }
+    int32_t *prev = head + ARJ_HASH_SIZE;
     for (size_t i = 0; i < ARJ_HASH_SIZE; i++) head[i] = -1;
-    for (size_t i = 0; i < max_win; i++) prev[i] = -1;
 
     arj_bw_t bw;
     arj_bw_init(&bw, out);
@@ -584,8 +586,7 @@ static void arj_compress_m1(const uint8_t *src, size_t len, int max_chain, kram_
                 const uint8_t *a = src + cur;
                 const uint8_t *b = src + pos;
                 if (a[best_len] == b[best_len] && a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) {
-                    size_t ml = 3;
-                    while (ml < max_l && a[ml] == b[ml]) ml++;
+                    size_t ml = kram_match_len(a, b, 3, max_l);
                     if (ml > best_len) {
                         best_len = ml;
                         best_dist = dist;
@@ -632,7 +633,7 @@ static void arj_compress_m1(const uint8_t *src, size_t len, int max_chain, kram_
 
     free(toks);
     free(head);
-    free(prev);
+    return true;
 }
 
 /* ============================================================================
@@ -648,55 +649,18 @@ typedef struct {
 
 typedef struct {
     const kram_in_list_t *list;
-    arj_pack_work_t *work;
     kram_mode_t mode;
     kram_prog_span_t *span;
+    FILE *fp;
+    kram_buf_t hdr_buf;
+    uint64_t archive_size;
+    uint64_t total_raw;
 } arj_pack_ctx_t;
 
-static void par_arj_compress(size_t i, void *arg) {
-    arj_pack_ctx_t *ctx = (arj_pack_ctx_t *)arg;
-    arj_pack_work_t *w = &ctx->work[i];
-    buf_init(&w->comp);
-
-    kram_buf_t raw;
-    buf_init(&raw);
-    if (!kram_read_file(ctx->list->items[i].full_path, &raw) ||
-        raw.len != ctx->list->items[i].size || raw.len > 0xFFFFFFFFu) {
-        w->ok = false;
-        buf_free(&raw);
-        return;
-    }
-
-    w->raw_size = (uint32_t)raw.len;
-    w->crc = kram_crc32(raw.data, raw.len);
-    w->method = 0;
-
-    if (raw.len > 0) {
-        kram_buf_t c;
-        buf_init_cap(&c, raw.len / 2 + 64);
-        uint8_t m = 1;
-        if (ctx->mode == MODE_FAST) {
-            m = 4;
-            arj_compress_m4(raw.data, raw.len, &c, ctx->span);
-        } else {
-            int chain = (ctx->mode == MODE_BALANCED) ? 32 : 128;
-            arj_compress_m1(raw.data, raw.len, chain, &c, ctx->span);
-        }
-        if (c.len < raw.len) {
-            w->comp = c;
-            w->method = m;
-            buf_free(&raw);
-            kram_prog_span_add(ctx->span, 4096ULL);
-            w->ok = true;
-            return;
-        }
-        buf_free(&c);
-    }
-
-    kram_prog_span_add(ctx->span, 4096ULL);
-    w->comp = raw;
-    w->method = 0;
-    w->ok = true;
+static bool arj_write_bytes(FILE *fp, const void *data, size_t len, uint64_t *written) {
+    if (len && fwrite(data, 1, len, fp) != len) return false;
+    *written += len;
+    return true;
 }
 
 static void arj_write_header(kram_buf_t *out, uint8_t method, uint8_t file_type,
@@ -737,78 +701,146 @@ static void arj_write_header(kram_buf_t *out, uint8_t method, uint8_t file_type,
     buf_free(&hdr);
 }
 
+static bool pipe_arj_compress(size_t i, void *slot, uint64_t *held_bytes, void *arg) {
+    arj_pack_ctx_t *ctx = (arj_pack_ctx_t *)arg;
+    arj_pack_work_t *w = (arj_pack_work_t *)slot;
+    buf_init(&w->comp);
+
+    kram_buf_t raw;
+    buf_init(&raw);
+    if (!kram_read_file(ctx->list->items[i].full_path, &raw) ||
+        raw.len != ctx->list->items[i].size || raw.len > 0xFFFFFFFFu) {
+        fprintf(stderr, "Error compressing file for ARJ: %s\n", ctx->list->items[i].full_path);
+        buf_free(&raw);
+        return false;
+    }
+
+    w->raw_size = (uint32_t)raw.len;
+    w->crc = kram_crc32(raw.data, raw.len);
+    w->method = 0;
+
+    if (raw.len > 0) {
+        kram_buf_t c;
+        buf_init_cap(&c, raw.len / 2 + 64);
+        uint8_t m = ctx->mode == MODE_FAST ? 4 : 1;
+        int chain = ctx->mode == MODE_BALANCED ? 32 : 128;
+        bool ok = m == 4 ? arj_compress_m4(raw.data, raw.len, &c, ctx->span)
+                         : arj_compress_m1(raw.data, raw.len, chain, &c, ctx->span);
+        if (!ok) { buf_free(&c); buf_free(&raw); return false; }
+        if (c.len < raw.len) {
+            w->comp = c;
+            w->method = m;
+            buf_free(&raw);
+            kram_prog_span_add(ctx->span, 4096ULL);
+            *held_bytes = w->comp.cap;
+            w->ok = true;
+            return true;
+        }
+        buf_free(&c);
+    }
+
+    kram_prog_span_add(ctx->span, 4096ULL);
+    w->comp = raw;
+    w->method = 0;
+    *held_bytes = w->comp.cap;
+    w->ok = true;
+    return true;
+}
+
+static bool pipe_arj_emit(size_t i, void *slot, void *arg) {
+    arj_pack_ctx_t *ctx = (arj_pack_ctx_t *)arg;
+    arj_pack_work_t *w = (arj_pack_work_t *)slot;
+    const kram_in_file_t *item = &ctx->list->items[i];
+    ctx->hdr_buf.len = 0;
+    arj_write_header(&ctx->hdr_buf, w->method, 0, item->dos_time,
+                     (uint32_t)w->comp.len, w->raw_size, w->crc,
+                     item->rel_path);
+    if (!arj_write_bytes(ctx->fp, ctx->hdr_buf.data, ctx->hdr_buf.len, &ctx->archive_size) ||
+        !arj_write_bytes(ctx->fp, w->comp.data, w->comp.len, &ctx->archive_size)) {
+        return false;
+    }
+    ctx->total_raw += w->raw_size;
+    return true;
+}
+
+static void pipe_arj_free(void *slot) {
+    arj_pack_work_t *w = (arj_pack_work_t *)slot;
+    buf_free(&w->comp);
+}
+
 bool arj_arc_pack_list(const kram_in_list_t *fl_in, const char *output_path, kram_mode_t mode,
                        kram_pack_stats_t *stats, bool quiet) {
     double t0 = kram_now_sec();
     if (!fl_in || fl_in->count == 0) return false;
     const kram_in_list_t fl = *fl_in;
 
+    kram_output_t out_file;
+    if (!kram_output_open(&out_file, output_path)) return false;
+    setvbuf(out_file.fp, NULL, _IOFBF, 262144);
+
+    uint64_t *costs = (uint64_t *)malloc(fl.count * sizeof(uint64_t));
+    if (!costs) { kram_output_abort(&out_file); return false; }
+
     uint64_t total_units = 0;
-    for (size_t i = 0; i < fl.count; i++) total_units += fl.items[i].size + 4096ULL;
-
-    arj_pack_work_t *work = (arj_pack_work_t *)calloc(fl.count, sizeof(arj_pack_work_t));
-    kram_prog_span_t span;
-    kram_prog_span_init(&span, 0.02, 0.90, total_units, "Compressing ARJ entries...");
-    arj_pack_ctx_t ctx = { &fl, work, mode, &span };
-    kram_parallel_for(fl.count, kram_cpu_count(), par_arj_compress, &ctx);
-
-    kram_progress_report(0.92, "Building ARJ headers...");
-
-    uint64_t total_raw = 0;
-    size_t est = 256;
     for (size_t i = 0; i < fl.count; i++) {
-        if (!work[i].ok) {
-            fprintf(stderr, "Error compressing file for ARJ: %s\n", fl.items[i].full_path);
-            for (size_t j = 0; j < fl.count; j++) buf_free(&work[j].comp);
-            free(work); return false;
-        }
-        total_raw += work[i].raw_size;
-        est += 64 + strlen(fl.items[i].rel_path) + work[i].comp.len;
+        uint64_t sz = fl.items[i].size;
+        total_units += sz + 4096ULL;
+        costs[i] = sz + (sz >> 1) + (sz ? 524288ULL : 16384ULL);
     }
 
-    kram_buf_t out;
-    buf_init_cap(&out, est);
+    kram_prog_span_t span;
+    kram_prog_span_init(&span, 0.02, 0.94, total_units, "Compressing ARJ entries...");
+
+    arj_pack_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.list = &fl;
+    ctx.mode = mode;
+    ctx.span = &span;
+    ctx.fp = out_file.fp;
+    buf_init_cap(&ctx.hdr_buf, 256);
 
     /* Main Archive Header (file_type = 2) */
-    arj_write_header(&out, 0, 2, fl.items[0].dos_time, 0, 0, 0, kram_get_basename(output_path));
-
-    /* Per-File Headers + Compressed Payloads */
-    for (size_t i = 0; i < fl.count; i++) {
-        arj_write_header(&out, work[i].method, 0, fl.items[i].dos_time,
-                         (uint32_t)work[i].comp.len, work[i].raw_size, work[i].crc,
-                         fl.items[i].rel_path);
-        if (work[i].comp.len > 0) buf_append(&out, work[i].comp.data, work[i].comp.len);
-        buf_free(&work[i].comp);
+    arj_write_header(&ctx.hdr_buf, 0, 2, fl.items[0].dos_time, 0, 0, 0, kram_get_basename(output_path));
+    if (!arj_write_bytes(out_file.fp, ctx.hdr_buf.data, ctx.hdr_buf.len, &ctx.archive_size)) {
+        free(costs);
+        goto fail;
     }
-    free(work);
+
+    bool ok = kram_ordered_pipeline(fl.count, sizeof(arj_pack_work_t), costs,
+                                    kram_format_budget(192),
+                                    pipe_arj_compress, pipe_arj_emit, pipe_arj_free, &ctx);
+    free(costs);
+    if (!ok) goto fail;
 
     /* ARJ End-of-Archive Marker: 0x60 0xEA 0x00 0x00 */
-    buf_push(&out, ARJ_HEADER_ID_LO);
-    buf_push(&out, ARJ_HEADER_ID_HI);
-    buf_append_u16le(&out, 0);
+    uint8_t eoa[4] = { ARJ_HEADER_ID_LO, ARJ_HEADER_ID_HI, 0, 0 };
+    if (!arj_write_bytes(out_file.fp, eoa, sizeof(eoa), &ctx.archive_size)) goto fail;
+    buf_free(&ctx.hdr_buf);
 
-    size_t archive_size = out.len;
-    bool wrote = kram_write_archive(output_path, &out, fl.count, total_raw);
+    bool wrote = kram_output_finish(&out_file, fl.count, ctx.total_raw);
     double elapsed = kram_now_sec() - t0;
 
     if (stats) {
         stats->file_count = fl.count;
-        stats->total_raw_bytes = total_raw;
-        stats->archive_bytes = archive_size;
+        stats->total_raw_bytes = ctx.total_raw;
+        stats->archive_bytes = ctx.archive_size;
         stats->dedup_saved_bytes = 0;
         stats->elapsed_sec = elapsed;
     }
     if (wrote) kram_progress_report(1.0, "Done");
     if (!quiet && wrote) {
-        double mb = (double)total_raw / 1048576.0;
-        double ratio = total_raw ? (100.0 * (double)archive_size / (double)total_raw) : 0.0;
+        double mb = (double)ctx.total_raw / 1048576.0;
+        double ratio = ctx.total_raw ? (100.0 * (double)ctx.archive_size / (double)ctx.total_raw) : 0.0;
         printf("Packed ARJ %zu files (%.2f MB -> %.2f MB, %.2f%%) in %.2fs (%.1f MB/s) -> %s\n",
-               fl.count, mb, (double)archive_size / 1048576.0, ratio,
+               fl.count, mb, (double)ctx.archive_size / 1048576.0, ratio,
                elapsed, elapsed > 0 ? mb / elapsed : 0.0, output_path);
     }
-
-    buf_free(&out);
     return wrote;
+
+fail:
+    buf_free(&ctx.hdr_buf);
+    kram_output_abort(&out_file);
+    return false;
 }
 
 bool arj_arc_pack(const char *input_path, const char *output_path, kram_mode_t mode,
@@ -834,247 +866,252 @@ typedef struct {
     size_t data_offset;
 } arj_entry_t;
 
-static bool arj_parse_archive(const uint8_t *data, size_t len, arj_entry_t **out_entries, size_t *out_count) {
-    *out_entries = NULL;
-    *out_count = 0;
-    /* Find ARJ signature (at offset 0 or within SFX prefix up to 64 KB) */
-    size_t pos = (size_t)-1;
-    size_t scan_lim = (len > 65536) ? 65536 : len;
-    for (size_t p = 0; p + 4 <= scan_lim; p++) {
-        if (data[p] == ARJ_HEADER_ID_LO && data[p + 1] == ARJ_HEADER_ID_HI) {
-            uint16_t bsz = rd_u16le(data + p + 2);
-            if (bsz >= 30 && bsz <= 2600 && p + 4 + bsz + 4 <= len) {
-                uint32_t expected_crc = rd_u32le(data + p + 4 + bsz);
-                if (kram_crc32(data + p + 4, bsz) == expected_crc) {
-                    pos = p;
-                    break;
-                }
-            }
-        }
+typedef struct {
+    kram_input_t input;
+    arj_entry_t *entries;
+    size_t count;
+} arj_reader_t;
+
+static void arj_close(arj_reader_t *r) {
+    for (size_t i = 0; i < r->count; i++) free(r->entries[i].name);
+    free(r->entries);
+    kram_input_close(&r->input);
+}
+
+static arj_entry_t *arj_add_entry(arj_reader_t *r, size_t *cap, const uint8_t *h,
+                                 const uint8_t *name, size_t len) {
+    if (r->count >= KRAM_MAX_FILES) return NULL;
+    if (r->count == *cap) {
+        *cap = *cap ? *cap * 2 : 32;
+        arj_entry_t *more = realloc(r->entries, *cap * sizeof(*more));
+        if (!more) return NULL;
+        r->entries = more;
     }
-    if (pos == (size_t)-1) return false;
+    arj_entry_t *e = &r->entries[r->count++];
+    memset(e, 0, sizeof(*e));
+    e->name = malloc(len + 1);
+    if (!e->name) return NULL;
+    memcpy(e->name, name, len + 1);
+    for (size_t k = 0; k < len; k++) if (e->name[k] == '\\') e->name[k] = '/';
+    e->file_type = h[6];
+    if (e->file_type != 3) {
+        e->method = h[5];
+        e->flags = h[4];
+        e->comp_size = rd_u32le(h + 12);
+        e->orig_size = rd_u32le(h + 16);
+        e->crc32 = rd_u32le(h + 20);
+    }
+    return e;
+}
 
-    arj_entry_t *entries = NULL;
-    size_t n = 0, cap = 0;
-    bool seen_main = false, complete = false;
+static bool arj_parse_archive(arj_reader_t *r) {
+    kram_input_t *in = &r->input;
+    /* Scan the self-extracting prefix. The candidate's header can extend
+     * beyond the scan limit. Its CRC distinguishes it from a false signature. */
+    size_t limit = in->len > 65536 ? 65536 : in->len;
+    if (limit < 4) return false;
+    const uint8_t *prefix = kram_input_view(in, 0, limit);
+    if (!prefix) return false;
+    size_t pos = 0;
+    for (; pos + 4 <= limit; pos++) {
+        if (prefix[pos] != ARJ_HEADER_ID_LO || prefix[pos + 1] != ARJ_HEADER_ID_HI) continue;
+        size_t len = rd_u16le(prefix + pos + 2);
+        if (len < 30 || len > 2600 || len + 4 > in->len - pos - 4) continue;
+        const uint8_t *h = kram_input_view(in, pos + 4, len + 4);
+        if (!h) return false;
+        if (kram_crc32(h, len) == rd_u32le(h + len)) break;
+        prefix = kram_input_view(in, 0, limit);
+        if (!prefix) return false;
+    }
+    if (pos + 4 > limit) return false;
 
-    while (pos + 4 <= len) {
-        if (data[pos] != ARJ_HEADER_ID_LO || data[pos + 1] != ARJ_HEADER_ID_HI) {
-            goto fail;
-        }
-        uint16_t bsz = rd_u16le(data + pos + 2);
+    size_t cap = 0;
+    bool seen_main = false;
+    for (;;) {
+        const uint8_t *id = kram_input_view(in, pos, 4);
+        if (!id || id[0] != ARJ_HEADER_ID_LO || id[1] != ARJ_HEADER_ID_HI) return false;
+        size_t bsz = rd_u16le(id + 2);
         pos += 4;
-        if (bsz == 0) { complete = true; break; }
-        if (bsz < 30 || bsz > 2600 || pos + bsz + 4 > len) goto fail;
-
-        const uint8_t *h = data + pos;
-        uint32_t hcrc = rd_u32le(data + pos + bsz);
-        if (kram_crc32(h, bsz) != hcrc) {
+        if (bsz == 0) return seen_main;
+        if (bsz < 30 || bsz > 2600) return false;
+        const uint8_t *h = kram_input_view(in, pos, bsz + 4);
+        if (!h) return false;
+        if (kram_crc32(h, bsz) != rd_u32le(h + bsz)) {
             fprintf(stderr, "Error: ARJ header CRC32 mismatch\n");
-            goto fail;
+            return false;
         }
 
-        uint8_t first_sz  = h[0];
-        uint8_t flags     = h[4];
-        uint8_t method    = h[5];
-        uint8_t file_type = h[6];
-        uint32_t comp_sz  = rd_u32le(h + 12);
-        uint32_t orig_sz  = rd_u32le(h + 16);
-        uint32_t fcrc     = rd_u32le(h + 20);
-        if (first_sz < 30 || first_sz > bsz) goto fail;
-
-        /* Extract NUL-terminated filename */
-        const char *fname = (const char *)(h + first_sz);
-        size_t max_flen = bsz - first_sz;
-        size_t flen = 0;
-        while (flen < max_flen && fname[flen] != '\0') flen++;
-
-        if (flen == max_flen || (seen_main && !flen)) goto fail;
+        uint8_t first_sz = h[0], flags = h[4], file_type = h[6];
+        if (first_sz < 30 || first_sz > bsz) return false;
+        const uint8_t *name = h + first_sz;
+        const uint8_t *end = memchr(name, 0, bsz - first_sz);
+        if (!end || (seen_main && name == end)) return false;
+        size_t payload = 0;
+        arj_entry_t *e = NULL;
+        if (!seen_main) {
+            if (file_type != 2) return false;
+            seen_main = true;
+        } else {
+            if (flags & 0x0C) return false; /* Incomplete or continued file. */
+            if (file_type <= 1 || file_type == 3) {
+                /* Copy the name before the next header view invalidates it. */
+                e = arj_add_entry(r, &cap, h, name, (size_t)(end - name));
+                if (!e) return false;
+                payload = e->comp_size;
+            } else payload = rd_u32le(h + 12);
+        }
         pos += bsz + 4;
 
         for (;;) {
-            if (pos + 2 > len) goto fail;
-            uint16_t esz = rd_u16le(data + pos);
+            const uint8_t *size = kram_input_view(in, pos, 2);
+            if (!size) return false;
+            size_t esz = rd_u16le(size);
             pos += 2;
-            if (esz == 0) break;
-            if (pos + esz + 4 > len || kram_crc32(data + pos, esz) != rd_u32le(data + pos + esz)) goto fail;
+            if (!esz) break;
+            const uint8_t *ext = kram_input_view(in, pos, esz + 4);
+            if (!ext || kram_crc32(ext, esz) != rd_u32le(ext + esz)) return false;
             pos += esz + 4;
         }
-
-        if (!seen_main) {
-            seen_main = true;
-            if (file_type != 2) goto fail;
-            continue;
-        }
-
-        if (flags & 0x0C) goto fail; /* Incomplete or continued file. */
-        if (file_type == 3) {
-            /* Directory entry: no data payload */
-            if (n >= KRAM_MAX_FILES) goto fail;
-            if (n == cap) {
-                cap = cap ? cap * 2 : 32;
-                arj_entry_t *more = (arj_entry_t *)realloc(entries, cap * sizeof(*more));
-                if (!more) goto fail;
-                entries = more;
-            }
-            arj_entry_t *e = &entries[n++];
-            memset(e, 0, sizeof(*e));
-            e->name = (char *)malloc(flen + 1);
-            if (!e->name) goto fail;
-            memcpy(e->name, fname, flen); e->name[flen] = '\0';
-            for (size_t k = 0; k < flen; k++) if (e->name[k] == '\\') e->name[k] = '/';
-            e->file_type = file_type;
-            continue;
-        }
-
-        if (pos + comp_sz > len) goto fail;
-
-        if (file_type == 0 || file_type == 1) {
-            if (n >= KRAM_MAX_FILES) goto fail;
-            if (n == cap) {
-                cap = cap ? cap * 2 : 32;
-                arj_entry_t *more = (arj_entry_t *)realloc(entries, cap * sizeof(*more));
-                if (!more) goto fail;
-                entries = more;
-            }
-            arj_entry_t *e = &entries[n++];
-            e->name = (char *)malloc(flen + 1);
-            if (!e->name) goto fail;
-            memcpy(e->name, fname, flen); e->name[flen] = '\0';
-            for (size_t k = 0; k < flen; k++) if (e->name[k] == '\\') e->name[k] = '/';
-            e->method = method;
-            e->flags = flags;
-            e->file_type = file_type;
-            e->comp_size = comp_sz;
-            e->orig_size = orig_sz;
-            e->crc32 = fcrc;
-            e->data_offset = pos;
-        }
-        pos += comp_sz;
+        if (payload > in->len - pos) return false;
+        if (e) e->data_offset = pos;
+        pos += payload;
     }
+}
 
-    if (!seen_main || !complete) goto fail;
-    *out_entries = entries;
-    *out_count = n;
-    return true;
-
-fail:
-    for (size_t i = 0; i < n; i++) free(entries[i].name);
-    free(entries);
+static bool arj_open(arj_reader_t *r, const char *path) {
+    memset(r, 0, sizeof(*r));
+    if (!kram_input_open(&r->input, path)) {
+        fprintf(stderr, "Error: cannot read ARJ archive: %s\n", path);
+        return false;
+    }
+    if (arj_parse_archive(r)) return true;
+    fprintf(stderr, "Error: invalid ARJ archive: %s\n", path);
+    arj_close(r);
     return false;
 }
 
+static bool arj_crc_matches(const arj_entry_t *e, uint32_t crc) {
+    if (crc == e->crc32) return true;
+    fprintf(stderr, "Error: ARJ CRC32 mismatch on %s (got %08X, exp %08X)\n", e->name, crc, e->crc32);
+    return false;
+}
+
+/* Stored entries can be verified and written in one pass, even when a
+ * single entry is larger than the memory budget for a whole batch. */
+static bool arj_copy_stored(kram_input_t *in, const arj_entry_t *e, const char *path) {
+    kram_output_t file = {0};
+    if (path && !kram_output_open(&file, path)) return false;
+    uint8_t buf[65536];
+    uint32_t crc = 0;
+    size_t pos = 0;
+    while (pos < e->orig_size) {
+        size_t n = e->orig_size - pos;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        if (!kram_input_read(in, e->data_offset + pos, buf, n) ||
+            (path && fwrite(buf, 1, n, file.fp) != n)) goto fail;
+        crc = kram_crc32_update(crc, buf, n);
+        pos += n;
+    }
+    if (!arj_crc_matches(e, crc)) goto fail;
+    return !path || kram_output_finish(&file, 0, 0);
+fail:
+    if (path) kram_output_abort(&file);
+    return false;
+}
+
+static bool arj_read_entry(kram_input_t *in, const arj_entry_t *e, const char *dir, kram_buf_t *preview) {
+    char dst[KRAM_PATH_CAP];
+    if (dir && !kram_safe_out_path(dir, e->name, dst, sizeof(dst))) return false;
+    if (e->file_type == 3) return !dir || (kram_mkdirs_for_file(dst) && kram_mkdir(dst));
+    if (e->flags & ARJ_GARBLED_FLAG) {
+        fprintf(stderr, "Error: encrypted ARJ entry unsupported: %s\n", e->name);
+        return false;
+    }
+    if (e->method > 4) {
+        fprintf(stderr, "Error: unsupported ARJ method %u on %s\n", e->method, e->name);
+        return false;
+    }
+    if (!e->method) {
+        if (e->comp_size != e->orig_size) return false;
+        if (!preview) return arj_copy_stored(in, e, dir ? dst : NULL);
+    }
+
+    kram_buf_t raw = {0}, packed = {0};
+    packed.len = packed.cap = e->comp_size;
+    packed.data = packed.len ? malloc(packed.len) : NULL;
+    bool ok = !packed.len || (packed.data && kram_input_read(in, e->data_offset, packed.data, packed.len));
+    if (ok && !e->method) {
+        raw = packed;
+        buf_init(&packed);
+    } else if (ok) {
+        raw.data = e->orig_size ? malloc(e->orig_size) : NULL;
+        raw.cap = e->orig_size;
+        ok = (!e->orig_size || raw.data) &&
+             (e->method == 4 ? arj_decompress_m4(packed.data, packed.len, e->orig_size, &raw)
+                             : arj_decompress_m13(packed.data, packed.len, e->orig_size, &raw));
+    }
+    buf_free(&packed);
+    if (!ok) {
+        fprintf(stderr, "Error: ARJ decompress failed (method %u) on %s\n", e->method, e->name);
+    } else ok = arj_crc_matches(e, kram_crc32(raw.data, raw.len));
+    if (ok && dir) ok = kram_write_file(dst, raw.data, raw.len);
+    if (ok && preview) *preview = raw;
+    else buf_free(&raw);
+    return ok;
+}
+
 typedef struct {
-    const uint8_t *file_data;
+    kram_input_t *input;
     const arj_entry_t *entries;
     const char *out_dir;
-    bool *ok_flags;
+    bool *ok;
 } arj_unpack_ctx_t;
 
 static void par_arj_unpack(size_t i, void *arg) {
-    arj_unpack_ctx_t *ctx = (arj_unpack_ctx_t *)arg;
-    const arj_entry_t *e = &ctx->entries[i];
-
-    if (e->file_type == 3) {
-        if (ctx->out_dir) {
-            char dst[KRAM_PATH_CAP];
-            if (!kram_safe_out_path(ctx->out_dir, e->name, dst, sizeof(dst)) ||
-                !kram_mkdirs_for_file(dst) || !kram_mkdir(dst)) {
-                ctx->ok_flags[i] = false;
-                return;
-            }
-        }
-        ctx->ok_flags[i] = true;
-        return;
-    }
-
-    if (e->flags & ARJ_GARBLED_FLAG) {
-        fprintf(stderr, "Error: encrypted ARJ entry unsupported: %s\n", e->name);
-        ctx->ok_flags[i] = false;
-        return;
-    }
-
-    const uint8_t *src = ctx->file_data + e->data_offset;
-    kram_buf_t out;
-    buf_init(&out);
-    if (e->orig_size) {
-        out.data = (uint8_t *)malloc(e->orig_size);
-        if (!out.data) { ctx->ok_flags[i] = false; return; }
-        out.cap = e->orig_size;
-    }
-
-    bool ok = false;
-    if (e->method == 0) {
-        if (e->comp_size == e->orig_size) {
-            if (e->orig_size > 0) buf_append(&out, src, e->orig_size);
-            ok = true;
-        }
-    } else if (e->method >= 1 && e->method <= 3) {
-        ok = arj_decompress_m13(src, e->comp_size, e->orig_size, &out);
-    } else if (e->method == 4) {
-        ok = arj_decompress_m4(src, e->comp_size, e->orig_size, &out);
-    } else {
-        fprintf(stderr, "Error: unsupported ARJ method %u on %s\n", e->method, e->name);
-    }
-
-    if (!ok) {
-        fprintf(stderr, "Error: ARJ decompress failed (method %u) on %s\n", e->method, e->name);
-        buf_free(&out); ctx->ok_flags[i] = false; return;
-    }
-
-    uint32_t crc = kram_crc32(out.data, out.len);
-    if (crc != e->crc32) {
-        fprintf(stderr, "Error: ARJ CRC32 mismatch on %s (got %08X, exp %08X)\n", e->name, crc, e->crc32);
-        buf_free(&out); ctx->ok_flags[i] = false; return;
-    }
-
-    if (ctx->out_dir) {
-        char dst[KRAM_PATH_CAP];
-        ok = kram_safe_out_path(ctx->out_dir, e->name, dst, sizeof(dst)) &&
-             kram_write_file(dst, out.data, out.len);
-    }
-    buf_free(&out);
-    ctx->ok_flags[i] = ok;
+    arj_unpack_ctx_t *ctx = arg;
+    ctx->ok[i] = arj_read_entry(ctx->input, &ctx->entries[i], ctx->out_dir, NULL);
 }
 
 bool arj_arc_unpack(const char *archive_path, const char *output_dir_or_null,
                     kram_unpack_stats_t *stats, bool quiet) {
     double t0 = kram_now_sec();
-    kram_buf_t fbuf;
-    buf_init(&fbuf);
-    if (!kram_read_file(archive_path, &fbuf)) {
-        fprintf(stderr, "Error: cannot read ARJ archive: %s\n", archive_path);
-        return false;
-    }
-    arj_entry_t *entries = NULL;
-    size_t count = 0;
-    if (!arj_parse_archive(fbuf.data, fbuf.len, &entries, &count)) {
-        fprintf(stderr, "Error: invalid ARJ archive: %s\n", archive_path);
-        buf_free(&fbuf);
-        return false;
-    }
+    arj_reader_t r;
+    if (!arj_open(&r, archive_path)) return false;
+    kram_input_prefetch(&r.input, r.count);
+    bool *ok = r.count ? calloc(r.count, sizeof(*ok)) : NULL;
+    if (r.count && !ok) { arj_close(&r); return false; }
 
-    bool *ok_flags = count ? (bool *)calloc(count, sizeof(bool)) : NULL;
-    arj_unpack_ctx_t ctx = { fbuf.data, entries, output_dir_or_null, ok_flags };
-    kram_parallel_for(count, kram_cpu_count(), par_arj_unpack, &ctx);
+    /* The LZSS decoders need both packed and original bytes. During
+     * extraction, shorter batches reduce contention between file writes. */
+    const uint64_t budget = kram_format_budget(output_dir_or_null ? 22 : 192);
+    for (size_t first = 0; first < r.count; ) {
+        size_t end = first;
+        uint64_t bytes = 0;
+        while (end < r.count) {
+            const arj_entry_t *e = &r.entries[end];
+            uint64_t cost = e->method ? (uint64_t)e->orig_size + e->comp_size : 0;
+            if (end != first && (bytes >= budget || cost > budget - bytes)) break;
+            bytes += cost;
+            end++;
+        }
+        arj_unpack_ctx_t ctx = { &r.input, r.entries + first, output_dir_or_null, ok + first };
+        kram_parallel_for(end - first, output_dir_or_null ? 32 : 24, par_arj_unpack, &ctx);
+        first = end;
+    }
 
     size_t files_total = 0, files_ok = 0;
     uint64_t total_raw = 0;
     bool all_ok = true;
-    for (size_t i = 0; i < count; i++) {
-        if (entries[i].file_type != 3) {
+    for (size_t i = 0; i < r.count; i++) {
+        if (!ok[i]) all_ok = false;
+        if (r.entries[i].file_type != 3) {
             files_total++;
-            total_raw += entries[i].orig_size;
-            if (ok_flags[i]) files_ok++;
-            else all_ok = false;
-        } else if (!ok_flags[i]) {
-            all_ok = false;
+            total_raw += r.entries[i].orig_size;
+            if (ok[i]) files_ok++;
         }
-        free(entries[i].name);
     }
-    free(entries);
-    free(ok_flags);
-    buf_free(&fbuf);
+    free(ok);
+    arj_close(&r);
 
     double elapsed = kram_now_sec() - t0;
     if (stats) {
@@ -1092,113 +1129,79 @@ bool arj_arc_unpack(const char *archive_path, const char *output_dir_or_null,
     return all_ok;
 }
 
+static void arj_method_name(uint8_t method, char *name, size_t cap) {
+    if (method == 0) snprintf(name, cap, "Store");
+    else if (method <= 3) snprintf(name, cap, "M%u-Huff", method);
+    else if (method == 4) snprintf(name, cap, "M4-Fast");
+    else snprintf(name, cap, "M%u", method);
+}
+
 bool arj_arc_info(const char *archive_path) {
-    kram_buf_t fbuf;
-    buf_init(&fbuf);
-    if (!kram_read_file(archive_path, &fbuf)) {
-        fprintf(stderr, "Error: cannot read ARJ archive: %s\n", archive_path);
-        return false;
-    }
-    arj_entry_t *entries = NULL;
-    size_t count = 0;
-    if (!arj_parse_archive(fbuf.data, fbuf.len, &entries, &count)) {
-        fprintf(stderr, "Error: invalid ARJ archive: %s\n", archive_path);
-        buf_free(&fbuf);
-        return false;
-    }
+    arj_reader_t r;
+    if (!arj_open(&r, archive_path)) return false;
     uint64_t total_raw = 0;
     size_t files = 0;
-    for (size_t i = 0; i < count; i++) {
-        if (entries[i].file_type != 3) { files++; total_raw += entries[i].orig_size; }
+    for (size_t i = 0; i < r.count; i++) {
+        if (r.entries[i].file_type != 3) { files++; total_raw += r.entries[i].orig_size; }
     }
     printf("ARJ Archive: %s (%zu files, %.2f MB raw -> %.2f MB archive, %.2f%%)\n",
-           archive_path, files, (double)total_raw / 1048576.0, (double)fbuf.len / 1048576.0,
-           total_raw ? 100.0 * (double)fbuf.len / (double)total_raw : 0.0);
+           archive_path, files, (double)total_raw / 1048576.0, (double)r.input.len / 1048576.0,
+           total_raw ? 100.0 * (double)r.input.len / (double)total_raw : 0.0);
     printf("  %-8s %12s %12s %8s %8s  %s\n", "Method", "Raw Bytes", "Comp Bytes", "Ratio", "CRC32", "Name");
-    for (size_t i = 0; i < count; i++) {
-        const arj_entry_t *e = &entries[i];
-        if (e->file_type != 3) {
-            char mbuf[16];
-            if (e->method == 0) strcpy(mbuf, "Store");
-            else if (e->method <= 3) snprintf(mbuf, sizeof(mbuf), "M%u-Huff", e->method);
-            else if (e->method == 4) strcpy(mbuf, "M4-Fast");
-            else snprintf(mbuf, sizeof(mbuf), "M%u", e->method);
-            printf("  %-8s %12u %12u %7.2f%% %08X  %s\n",
-                   mbuf, e->orig_size, e->comp_size,
-                   e->orig_size ? 100.0 * (double)e->comp_size / (double)e->orig_size : 0.0,
-                   e->crc32, e->name);
-        }
-        free(entries[i].name);
+    for (size_t i = 0; i < r.count; i++) {
+        const arj_entry_t *e = &r.entries[i];
+        if (e->file_type == 3) continue;
+        char method[16];
+        arj_method_name(e->method, method, sizeof(method));
+        printf("  %-8s %12u %12u %7.2f%% %08X  %s\n",
+               method, e->orig_size, e->comp_size,
+               e->orig_size ? 100.0 * (double)e->comp_size / (double)e->orig_size : 0.0,
+               e->crc32, e->name);
     }
-    free(entries);
-    buf_free(&fbuf);
+    arj_close(&r);
     return true;
 }
 
 bool arj_arc_list(const char *archive_path, kram_arc_listing_t *out) {
     memset(out, 0, sizeof(*out));
-    kram_buf_t fbuf;
-    buf_init(&fbuf);
-    if (!kram_read_file(archive_path, &fbuf)) return false;
-    arj_entry_t *entries = NULL;
-    size_t count = 0;
-    if (!arj_parse_archive(fbuf.data, fbuf.len, &entries, &count)) { buf_free(&fbuf); return false; }
-
+    arj_reader_t r;
+    if (!arj_open(&r, archive_path)) return false;
+    if (r.count) {
+        out->entries = calloc(r.count, sizeof(*out->entries));
+        if (!out->entries) { arj_close(&r); return false; }
+    }
     out->fmt = ARC_FMT_ARJ;
     snprintf(out->format_detail, sizeof(out->format_detail), "ARJ");
-    out->archive_bytes = fbuf.len;
-    out->n_entries = count;
-    if (count > 0) {
-        out->entries = (kram_list_entry_t *)calloc(count, sizeof(kram_list_entry_t));
-        for (size_t i = 0; i < count; i++) {
-            out->entries[i].path = entries[i].name; /* transfer ownership */
-            out->entries[i].raw_size = entries[i].orig_size;
-            out->entries[i].packed_size = entries[i].comp_size;
-            out->entries[i].checksum = entries[i].crc32;
-            out->entries[i].is_dir = (entries[i].file_type == 3);
-            if (entries[i].method == 0) snprintf(out->entries[i].method, sizeof(out->entries[i].method), "Store");
-            else if (entries[i].method <= 3) snprintf(out->entries[i].method, sizeof(out->entries[i].method), "M%u-Huff", entries[i].method);
-            else if (entries[i].method == 4) snprintf(out->entries[i].method, sizeof(out->entries[i].method), "M4-Fast");
-            else snprintf(out->entries[i].method, sizeof(out->entries[i].method), "M%u", entries[i].method);
-            if (!out->entries[i].is_dir) out->total_raw_bytes += entries[i].orig_size;
-        }
+    out->archive_bytes = r.input.len;
+    out->n_entries = r.count;
+    for (size_t i = 0; i < r.count; i++) {
+        arj_entry_t *e = &r.entries[i];
+        kram_list_entry_t *item = &out->entries[i];
+        item->path = e->name;
+        e->name = NULL; /* transfer ownership */
+        item->raw_size = e->orig_size;
+        item->packed_size = e->comp_size;
+        item->checksum = e->crc32;
+        item->is_dir = e->file_type == 3;
+        arj_method_name(e->method, item->method, sizeof(item->method));
+        if (!item->is_dir) out->total_raw_bytes += e->orig_size;
     }
-    free(entries);
-    buf_free(&fbuf);
+    arj_close(&r);
     return true;
 }
 
 bool arj_arc_extract_one(const char *archive_path, const char *entry_path, kram_buf_t *out) {
     buf_init(out);
-    kram_buf_t fbuf;
-    buf_init(&fbuf);
-    if (!kram_read_file(archive_path, &fbuf)) return false;
-    arj_entry_t *entries = NULL;
-    size_t count = 0;
-    if (!arj_parse_archive(fbuf.data, fbuf.len, &entries, &count)) { buf_free(&fbuf); return false; }
-
+    arj_reader_t r;
+    if (!arj_open(&r, archive_path)) return false;
     bool ok = false;
-    for (size_t i = 0; i < count; i++) {
-        const arj_entry_t *e = &entries[i];
-        if (e->file_type != 3 && _stricmp(e->name, entry_path) == 0 && !(e->flags & ARJ_GARBLED_FLAG)) {
-            const uint8_t *src = fbuf.data + e->data_offset;
-            if (e->orig_size > 256u * 1024 * 1024) break;
-            buf_reserve(out, e->orig_size);
-            if (e->method == 0 && e->comp_size == e->orig_size) {
-                if (e->orig_size > 0) buf_append(out, src, e->orig_size);
-                ok = true;
-            } else if (e->method >= 1 && e->method <= 3) {
-                ok = arj_decompress_m13(src, e->comp_size, e->orig_size, out);
-            } else if (e->method == 4) {
-                ok = arj_decompress_m4(src, e->comp_size, e->orig_size, out);
-            }
-            if (ok && kram_crc32(out->data, out->len) != e->crc32) ok = false;
-            break;
-        }
+    for (size_t i = 0; i < r.count; i++) {
+        const arj_entry_t *e = &r.entries[i];
+        if (e->file_type == 3 || (e->flags & ARJ_GARBLED_FLAG) || _stricmp(e->name, entry_path)) continue;
+        if (e->orig_size <= 256u * 1024 * 1024) ok = arj_read_entry(&r.input, e, NULL, out);
+        break;
     }
-    for (size_t i = 0; i < count; i++) free(entries[i].name);
-    free(entries);
-    buf_free(&fbuf);
+    arj_close(&r);
     if (!ok) buf_free(out);
     return ok;
 }

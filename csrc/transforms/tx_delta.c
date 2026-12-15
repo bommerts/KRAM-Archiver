@@ -6,51 +6,40 @@
  * matching lines in an earlier file with the same basename.
  * ============================================================================ */
 
+/* The transform and its base are bounded by the format's 512 MiB limit. */
 typedef struct {
-    size_t off;
-    size_t len;
+    uint32_t off, len;
     uint64_t hash;
 } line_span_t;
 
-static uint64_t fnv1a_line(const uint8_t *p, size_t n) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < n; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h ? h : 1;
-}
-
-static size_t split_lines(const uint8_t *data, size_t len, line_span_t **out) {
-    size_t cap = 64, n = 0;
-    line_span_t *arr = (line_span_t *)malloc(cap * sizeof(line_span_t));
-    size_t pos = 0;
-    while (pos < len) {
-        size_t start = pos;
-        while (pos < len && data[pos] != '\n') pos++;
-        if (pos < len) pos++; /* include '\n' */
-        if (n == cap) {
-            cap *= 2;
-            arr = (line_span_t *)realloc(arr, cap * sizeof(line_span_t));
-        }
-        arr[n].off = start;
-        arr[n].len = pos - start;
-        arr[n].hash = fnv1a_line(data + start, pos - start);
-        n++;
-    }
-    *out = arr;
+static uint32_t count_breaks(const uint8_t *data, size_t len) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < len; i++) n += data[i] == '\n';
     return n;
 }
 
-typedef struct {
-    uint64_t hash;
-    uint32_t line_idx; /* first occurrence */
-    int32_t next;      /* chain in bucket array */
-} line_ht_node_t;
+static size_t split_lines(const uint8_t *data, size_t len, line_span_t **out) {
+    size_t count = count_breaks(data, len) + (data[len - 1] != '\n');
+    line_span_t *lines = malloc(count * sizeof(*lines));
+    if (!lines) return 0;
+    size_t pos = 0, n = 0;
+    while (pos < len) {
+        size_t start = pos;
+        uint64_t hash = 14695981039346656037ULL;
+        uint8_t c;
+        do {
+            c = data[pos++];
+            hash = (hash ^ c) * 1099511628211ULL;
+        } while (c != '\n' && pos < len);
+        lines[n++] = (line_span_t){ (uint32_t)start, (uint32_t)(pos - start), hash ? hash : 1 };
+    }
+    *out = lines;
+    return n;
+}
 
 bool tx_delta_forward(uint32_t base_file_idx, const uint8_t *base, size_t blen,
                       const uint8_t *target, size_t tlen, kram_tx_out_t *out) {
-    if (blen < 64 || tlen < 64) return false;
+    if (blen < 64 || tlen < 64 || blen > INT32_MAX || tlen > INT32_MAX) return false;
     /* Only apply to text-like files */
     size_t check = tlen < 1024 ? tlen : 1024;
     for (size_t i = 0; i < check; i++) {
@@ -65,16 +54,18 @@ bool tx_delta_forward(uint32_t base_file_idx, const uint8_t *base, size_t blen,
     /* Build hash index of base lines */
     size_t hcap = 16;
     while (hcap < nb * 2) hcap <<= 1;
-    int32_t *heads = (int32_t *)malloc(hcap * sizeof(int32_t));
+    int32_t *heads = malloc(hcap * sizeof(*heads));
+    int32_t *next = malloc(nb * sizeof(*next));
+    if (!heads || !next) {
+        free(heads); free(next); free(bl); free(tl);
+        return false;
+    }
     memset(heads, -1, hcap * sizeof(int32_t));
-    line_ht_node_t *nodes = (line_ht_node_t *)malloc(nb * sizeof(line_ht_node_t));
     size_t hmask = hcap - 1;
     for (size_t i = nb; i > 0; i--) {
         size_t idx = i - 1;
         size_t b = (size_t)(bl[idx].hash & hmask);
-        nodes[idx].hash = bl[idx].hash;
-        nodes[idx].line_idx = (uint32_t)idx;
-        nodes[idx].next = heads[b];
+        next[idx] = heads[b];
         heads[b] = (int32_t)idx;
     }
 
@@ -107,8 +98,8 @@ bool tx_delta_forward(uint32_t base_file_idx, const uint8_t *base, size_t blen,
         } else {
             size_t b = (size_t)(tl[ti].hash & hmask);
             int probes = 0;
-            for (int32_t cur = heads[b]; cur >= 0 && probes < 16; cur = nodes[cur].next) {
-                uint32_t bi = nodes[cur].line_idx;
+            for (int32_t cur = heads[b]; cur >= 0 && probes < 16; cur = next[cur]) {
+                uint32_t bi = (uint32_t)cur;
                 if (bl[bi].hash == tl[ti].hash && bl[bi].len == tl[ti].len &&
                     memcmp(base + bl[bi].off, target + tl[ti].off, tl[ti].len) == 0) {
                     probes++;
@@ -132,7 +123,8 @@ bool tx_delta_forward(uint32_t base_file_idx, const uint8_t *base, size_t blen,
             buf_push(&ops, 0);
             buf_write_ivarint(&ops, best_b - (int64_t)cursor_b);
             buf_write_uvarint(&ops, best_run);
-            for (size_t k = 0; k < best_run; k++) matched_bytes += tl[ti + k].len;
+            const line_span_t *last = &tl[ti + best_run - 1];
+            matched_bytes += last->off + last->len - tl[ti].off;
             cursor_b = (size_t)best_b + best_run;
             ti += best_run;
         } else {
@@ -143,8 +135,8 @@ bool tx_delta_forward(uint32_t base_file_idx, const uint8_t *base, size_t blen,
             while (ti < nt) {
                 size_t b = (size_t)(tl[ti].hash & hmask);
                 bool found = false;
-                for (int32_t cur = heads[b]; cur >= 0; cur = nodes[cur].next) {
-                    uint32_t bi = nodes[cur].line_idx;
+                for (int32_t cur = heads[b]; cur >= 0; cur = next[cur]) {
+                    uint32_t bi = (uint32_t)cur;
                     if (bl[bi].hash == tl[ti].hash && bl[bi].len == tl[ti].len &&
                         memcmp(base + bl[bi].off, target + tl[ti].off, tl[ti].len) == 0) {
                         found = true;
@@ -163,7 +155,7 @@ bool tx_delta_forward(uint32_t base_file_idx, const uint8_t *base, size_t blen,
     }
 
     free(heads);
-    free(nodes);
+    free(next);
     free(bl);
     free(tl);
 
@@ -188,15 +180,43 @@ bool tx_delta_base_idx(const uint8_t *meta, size_t mlen, uint32_t *out_idx) {
     return true;
 }
 
+/* Decoding only needs boundaries of copied runs. A cumulative count every
+ * 128 bytes caps the index at 1/32 of the base even for all-blank lines. */
+#define LINE_STRIDE 128u
+
+static size_t line_offset(const uint8_t *base, size_t len, const uint32_t *counts,
+                          size_t blocks, size_t line) {
+    if (!line) return 0;
+    size_t lo = 0, hi = blocks;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (counts[mid] < line) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == blocks) return len; /* Last line lacks a trailing newline. */
+    if (lo) line -= counts[lo-1];
+    size_t pos = lo * LINE_STRIDE;
+    while (line && pos < len) if (base[pos++] == '\n') line--;
+    return pos;
+}
+
 bool tx_delta_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams, size_t ns,
                       const uint8_t *base, size_t blen, kram_buf_t *out) {
-    if (ns != 2 || mlen < 4) return false;
+    if (ns != 2 || mlen < 4 || blen > 512u * 1024 * 1024) return false;
     size_t mpos = 4;
     uint64_t expected_len = 0;
     if (!buf_read_uvarint(meta, mlen, &mpos, &expected_len) || expected_len > 512u * 1024 * 1024) return false;
 
-    line_span_t *bl = NULL;
-    size_t nb = split_lines(base, blen, &bl);
+    size_t blocks = (blen + LINE_STRIDE - 1) / LINE_STRIDE;
+    uint32_t *counts = blocks ? malloc(blocks * sizeof(*counts)) : NULL;
+    if (blocks && !counts) return false;
+    uint32_t nb = 0;
+    for (size_t i = 0; i < blocks; i++) {
+        size_t offset = i * LINE_STRIDE, left = blen - offset;
+        nb += count_breaks(base + offset, left < LINE_STRIDE ? left : LINE_STRIDE);
+        counts[i] = nb;
+    }
+    if (blen && base[blen-1] != '\n') nb++;
 
     const uint8_t *ops = streams[0].data;
     size_t ops_len = streams[0].len;
@@ -213,37 +233,29 @@ bool tx_delta_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *stream
             int64_t delta = 0;
             uint64_t run = 0;
             if (!buf_read_ivarint(ops, ops_len, &opos, &delta) ||
-                !buf_read_uvarint(ops, ops_len, &opos, &run)) {
-                free(bl);
-                return false;
-            }
-            if (delta < -cursor_b || delta > (int64_t)nb - cursor_b) { free(bl); return false; }
+                !buf_read_uvarint(ops, ops_len, &opos, &run) ||
+                delta < -cursor_b || delta > (int64_t)nb - cursor_b) goto fail;
             int64_t start_b = cursor_b + delta;
-            if (run > nb - (size_t)start_b) {
-                free(bl);
-                return false;
-            }
-            for (size_t k = 0; k < (size_t)run; k++) {
-                line_span_t s = bl[(size_t)start_b + k];
-                if (s.len > expected_len - out->len) { free(bl); return false; }
-                buf_append(out, base + s.off, s.len);
-            }
+            if (run > nb - (size_t)start_b) goto fail;
             cursor_b = start_b + (int64_t)run;
+            size_t from = line_offset(base, blen, counts, blocks, (size_t)start_b);
+            size_t to = line_offset(base, blen, counts, blocks, (size_t)cursor_b);
+            if (to - from > expected_len - out->len) goto fail;
+            if (to > from) buf_append(out, base + from, to - from);
         } else if (op == 1) {
             uint64_t lbytes = 0;
             if (!buf_read_uvarint(ops, ops_len, &opos, &lbytes) || lbytes > lits_len - lpos ||
-                lbytes > expected_len - out->len) {
-                free(bl);
-                return false;
-            }
-            buf_append(out, lits + lpos, (size_t)lbytes);
+                lbytes > expected_len - out->len) goto fail;
+            if (lbytes) buf_append(out, lits + lpos, (size_t)lbytes);
             lpos += (size_t)lbytes;
         } else {
-            free(bl);
-            return false;
+            goto fail;
         }
     }
 
-    free(bl);
+    free(counts);
     return (out->len == (size_t)expected_len && lpos == lits_len);
+fail:
+    free(counts);
+    return false;
 }

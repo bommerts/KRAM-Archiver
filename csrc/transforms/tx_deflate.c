@@ -48,15 +48,28 @@ static bool raw_inflate(const uint8_t *comp, size_t comp_len, kram_buf_t *out_pl
     return true;
 }
 
-static bool raw_deflate_with(const uint8_t *plain, size_t plain_len, int level, int mem_level, int strategy, kram_buf_t *out_comp) {
+typedef struct {
+    int level;
+    int mem_level;
+    int strategy;
+} deflate_recipe_t;
+
+/* During matching, compare the emitted bytes directly to the original stream.
+ * During reconstruction, append them to the caller's container instead. */
+static bool raw_deflate_with(const uint8_t *plain, size_t plain_len, const deflate_recipe_t *recipe,
+                             kram_buf_t *out_comp, const uint8_t *expected, size_t expected_len) {
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs, level, Z_DEFLATED, -15, mem_level, strategy) != Z_OK) return false;
+    if (deflateInit2(&zs, recipe->level, Z_DEFLATED, -15, recipe->mem_level, recipe->strategy) != Z_OK)
+        return false;
 
     zs.next_in = (Bytef *)plain;
-    size_t in_off = 0;
+    size_t in_off = 0, matched = 0;
 
     uint8_t tmp[65536];
+    /* Small output slices expose mismatches early without forcing a flush.
+     * Level 0 sizes its stored blocks from avail_out, so keep its original size. */
+    const uInt slice = (expected && recipe->level != 0) ? 4096u : (uInt)sizeof(tmp);
     int ret = Z_OK;
     while (ret != Z_STREAM_END) {
         if (zs.avail_in == 0 && in_off < plain_len) {
@@ -67,25 +80,27 @@ static bool raw_deflate_with(const uint8_t *plain, size_t plain_len, int level, 
             in_off += chunk;
         }
         zs.next_out = tmp;
-        zs.avail_out = sizeof(tmp);
+        zs.avail_out = slice;
         int flush = (in_off >= plain_len) ? Z_FINISH : Z_NO_FLUSH;
         ret = deflate(&zs, flush);
         if (ret != Z_OK && ret != Z_STREAM_END) {
             deflateEnd(&zs);
             return false;
         }
-        size_t have = sizeof(tmp) - zs.avail_out;
-        if (have > 0) buf_append(out_comp, tmp, have);
+        size_t have = slice - zs.avail_out;
+        if (expected) {
+            if (have > expected_len - matched || memcmp(tmp, expected + matched, have) != 0) {
+                deflateEnd(&zs);
+                return false;
+            }
+            matched += have;
+        } else if (have) {
+            buf_append(out_comp, tmp, have);
+        }
     }
     deflateEnd(&zs);
-    return true;
+    return !expected || matched == expected_len;
 }
-
-typedef struct {
-    int level;
-    int mem_level;
-    int strategy;
-} deflate_recipe_t;
 
 static const deflate_recipe_t k_recipes[] = {
     { 6, 8, Z_DEFAULT_STRATEGY },
@@ -106,6 +121,31 @@ static const deflate_recipe_t k_recipes[] = {
     { 0, 8, Z_DEFAULT_STRATEGY },
 };
 
+/* A DEFLATE block can cover megabytes before zlib emits its first byte.
+ * At fixed output positions, inflateMark reports how many bytes of the
+ * current match have been copied. Different positions rule out identical
+ * streams even when the Huffman codes for a short prefix are different. */
+enum { PROBE_STEP = 64, PROBE_COUNT = 16, PROBE_BYTES = 2048 };
+
+static bool match_positions(const uint8_t *src, size_t len, uint16_t *positions) {
+    z_stream zs = {0};
+    if (!len || len > UINT32_MAX || !(src[0] & 6) || inflateInit2(&zs, -15) != Z_OK) return false;
+    zs.next_in = (Bytef *)src;
+    zs.avail_in = (uInt)len;
+    uint8_t scratch[PROBE_STEP];
+    int i = 0;
+    for (; i < PROBE_COUNT; i++) {
+        zs.next_out = scratch;
+        zs.avail_out = sizeof(scratch);
+        if (inflate(&zs, Z_NO_FLUSH) != Z_OK || zs.avail_out) break;
+        long mark = inflateMark(&zs);
+        if (mark < 0) break; /* Stored block or no current symbol. */
+        positions[i] = (uint16_t)mark;
+    }
+    inflateEnd(&zs);
+    return i == PROBE_COUNT;
+}
+
 bool deflate_try_unwrap(const uint8_t *comp, size_t comp_len, kram_buf_t *out_plain, kram_buf_t *out_corr) {
     if (comp_len == 0) return false;
     kram_buf_t plain;
@@ -116,34 +156,39 @@ bool deflate_try_unwrap(const uint8_t *comp, size_t comp_len, kram_buf_t *out_pl
         return false;
     }
 
-    kram_buf_t test;
-    buf_init_cap(&test, comp_len + 64);
+    /* Compare the first KiB using a further KiB of lookahead. This leaves
+     * even the longest possible match (258 bytes) clear of the trial end.
+     * Unavailable positions fall back to the full comparison. */
+    uint16_t original[PROBE_COUNT], trial[PROBE_COUNT];
+    bool probe = plain.len >= 65536 && match_positions(comp, comp_len, original);
+    kram_buf_t prefix = {0};
     size_t n_rec = sizeof(k_recipes) / sizeof(k_recipes[0]);
     for (size_t i = 0; i < n_rec; i++) {
-        test.len = 0;
-        if (raw_deflate_with(plain.data, plain.len, k_recipes[i].level, k_recipes[i].mem_level, k_recipes[i].strategy, &test)) {
-            if (test.len == comp_len && memcmp(test.data, comp, comp_len) == 0) {
-                /* 100% BIT-EXACT 3-BYTE RECIPE (0 bytes of correction!) */
-                buf_push(out_corr, 1); /* tag 1 = exact zlib recipe */
-                buf_push(out_corr, (uint8_t)k_recipes[i].level);
-                buf_push(out_corr, (uint8_t)((k_recipes[i].mem_level << 4) | (k_recipes[i].strategy & 0x0F)));
-                *out_plain = plain;
-                buf_free(&test);
-                return true;
-            }
+        const deflate_recipe_t *r = &k_recipes[i];
+        if (probe) {
+            if (!r->level) continue; /* Level zero emits only stored blocks. */
+            prefix.len = 0;
+            if (raw_deflate_with(plain.data, PROBE_BYTES, r, &prefix, NULL, 0) &&
+                match_positions(prefix.data, prefix.len, trial) &&
+                memcmp(original, trial, sizeof(original))) continue;
         }
+        if (!raw_deflate_with(plain.data, plain.len, r, NULL, comp, comp_len)) continue;
+        buf_free(&prefix);
+        buf_push(out_corr, 1); /* tag 1 = exact zlib recipe */
+        buf_push(out_corr, (uint8_t)r->level);
+        buf_push(out_corr, (uint8_t)((r->mem_level << 4) | (r->strategy & 0x0F)));
+        *out_plain = plain;
+        return true;
     }
-    buf_free(&test);
+    buf_free(&prefix);
     buf_free(&plain);
     return false;
 }
 
 bool deflate_recreate(const uint8_t *plain, size_t plain_len, const uint8_t *corr, size_t corr_len, kram_buf_t *out_comp) {
     if (corr_len != 3 || corr[0] != 1) return false;
-    int level = (int)corr[1];
-    int mem_level = (int)((corr[2] >> 4) & 0x0F);
-    int strategy = (int)(corr[2] & 0x0F);
-    return raw_deflate_with(plain, plain_len, level, mem_level, strategy, out_comp);
+    deflate_recipe_t recipe = { corr[1], corr[2] >> 4, corr[2] & 0x0F };
+    return raw_deflate_with(plain, plain_len, &recipe, out_comp, NULL, 0);
 }
 
 /* ============================================================================
@@ -267,7 +312,7 @@ bool tx_zip_forward(const uint8_t *data, size_t len, int depth, kram_tx_out_t *o
 
         /* Recursively transform the inner file (e.g. XML inside DOCX/XLSX!) */
         kram_tx_out_t child;
-        tx_forward(spans[i].name, spans[i].plain.data, spans[i].plain.len, depth + 1, &child);
+        tx_forward(spans[i].name, &spans[i].plain, depth + 1, false, &child);
         tx_out_add_child(out, &child);
 
         cursor = spans[i].comp_off + spans[i].comp_len;
@@ -378,9 +423,8 @@ bool tx_gzip_forward(const char *path, const uint8_t *data, size_t len, int dept
     tx_out_add_stream(out, SCLASS_PREFLATE_CORR, &corr);
 
     kram_tx_out_t child;
-    tx_forward(inner_name, plain.data, plain.len, depth + 1, &child);
+    tx_forward(inner_name, &plain, depth + 1, false, &child);
     tx_out_add_child(out, &child);
-    buf_free(&plain);
     return true;
 }
 

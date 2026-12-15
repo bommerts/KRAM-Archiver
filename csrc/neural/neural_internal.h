@@ -36,7 +36,7 @@ bool bpe_encode(const kram_bpe_t *bpe, const uint8_t *data, size_t len, uint32_t
 bool bpe_decode(const kram_bpe_t *bpe, const uint32_t *ids, size_t n, kram_buf_t *out);
 
 /* ============================================================================
- * Pure C Qwen2.5 Config + Memory-Mapped Safetensors Loader (Single & Sharded)
+ * Pure C Qwen2.5 Config + Streaming Safetensors Loader (Single & Sharded)
  * ============================================================================ */
 typedef struct {
     int hidden_size;
@@ -54,26 +54,15 @@ typedef struct {
 
 typedef struct {
     char *name;
-    int shard_idx;
-    uint64_t data_off;
+    FILE *file;
+    int64_t data_off; /* Absolute byte position in this shard. */
     uint64_t nbytes;
-    int ndim;
-    int64_t shape[4];
-    char dtype[8]; /* "BF16", "F16", "F32" */
 } st_tensor_t;
-
-typedef struct {
-    void *hfile;
-    void *hmap;
-    const uint8_t *base;
-    uint64_t file_size;
-    uint64_t data_base_off;
-} st_shard_t;
 
 typedef struct {
     qwen_cfg_t cfg;
     char snapshot_dir[512];
-    st_shard_t *shards;
+    FILE **shards;
     int n_shards;
     st_tensor_t *tensors;
     size_t n_tensors;
@@ -82,6 +71,6 @@ typedef struct {
 bool qwen_resolve_snapshot(const char *model_spec, char out_dir[512]);
 bool qwen_weights_open(const char *snapshot_dir, qwen_weights_t *w);
 void qwen_weights_close(qwen_weights_t *w);
-const uint8_t *qwen_tensor_ptr(const qwen_weights_t *w, const char *name, uint64_t *out_nbytes, int64_t out_shape[4]);
+const st_tensor_t *qwen_tensor(const qwen_weights_t *w, const char *name);
 
 #endif /* KRAM_NEURAL_INTERNAL_H */

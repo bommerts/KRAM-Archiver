@@ -56,12 +56,36 @@ try {
         [IO.File]::WriteAllBytes($short, $data[0..($data.Length-2)])
         $null = Invoke-KramTest @('verify', $short) 1
     }
+    # A flat 256 x 256 grayscale JPEG. Change only the DC code counts.
+    # A damaged table must bypass the transform and preserve the input.
+    $jpegHead = @(255,216,255,219,0,67,0) + (@(1) * 64) +
+                @(255,192,0,11,8,1,0,1,0,1,1,17,0,255,196,0,40,0)
+    $jpegTail = (@(0) * 13) + @(0,1,2,16,1) + (@(0) * 16) +
+                @(255,218,0,8,1,1,0,0,63,0) + (@(0) * 256) + @(255,217)
+    foreach ($name in 'valid','damaged') {
+        $counts = if ($name -eq 'valid') { @(1,0,2) } else { @(2,0,1) }
+        [IO.File]::WriteAllBytes("$root/$name.jpg", $jpegHead + $counts + $jpegTail)
+        Invoke-KramTest @('pack', "$root/$name.jpg", "$root/$name.krm", '--mode', 'fast')
+        $info = Invoke-KramTest @('info', "$root/$name.krm")
+        if (($info -match 'JpegCoded') -ne ($name -eq 'valid')) { throw "Unexpected JPEG transform for $name" }
+        Invoke-KramTest @('unpack', "$root/$name.krm", "$root/$name")
+        Assert-SameFile "$root/$name.jpg" "$root/$name/$name.jpg"
+    }
+
     # A RAR4 signature, valid main header and end header, then the same archive without its end.
     $rar4 = [Convert]::FromBase64String("UmFyIRoHAM+QcwAADQAAAAAAAAAEsHsAAAcA")
     [IO.File]::WriteAllBytes("$root/v4.rar", $rar4)
     $null = Invoke-KramTest @('verify', "$root/v4.rar")
     [IO.File]::WriteAllBytes("$root/v4.rar", $rar4[0..($rar4.Length-8)])
     $null = Invoke-KramTest @('verify', "$root/v4.rar") 1
+
+    # RAR4, two compressed blocks. The second table swaps the code lengths
+    # for A and B using deltas from the first table. Both blocks spell ABBA.
+    $tables = [Convert]::FromBase64String('UmFyIRoHAM+QcwAADQAAAAAAAAAAQHQAgCkALgAAAAgAAAACo5mg5wBgj1wdMwkAIAAAAHRhYmxlLnR4dAiMAAAAAAAAwAz7Zn/9ROfXr14RePU4SIwAAAAAAADADPtm//1Bz4deHCBx8WAEsHsAAAcA')
+    [IO.File]::WriteAllBytes("$root/tables.rar", $tables)
+    Invoke-KramTest @('verify', "$root/tables.rar")
+    Invoke-KramTest @('unpack', "$root/tables.rar", "$root/tables")
+    if ([IO.File]::ReadAllText("$root/tables/table.txt") -cne 'ABBAABBA') { throw 'Bad RAR4 table reuse' }
 
     $savedTmp = $env:TMP
     $savedTmpDir = $env:TMPDIR
@@ -100,12 +124,152 @@ try {
     [IO.File]::WriteAllBytes($bad, $head + $manifest + @(42))
     $null = Invoke-KramTest @('info', $bad) 1
 
+    # Legacy CPU1 metadata protects a 16-byte neural payload and points to
+    # the stored recovery bytes. It should work without a GPU or model.
+    $legacy = [Convert]::FromBase64String('S1JBTQIAAHQAAAADAAMFAAEAAAAFBRUALUNQVTEAEAAAAAAAAADMKMpgyI3H1lz7byN1P9l9pwdjtPPxnZBQ0AyLySNQKQEAAAAFAQlGSVJTVC50eHQFfuRrFk6VMDo4H4vNNyixszGFYSmxmUwRzbuC5uf6OjUAAAEABQEAAEtSTjYtVEVTVDAwMDAwMDBGaXJzdA==')
+    [IO.File]::WriteAllBytes("$root/legacy.krm", $legacy)
+    Invoke-KramTest @('unpack', "$root/legacy.krm", "$root/legacy")
+    if ([IO.File]::ReadAllText("$root/legacy/FIRST.txt") -cne 'First') { throw 'Bad CPU1 recovery' }
+    $legacy[-21] = $legacy[-21] -bxor 1
+    [IO.File]::WriteAllBytes("$root/legacy.krm", $legacy)
+    $null = Invoke-KramTest @('verify', "$root/legacy.krm") 1
+
+    # Two valid entries name the same destination. They must never race.
+    $duplicate = [Convert]::FromBase64String('S1JBTQIAAH4AAAADAAALAAEAAAAACwsAAAIAAAAFAAAFBgIJRklSU1QudHh0BX7kaxZOlTA6OB+LzTcosbMxhWEpsZlMEc27gubn+jo1AAABAAUBAAAJRklSU1QudHh0BnR02EpjDqpAIY7ErTmjh6CIHPRpMqh1FCJ/wWjp1J2FAAABAAYBAgBGaXJzdFNlY29uZA==')
+    [IO.File]::WriteAllBytes("$root/duplicate.krm", $duplicate)
+    $null = Invoke-KramTest @('unpack', "$root/duplicate.krm", "$root/duplicate") 1
+    if ([IO.File]::ReadAllText("$root/duplicate/FIRST.txt") -cne 'First') { throw 'Wrong entry won' }
+
+    # Exercise matching and early rejection of DEFLATE streams. A sync flush
+    # changes the stream layout without changing any of its decompressed bytes.
+    $variants = "$root/variants"
+    $lines = (1..4096 | ForEach-Object { "Text for compression test line $_." }) -join [char]10
+    $plain = [Text.Encoding]::UTF8.GetBytes($lines)
+    foreach ($name in 'normal','flushed') {
+        New-Item -ItemType Directory -Path "$variants/$name" | Out-Null
+        $fs = [IO.File]::Create("$variants/$name.gz")
+        try {
+            $gz = [IO.Compression.GZipStream]::new($fs, [IO.Compression.CompressionLevel]::Optimal)
+            try {
+                $gz.Write($plain, 0, 32768)
+                if ($name -eq 'flushed') { $gz.Flush() }
+                $gz.Write($plain, 32768, $plain.Length - 32768)
+            } finally { $gz.Dispose() }
+        } finally { $fs.Dispose() }
+        # Matching basenames in different folders use a common delta base.
+        $text = "$name" + ([string][char]10 * 257) + $lines
+        if ($name -eq 'normal') { $text += [char]10 + 'Text for compression test line 1.' + [char]10 }
+        [IO.File]::WriteAllText("$variants/$name/report.txt", $text)
+    }
+    # A Fast ZIP made with the same zlib must still have an exact recipe.
+    # This exercises the early comparison on a stream larger than 64 KiB.
+    Invoke-KramTest @('pack', "$variants/normal/report.txt", "$root/embedded.zip", '--mode', 'fast')
+    Invoke-KramTest @('pack', "$root/embedded.zip", "$root/embedded.krm", '--mode', 'fast')
+    if ((Invoke-KramTest @('info', "$root/embedded.krm")) -notmatch 'PreflateCorr') {
+        throw 'Skipped a matching DEFLATE recipe'
+    }
+    Invoke-KramTest @('unpack', "$root/embedded.krm", "$root/embedded-out")
+    Assert-SameFile "$root/embedded.zip" "$root/embedded-out/embedded.zip"
+
+    [IO.File]::WriteAllText("$variants/middle.txt", 'x' * (2MB + 1))
+    if ($Large) {
+        # Keep the delta base live across two input batches. Also exercise
+        # reuse of the 1,024 slots in the ordered archive writers.
+        foreach ($i in 1..1024) { [IO.File]::WriteAllText("$variants/m-$i.txt", "entry $i") }
+        foreach ($ext in 'zip','arj','rar') {
+            Invoke-KramTest @('pack', $variants, "$root/queue.$ext", '--mode', 'fast')
+            Invoke-KramTest @('unpack', "$root/queue.$ext", "$root/queue-$ext")
+            foreach ($i in 1..1024) {
+                if ([IO.File]::ReadAllText("$root/queue-$ext/m-$i.txt") -ne "entry $i") {
+                    throw "Reused the wrong slot for $ext entry $i"
+                }
+            }
+        }
+    }
+    Invoke-KramTest @('pack', $variants, "$root/variants.krm", '--mode', 'fast')
+    if ((Invoke-KramTest @('info', "$root/variants.krm")) -notmatch 'ColumnSmallIds') {
+        throw 'Expected line references between the two report files'
+    }
+    Invoke-KramTest @('verify', "$root/variants.krm")
+    Invoke-KramTest @('unpack', "$root/variants.krm", "$root/variant-out")
+    foreach ($name in 'normal','flushed') {
+        Assert-SameFile "$variants/$name.gz" "$root/variant-out/$name.gz"
+        Assert-SameFile "$variants/$name/report.txt" "$root/variant-out/$name/report.txt"
+    }
+    Assert-SameFile "$variants/middle.txt" "$root/variant-out/middle.txt"
+
+    # Exercise shared dictionary IDs, signed values, byte planes, varying
+    # strings, empty cells, CRLF and an unterminated final row.
+    $rows = foreach ($i in 1..2048) {
+        $ip = "10.0.$($i -shr 8).$($i % 256)"
+        $hex = $i.ToString('X8')
+        "$($i % 13),$($i - 1500),$i.25ms,$ip,$hex,word-$i,,fixed"
+    }
+    $table = 'group,offset,time,ip,hex,label,empty,constant' + "`r`n" + ($rows -join "`r`n")
+    [IO.File]::WriteAllText("$root/rows.csv", $table)
+    Invoke-KramTest @('pack', "$root/rows.csv", "$root/rows.krm", '--mode', 'balanced')
+    if ((Invoke-KramTest @('info', "$root/rows.krm")) -notmatch 'ColumnNumeric') {
+        throw 'Expected column compression'
+    }
+    Invoke-KramTest @('unpack', "$root/rows.krm", "$root/rows")
+    Assert-SameFile "$root/rows.csv" "$root/rows/rows.csv"
+
+    # Every region looks random in isolation. The last 512 KiB repeat
+    # earlier bytes at an unaligned offset and must still compress.
+    $noise = [byte[]]::new(2MB)
+    [Random]::new(4231).NextBytes($noise)
+    [Buffer]::BlockCopy($noise, 73, $noise, $noise.Length - 512KB, 512KB)
+    [IO.File]::WriteAllBytes("$root/repeated.bin", $noise)
+    foreach ($mode in 'balanced','max') {
+        $archive = "$root/repeated-$mode.krm"
+        Invoke-KramTest @('pack', "$root/repeated.bin", $archive, '--mode', $mode)
+        if ((Get-Item $archive).Length -gt ($noise.Length - 400KB)) {
+            throw "Missed long-distance repetition in $mode"
+        }
+        Invoke-KramTest @('unpack', $archive, "$root/repeated-$mode")
+        Assert-SameFile "$root/repeated.bin" "$root/repeated-$mode/repeated.bin"
+    }
+
+    if ($Large) {
+        # Each RAR search depth wraps its table many times on this input.
+        foreach ($mode in 'fast','balanced','max') {
+            $archive = "$root/positions-$mode.rar"
+            Invoke-KramTest @('pack', "$root/repeated.bin", $archive, '--mode', $mode)
+            Invoke-KramTest @('unpack', $archive, "$root/positions-$mode")
+            Assert-SameFile "$root/repeated.bin" "$root/positions-$mode/repeated.bin"
+        }
+        # Mix a stored bucket with a large single-column text stream. The
+        # completed binary output can be staged while the last encoder runs.
+        $staged = "$root/staged"
+        New-Item -ItemType Directory -Path $staged | Out-Null
+        $noise = [byte[]]::new(4MB + 57)
+        [Random]::new(17).NextBytes($noise)
+        [IO.File]::WriteAllBytes("$staged/data.bin", $noise)
+        $column = [Text.StringBuilder]::new(9MB)
+        $padding = 'a' * 1000
+        foreach ($i in 1..9000) {
+            [void]$column.Append($i.ToString('D6')).Append($padding).Append([char]10)
+        }
+        [IO.File]::WriteAllText("$staged/values.csv", $column.ToString())
+        Invoke-KramTest @('pack', $staged, "$root/staged.krm", '--mode', 'balanced')
+        Invoke-KramTest @('unpack', "$root/staged.krm", "$root/staged-out")
+        Assert-SameFile "$staged/data.bin" "$root/staged-out/data.bin"
+        Assert-SameFile "$staged/values.csv" "$root/staged-out/values.csv"
+    }
+
     $many = "$root/many"
     New-Item -ItemType Directory -Path $many | Out-Null
     foreach ($i in 1..300) { [IO.File]::WriteAllText("$many/$i.txt", "item $i") }
     Invoke-KramTest @('pack', $many, "$root/many.krm", '--mode', 'fast')
     Invoke-KramTest @('unpack', "$root/many.krm", "$root/restored")
     if (@(Get-ChildItem "$root/restored" -File).Count -ne 300) { throw 'Missing files' }
+    foreach ($i in 1..300) {
+        if ([IO.File]::ReadAllText("$root/restored/$i.txt") -ne "item $i") { throw "Bad entry $i" }
+    }
+    $tiny = Invoke-KramTest @('pack', "$many/1.txt", "$root/tiny.krm", '--mode', 'neural')
+    if ($tiny -match '\[KRAM (CUDA|Neural)') { throw 'Ineligible input started the GPU' }
+    Invoke-KramTest @('unpack', "$root/tiny.krm", "$root/tiny")
+    Assert-SameFile "$many/1.txt" "$root/tiny/1.txt"
 
     $size = if ($Large) { 4GB + 12345 } else { 65MB + 12345 }
     $file = [IO.File]::Open("$many/large.bin", [IO.FileMode]::CreateNew)
@@ -114,11 +278,13 @@ try {
         $file.Position = $size
         $file.WriteByte(42)
     } finally { $file.Dispose() }
-    $inputPath = if ($Large) { "$many/large.bin" } else { $many }
-    Invoke-KramTest @('pack', $inputPath, "$root/blocks.krm", '--mode', 'fast')
+    # Include small files on either side of a file that spans the read cache.
+    [IO.File]::WriteAllText("$many/tail.txt", "last file")
+    Invoke-KramTest @('pack', $many, "$root/blocks.krm", '--mode', 'fast')
     Invoke-KramTest @('unpack', "$root/blocks.krm", "$root/blocks")
     Assert-SameFile "$many/large.bin" "$root/blocks/large.bin"
-    if (!$Large) { Assert-SameFile "$many/99.txt" "$root/blocks/99.txt" }
+    Assert-SameFile "$many/99.txt" "$root/blocks/99.txt"
+    Assert-SameFile "$many/tail.txt" "$root/blocks/tail.txt"
 
     if ($Neural) {
         $text = "$root/README.md"
@@ -130,6 +296,9 @@ try {
             throw 'GPU codec was not exercised'
         }
         if ($packed -notmatch 'compatible NVIDIA GPU') { throw 'Missing neural recovery warning' }
+        if ([regex]::Matches($packed, '\[KRAM Neural DEC\]').Count -ne 1) {
+            throw 'Expected exactly one full decode when checking the saved neural block'
+        }
         if ((Get-Item "$root/neural.krm").Length -ge (Get-Item "$root/max.krm").Length) {
             throw 'Neural output should be smaller than Max for this single text block'
         }

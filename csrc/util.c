@@ -155,9 +155,8 @@ const char *codec_name(kram_codec_t c) {
  * ============================================================================ */
 double kram_now_sec(void) {
 #ifdef _WIN32
-    static LARGE_INTEGER freq = {0};
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER now;
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
     return (double)now.QuadPart / (double)freq.QuadPart;
 #else
@@ -215,13 +214,19 @@ bool kram_mkdir(const char *path) {
 #ifdef _WIN32
     wchar_t wide[KRAM_PATH_CAP];
     if (!kram_wpath(path, wide, KRAM_PATH_CAP)) return false;
-    if (CreateDirectoryW(wide, NULL)) return true;
     DWORD attr = GetFileAttributesW(wide);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        if (CreateDirectoryW(wide, NULL)) return true;
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return false;
+        attr = GetFileAttributesW(wide);
+    }
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) &&
            !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
 #else
-    if (mkdir(path, 0755) == 0) return true;
     struct stat st;
+    if (lstat(path, &st) == 0) return S_ISDIR(st.st_mode);
+    if (errno != ENOENT) return false;
+    if (mkdir(path, 0755) == 0) return true;
     return errno == EEXIST && lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
 #endif
 }
@@ -300,17 +305,13 @@ void kram_output_abort(kram_output_t *out) {
     memset(out, 0, sizeof(*out));
 }
 
-bool kram_output_finish(kram_output_t *out, size_t expected_files, uint64_t expected_bytes) {
+bool kram_output_finish_checked(kram_output_t *out, kram_check_fn check, void *ctx) {
     bool ok = !ferror(out->fp);
     if (fclose(out->fp)) ok = false;
     out->fp = NULL;
-    if (ok && expected_files) {
-        kram_unpack_stats_t stats = {0};
+    if (ok && check) {
         kram_progress_report(0.98, "Verifying archive...");
-        ok = kram_arc_unpack(out->temp, NULL, &stats, true) &&
-             stats.file_count == expected_files && stats.verified_ok == expected_files &&
-             stats.total_raw_bytes == expected_bytes;
-        if (!ok) fprintf(stderr, "Archive verification failed. Output discarded.\n");
+        ok = check(out->temp, ctx);
     }
 #ifdef _WIN32
     wchar_t temp[KRAM_PATH_CAP], dest[KRAM_PATH_CAP];
@@ -323,6 +324,26 @@ bool kram_output_finish(kram_output_t *out, size_t expected_files, uint64_t expe
     unlink(out->temp);
 #endif
     return ok;
+}
+
+typedef struct {
+    size_t files;
+    uint64_t bytes;
+} output_expected_t;
+
+static bool check_archive(const char *path, void *ctx) {
+    const output_expected_t *expected = ctx;
+    kram_unpack_stats_t stats = {0};
+    bool ok = kram_arc_unpack(path, NULL, &stats, true) &&
+              stats.file_count == expected->files && stats.verified_ok == expected->files &&
+              stats.total_raw_bytes == expected->bytes;
+    if (!ok) fprintf(stderr, "Archive verification failed. Output discarded.\n");
+    return ok;
+}
+
+bool kram_output_finish(kram_output_t *out, size_t expected_files, uint64_t expected_bytes) {
+    output_expected_t expected = { expected_files, expected_bytes };
+    return kram_output_finish_checked(out, expected_files ? check_archive : NULL, &expected);
 }
 
 bool kram_write_file(const char *path, const uint8_t *data, size_t len) {
@@ -342,6 +363,27 @@ int kram_cpu_count(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)n : 4;
 #endif
+}
+
+unsigned kram_work_mib(unsigned cap_mib) {
+    /* Sample at the start of each phase. Leave room for other programs,
+     * the filesystem cache, and any one entry larger than the target. */
+    uint64_t available = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX mem = { sizeof(mem) };
+    if (GlobalMemoryStatusEx(&mem)) {
+        available = mem.ullAvailPhys;
+        if (mem.ullAvailPageFile < available) available = mem.ullAvailPageFile;
+    }
+#elif defined(_SC_AVPHYS_PAGES)
+    long pages = sysconf(_SC_AVPHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && size > 0) available = (uint64_t)pages * (uint64_t)size;
+#endif
+    /* Use one eighth of available RAM, with a small fallback if the
+     * estimate is unavailable. A phase can request a lower limit. */
+    uint64_t share = available / (8u * 1024 * 1024);
+    if (share < 32) share = 32;
+    return share > cap_mib ? cap_mib : (unsigned)share;
 }
 
 /* ============================================================================

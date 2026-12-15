@@ -18,13 +18,20 @@ if not defined VSCMD_VER (
 )
 
 mkdir vendor\lib 2>nul
+if /I "%~1"=="lzma" goto build_lzma
 
 echo [1/4] Building vendor/lib/blake3.lib ...
 mkdir vendor\obj\blake3 2>nul
-cl /nologo /c /O2 /MT /MP /DBLAKE3_NO_AVX512 /DBLAKE3_NO_AVX2 /DBLAKE3_NO_SSE41 /DBLAKE3_NO_SSE2 /Fovendor\obj\blake3\ vendor\blake3\blake3.c vendor\blake3\blake3_dispatch.c vendor\blake3\blake3_portable.c
+rem Keep the CPU dispatcher portable. Only the selected implementation may use AVX.
+cl /nologo /c /O2 /MT /MP /Fovendor\obj\blake3\ vendor\blake3\blake3.c vendor\blake3\blake3_dispatch.c vendor\blake3\blake3_portable.c vendor\blake3\blake3_sse2.c vendor\blake3\blake3_sse41.c
+if errorlevel 1 exit /b 1
+cl /nologo /c /O2 /MT /arch:AVX2 /Fovendor\obj\blake3\ vendor\blake3\blake3_avx2.c
+if errorlevel 1 exit /b 1
+cl /nologo /c /O2 /MT /arch:AVX512 /Fovendor\obj\blake3\ vendor\blake3\blake3_avx512.c
 if errorlevel 1 exit /b 1
 lib /nologo /OUT:vendor\lib\blake3.lib vendor\obj\blake3\*.obj
 if errorlevel 1 exit /b 1
+if /I "%~1"=="blake3" exit /b 0
 
 echo [2/4] Building vendor/lib/zlib.lib ...
 mkdir vendor\obj\zlib 2>nul
@@ -40,12 +47,15 @@ if errorlevel 1 exit /b 1
 lib /nologo /OUT:vendor\lib\zstd.lib vendor\obj\zstd\*.obj
 if errorlevel 1 exit /b 1
 
+:build_lzma
 echo [4/4] Building vendor/lib/lzma.lib ...
 mkdir vendor\obj\lzma 2>nul
-del /q vendor\lzma\liblzma\check\crc32_small.c vendor\lzma\liblzma\check\crc64_small.c vendor\lzma\liblzma\check\crc_clmul_consts_gen.c vendor\lzma\liblzma\check\*tablegen.c vendor\lzma\liblzma\lzma\*tablegen.c vendor\lzma\liblzma\rangecoder\*tablegen.c 2>nul
-cl /nologo /c /O2 /MT /MP /W0 /DNDEBUG /DHAVE_CONFIG_H=1 /DLZMA_API_STATIC /DLZMA_SYS_ENABLE_THREADS=1 /Ivendor\lzma /Ivendor\lzma\liblzma\api /Ivendor\lzma\liblzma\common /Ivendor\lzma\liblzma\lzma /Ivendor\lzma\liblzma\lz /Ivendor\lzma\liblzma\check /Ivendor\lzma\liblzma\delta /Ivendor\lzma\liblzma\rangecoder /Ivendor\lzma\liblzma\simple /Ivendor\lzma\common /Fovendor\obj\lzma\ vendor\lzma\liblzma\common\*.c vendor\lzma\liblzma\lzma\*.c vendor\lzma\liblzma\lz\*.c vendor\lzma\liblzma\check\*.c vendor\lzma\liblzma\delta\*.c vendor\lzma\liblzma\rangecoder\*.c vendor\lzma\liblzma\simple\*.c vendor\lzma\common\tuklib_cpucores.c vendor\lzma\common\tuklib_physmem.c
+rem x64 supports fast unaligned word comparisons in the LZMA match finder.
+cl /nologo /c /O2 /MT /MP /W0 /DNDEBUG /DTUKLIB_FAST_UNALIGNED_ACCESS=1 /arch:AVX2 /DHAVE_CONFIG_H=1 /DLZMA_API_STATIC /DLZMA_SYS_ENABLE_THREADS=1 /Ivendor\lzma /Ivendor\lzma\liblzma\api /Ivendor\lzma\liblzma\common /Ivendor\lzma\liblzma\lzma /Ivendor\lzma\liblzma\lz /Ivendor\lzma\liblzma\check /Ivendor\lzma\liblzma\delta /Ivendor\lzma\liblzma\rangecoder /Ivendor\lzma\liblzma\simple /Ivendor\lzma\common /Fovendor\obj\lzma\ vendor\lzma\liblzma\common\*.c vendor\lzma\liblzma\lzma\fastpos_table.c vendor\lzma\liblzma\lzma\lzma*.c vendor\lzma\liblzma\lz\*.c vendor\lzma\liblzma\check\check.c vendor\lzma\liblzma\check\crc32_fast.c vendor\lzma\liblzma\check\crc64_fast.c vendor\lzma\liblzma\check\sha256.c vendor\lzma\liblzma\delta\*.c vendor\lzma\liblzma\rangecoder\price_table.c vendor\lzma\liblzma\simple\*.c vendor\lzma\common\tuklib_cpucores.c vendor\lzma\common\tuklib_physmem.c
 if errorlevel 1 exit /b 1
 lib /nologo /OUT:vendor\lib\lzma.lib vendor\obj\lzma\*.obj
 if errorlevel 1 exit /b 1
+type nul >vendor\obj\lzma\fast_match.ok
+if /I "%~1"=="lzma" exit /b 0
 
 echo ALL 4 PURE C VENDOR LIBS BUILT OK!

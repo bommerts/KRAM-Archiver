@@ -16,7 +16,13 @@ If you have ever zipped up a folder of Word documents, PDFs, photos, or project 
 
 ### Large backups
 
-For KRAM jobs above 64 MiB or 4,096 files, the writer hashes files incrementally and uses 8 MiB blocks with Zstd or uncompressed storage. This keeps memory use down and supports files over 4 GiB. Large jobs skip the specialized transforms, global deduplication and GPU pass, so the archive can be larger. Allow temporary space beside the destination for up to twice the compressed size. ZIP, RAR and ARJ still use memory for the archive.
+Kram checks available memory at each stage. It works on more files or blocks at once when there is room, then releases the work buffers. It uses one eighth of available memory to plan the work, up to 1 GiB for preparing files and 512 MiB or less for other stages. This is a scheduling estimate. Individual files, compression libraries and the optional neural model need their own space.
+
+After each job, the Windows app asks the system to reclaim unused memory. Neural mode keeps its model loaded until you exit so the next job starts faster.
+
+For KRAM jobs above 64 MiB or 4,096 files, the writer hashes files incrementally and uses 8 MiB blocks with Zstd or uncompressed storage. This supports files over 4 GiB. Large jobs skip the specialized transforms, global deduplication and GPU pass, so the archive can be larger. Allow temporary space beside the destination for up to twice the compressed size.
+
+ZIP, RAR and ARJ use a queue to keep files in order while compressing them in parallel. Verification and extraction can share a read buffer for archives up to 8 MiB with many small entries. Larger archives are read in parts. Some operations still need a complete entry in memory.
 
 The current KRAM limits are 500,000 files, a 64 MiB manifest and 65,536 blocks (512 GiB of input for block compression). The reader limits individual compressed and decoded buckets and transformed files to 512 MiB each. Older archives with larger individual buckets can exceed that limit. An archive already written with an incorrect length or missing files may need to be recreated from the original files.
 

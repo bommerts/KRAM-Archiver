@@ -4,6 +4,7 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -14,6 +15,75 @@
  * KRAM Multi-Archive Common Utilities, Huffman Builder & Unified Dispatcher
  * Supports: .kram / .krm (KRAM), .zip (ZIP/ZIP64), .rar (RAR5/RAR4), .arj (ARJ)
  * ============================================================================ */
+
+bool kram_input_open(kram_input_t *in, const char *path) {
+    memset(in, 0, sizeof(*in));
+    in->fp = kram_open_read(path);
+    if (!in->fp) return false;
+    int64_t len = kram_seek(in->fp, 0, SEEK_END) ? -1 : kram_tell(in->fp);
+    if (len <= 0 || (uint64_t)len > SIZE_MAX) goto fail;
+    in->len = (size_t)len;
+    in->cache = malloc(in->len < KRAM_HEADER_WINDOW ? in->len : KRAM_HEADER_WINDOW);
+    if (!in->cache) goto fail;
+    return true;
+fail:
+    kram_input_close(in);
+    return false;
+}
+
+void kram_input_close(kram_input_t *in) {
+    if (in->fp) fclose(in->fp);
+    free(in->cache);
+    memset(in, 0, sizeof(*in));
+}
+
+bool kram_input_read(kram_input_t *in, size_t offset, void *dst, size_t n) {
+    if (offset > in->len || n > in->len - offset) return false;
+    if (!n) return true;
+    if (offset >= in->first && offset + n <= in->end) {
+        memcpy(dst, in->cache + (offset - in->first), n);
+        return true;
+    }
+    /* Only the seek/read pair needs the shared file position. */
+#ifdef _WIN32
+    _lock_file(in->fp);
+    bool ok = !_fseeki64_nolock(in->fp, (int64_t)offset, SEEK_SET) &&
+              _fread_nolock(dst, 1, n, in->fp) == n;
+    _unlock_file(in->fp);
+#else
+    flockfile(in->fp);
+    bool ok = !kram_seek(in->fp, (int64_t)offset, SEEK_SET) && fread(dst, 1, n, in->fp) == n;
+    funlockfile(in->fp);
+#endif
+    return ok;
+}
+
+const uint8_t *kram_input_view(kram_input_t *in, size_t offset, size_t n) {
+    if (n > KRAM_HEADER_WINDOW || offset > in->len || n > in->len - offset) return NULL;
+    if (offset < in->first || offset + n > in->end) {
+        size_t size = in->len - offset;
+        if (size > KRAM_HEADER_WINDOW) size = KRAM_HEADER_WINDOW;
+        if (!kram_input_read(in, offset, in->cache, size)) return NULL;
+        in->first = offset;
+        in->end = offset + size;
+    }
+    return in->cache + (offset - in->first);
+}
+
+void kram_input_prefetch(kram_input_t *in, size_t entries) {
+    /* Hundreds of tiny reads cost more than one bounded read. Large
+     * payloads, listings and previews keep the small header window. */
+    if ((!in->first && in->end == in->len) || entries < 64 ||
+        in->len > 8192ULL * entries || in->len > 8u * 1024 * 1024 ||
+        in->len > kram_format_budget(128) / 16) return;
+    uint8_t *data = malloc(in->len);
+    if (!data) return;
+    if (!kram_input_read(in, 0, data, in->len)) { free(data); return; }
+    free(in->cache);
+    in->cache = data;
+    in->first = 0;
+    in->end = in->len;
+}
 
 const char *arc_fmt_name(kram_arc_fmt_t fmt) {
     switch (fmt) {
@@ -651,5 +721,272 @@ bool kram_arc_convert(const char *in_archive, const char *out_archive, kram_arc_
         ok = kram_arc_pack(tmp_dir, out_archive, out_fmt, mode, nopts, NULL, false);
     }
     if (!remove_dir_rec(tmp_dir)) fprintf(stderr, "Could not fully clean temporary directory: %s\n", tmp_dir);
+    return ok;
+}
+
+/* ============================================================================
+ * Memory-Budgeted Parallel Producer -> Ordered Streaming Emitter Pipeline
+ * Keeps all cores saturated without batch barriers while capping peak RAM.
+ * ============================================================================ */
+typedef struct {
+    size_t count;
+    size_t slot_size;
+    size_t window_slots;
+    uint64_t mem_budget;
+    const uint64_t *item_costs;
+    kram_pipe_produce_fn produce;
+    kram_pipe_free_fn cleanup;
+    void *ctx;
+    uint8_t *slots;
+    uint8_t *slot_state; /* 0 = empty, 1 = in_progress, 2 = ready */
+    uint64_t *slot_cost;
+    size_t next_prod;
+    size_t next_emit;
+    uint64_t inflight_cost;
+    bool failed;
+#ifdef _WIN32
+    CRITICAL_SECTION lock;
+    CONDITION_VARIABLE cond_prod;
+    CONDITION_VARIABLE cond_emit;
+#else
+    pthread_mutex_t lock;
+    pthread_cond_t cond_prod;
+    pthread_cond_t cond_emit;
+#endif
+} kram_pipe_state_t;
+
+static void pipe_lock(kram_pipe_state_t *p) {
+#ifdef _WIN32
+    EnterCriticalSection(&p->lock);
+#else
+    pthread_mutex_lock(&p->lock);
+#endif
+}
+
+static void pipe_unlock(kram_pipe_state_t *p) {
+#ifdef _WIN32
+    LeaveCriticalSection(&p->lock);
+#else
+    pthread_mutex_unlock(&p->lock);
+#endif
+}
+
+static void pipe_wait_prod(kram_pipe_state_t *p) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&p->cond_prod, &p->lock, INFINITE);
+#else
+    pthread_cond_wait(&p->cond_prod, &p->lock);
+#endif
+}
+
+static void pipe_wait_emit(kram_pipe_state_t *p) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&p->cond_emit, &p->lock, INFINITE);
+#else
+    pthread_cond_wait(&p->cond_emit, &p->lock);
+#endif
+}
+
+static void pipe_wake_prod(kram_pipe_state_t *p) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&p->cond_prod);
+#else
+    pthread_cond_broadcast(&p->cond_prod);
+#endif
+}
+
+static void pipe_wake_emit(kram_pipe_state_t *p) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&p->cond_emit);
+#else
+    pthread_cond_broadcast(&p->cond_emit);
+#endif
+}
+
+#ifdef _WIN32
+static DWORD WINAPI pipe_worker(LPVOID arg) {
+#else
+static void *pipe_worker(void *arg) {
+#endif
+    kram_pipe_state_t *p = (kram_pipe_state_t *)arg;
+    for (;;) {
+        pipe_lock(p);
+        while (!p->failed && p->next_prod < p->count) {
+            bool win_ok = (p->next_prod - p->next_emit) < p->window_slots;
+            bool mem_ok = (p->next_prod == p->next_emit) ||
+                          (p->inflight_cost <= p->mem_budget &&
+                           p->item_costs[p->next_prod] <= p->mem_budget - p->inflight_cost);
+            if (win_ok && mem_ok) break;
+            pipe_wait_prod(p);
+        }
+        if (p->failed || p->next_prod >= p->count) {
+            pipe_unlock(p);
+            break;
+        }
+        size_t idx = p->next_prod++;
+        size_t s = idx % p->window_slots;
+        p->slot_cost[s] = p->item_costs[idx];
+        p->inflight_cost += p->slot_cost[s];
+        p->slot_state[s] = 1;
+        pipe_unlock(p);
+
+        void *slot = p->slots + s * p->slot_size;
+        memset(slot, 0, p->slot_size);
+        uint64_t held = 0;
+        bool ok = p->produce(idx, slot, &held, p->ctx);
+
+        pipe_lock(p);
+        p->inflight_cost -= p->slot_cost[s];
+        if (!ok) {
+            if (p->cleanup) p->cleanup(slot);
+            p->slot_cost[s] = 0;
+            p->slot_state[s] = 0;
+            p->failed = true;
+            pipe_wake_prod(p);
+            pipe_wake_emit(p);
+            pipe_unlock(p);
+            break;
+        }
+        p->slot_cost[s] = held;
+        p->inflight_cost += held;
+        p->slot_state[s] = 2;
+        pipe_wake_prod(p);
+        if (idx == p->next_emit) pipe_wake_emit(p);
+        pipe_unlock(p);
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+uint64_t kram_format_budget(unsigned cap_mib) {
+    return (uint64_t)kram_work_mib(cap_mib) * 1024 * 1024;
+}
+
+bool kram_ordered_pipeline(size_t count, size_t slot_size, const uint64_t *item_costs,
+                           uint64_t mem_budget,
+                           kram_pipe_produce_fn produce,
+                           kram_pipe_emit_fn emit,
+                           kram_pipe_free_fn cleanup,
+                           void *ctx) {
+    if (count == 0) return true;
+    int nthreads = kram_cpu_count();
+    if (nthreads > 32) nthreads = 32;
+    if ((size_t)nthreads > count) nthreads = (int)count;
+
+    if (count == 1 || nthreads <= 1) {
+        void *slot = calloc(1, slot_size);
+        if (!slot) return false;
+        bool ok = true;
+        for (size_t i = 0; i < count; i++) {
+            memset(slot, 0, slot_size);
+            uint64_t held = 0;
+            ok = produce(i, slot, &held, ctx) && emit(i, slot, ctx);
+            if (cleanup) cleanup(slot);
+            if (!ok) break;
+        }
+        free(slot);
+        return ok;
+    }
+
+    /* Let short jobs run ahead of slower files without allocating a slot
+     * for every file in the input. The byte budget limits larger entries. */
+    size_t window_slots = count < 1024 ? count : 1024;
+
+    kram_pipe_state_t p;
+    memset(&p, 0, sizeof(p));
+    p.count = count;
+    p.slot_size = slot_size;
+    p.window_slots = window_slots;
+    p.mem_budget = mem_budget;
+    p.item_costs = item_costs;
+    p.produce = produce;
+    p.cleanup = cleanup;
+    p.ctx = ctx;
+    p.slots = (uint8_t *)calloc(window_slots, slot_size);
+    p.slot_state = (uint8_t *)calloc(window_slots, 1);
+    p.slot_cost = (uint64_t *)calloc(window_slots, sizeof(uint64_t));
+    if (!p.slots || !p.slot_state || !p.slot_cost) {
+        free(p.slots);
+        free(p.slot_state);
+        free(p.slot_cost);
+        return false;
+    }
+
+#ifdef _WIN32
+    InitializeCriticalSection(&p.lock);
+    InitializeConditionVariable(&p.cond_prod);
+    InitializeConditionVariable(&p.cond_emit);
+    HANDLE threads[32];
+    int spawned = 0;
+    for (int t = 0; t < nthreads; t++) {
+        HANDLE h = CreateThread(NULL, 0, pipe_worker, &p, 0, NULL);
+        if (h) threads[spawned++] = h;
+    }
+#else
+    pthread_mutex_init(&p.lock, NULL);
+    pthread_cond_init(&p.cond_prod, NULL);
+    pthread_cond_init(&p.cond_emit, NULL);
+    pthread_t threads[32];
+    int spawned = 0;
+    for (int t = 0; t < nthreads; t++) {
+        if (pthread_create(&threads[spawned], NULL, pipe_worker, &p) == 0) spawned++;
+    }
+#endif
+
+    if (spawned == 0) {
+        p.failed = true;
+    } else {
+        while (p.next_emit < count) {
+            pipe_lock(&p);
+            while (!p.failed && p.slot_state[p.next_emit % window_slots] != 2) {
+                pipe_wait_emit(&p);
+            }
+            if (p.failed) {
+                pipe_unlock(&p);
+                break;
+            }
+            size_t idx = p.next_emit;
+            size_t s = idx % window_slots;
+            pipe_unlock(&p);
+
+            void *slot = p.slots + s * slot_size;
+            bool ok = emit(idx, slot, ctx);
+            if (cleanup) cleanup(slot);
+
+            pipe_lock(&p);
+            p.slot_state[s] = 0;
+            p.inflight_cost -= p.slot_cost[s];
+            p.slot_cost[s] = 0;
+            p.next_emit++;
+            if (!ok) p.failed = true;
+            pipe_wake_prod(&p);
+            pipe_unlock(&p);
+            if (!ok) break;
+        }
+    }
+
+#ifdef _WIN32
+    if (spawned > 0) {
+        WaitForMultipleObjects((DWORD)spawned, threads, TRUE, INFINITE);
+        for (int t = 0; t < spawned; t++) CloseHandle(threads[t]);
+    }
+    DeleteCriticalSection(&p.lock);
+#else
+    for (int t = 0; t < spawned; t++) pthread_join(threads[t], NULL);
+    pthread_cond_destroy(&p.cond_emit);
+    pthread_cond_destroy(&p.cond_prod);
+    pthread_mutex_destroy(&p.lock);
+#endif
+
+    for (size_t s = 0; s < window_slots; s++) {
+        if (p.slot_state[s] == 2 && cleanup) cleanup(p.slots + s * slot_size);
+    }
+    bool ok = !p.failed && p.next_emit == count;
+    free(p.slots);
+    free(p.slot_state);
+    free(p.slot_cost);
     return ok;
 }

@@ -35,21 +35,10 @@ void tx_out_free(kram_tx_out_t *o) {
     memset(o, 0, sizeof(*o));
 }
 
-static void make_raw(kram_sclass_t sc, const uint8_t *data, size_t len, kram_tx_out_t *out) {
-    tx_out_init(out, TX_RAW);
-    kram_buf_t b;
-    buf_init_cap(&b, len);
-    buf_append(&b, data, len);
-    tx_out_add_stream(out, sc, &b);
-}
-
-void tx_forward(const char *path, const uint8_t *data, size_t len, int depth, kram_tx_out_t *out) {
-    kram_dtype_t dt = kram_detect_type(path, data, len);
-    if (len == 0) {
-        make_raw(SCLASS_RAW_BINARY, data, len, out);
-        return;
-    }
-
+void tx_forward(const char *path, kram_buf_t *input, int depth, bool keep_input, kram_tx_out_t *out) {
+    const uint8_t *data = input->data;
+    size_t len = input->len;
+    kram_dtype_t dt = len ? kram_detect_type(path, data, len) : DTYPE_RAW_BINARY;
     bool ok = false;
     switch (dt) {
         case DTYPE_ZIP:
@@ -94,26 +83,31 @@ void tx_forward(const char *path, const uint8_t *data, size_t len, int depth, kr
         case DTYPE_PE_ELF:
             ok = tx_pe_x64_forward(data, len, out);
             break;
-        case DTYPE_SOURCE_CODE:
-            make_raw(SCLASS_SOURCE_CODE, data, len, out);
-            return;
-        case DTYPE_PLAIN_TEXT:
-            make_raw(SCLASS_TEXT_PROSE, data, len, out);
-            return;
-        case DTYPE_RAW_BINARY:
         default:
-            make_raw(SCLASS_RAW_BINARY, data, len, out);
-            return;
+            break;
     }
 
-    if (ok) return;
+    if (ok) {
+        if (!keep_input) buf_free(input);
+        return;
+    }
 
     /* Fallback class if specialized transform declined */
     kram_sclass_t fallback = SCLASS_RAW_BINARY;
     if (dt == DTYPE_NDJSON || dt == DTYPE_CSV || dt == DTYPE_SERVER_LOG) fallback = SCLASS_STRUCTURED_TEXT;
     else if (dt == DTYPE_XML_HTML) fallback = SCLASS_XML_MARKUP;
     else if (dt == DTYPE_PE_ELF) fallback = SCLASS_EXECUTABLE_CODE;
-    make_raw(fallback, data, len, out);
+    else if (dt == DTYPE_SOURCE_CODE) fallback = SCLASS_SOURCE_CODE;
+    else if (dt == DTYPE_PLAIN_TEXT) fallback = SCLASS_TEXT_PROSE;
+    tx_out_init(out, TX_RAW);
+    if (keep_input) {
+        kram_buf_t copy;
+        buf_init_cap(&copy, len);
+        buf_append(&copy, data, len);
+        tx_out_add_stream(out, fallback, &copy);
+    } else {
+        tx_out_add_stream(out, fallback, input);
+    }
 }
 
 bool tx_inverse(kram_tx_kind_t kind, const uint8_t *meta, size_t meta_len,

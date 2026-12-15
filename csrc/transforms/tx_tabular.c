@@ -19,10 +19,24 @@
  *   6: COL_RAW_STR     (exact lengths + concatenated strings)
  * ============================================================================ */
 
+/* Offsets into a single input or manifest keep each cell at eight bytes. */
 typedef struct {
-    const uint8_t *ptr;
-    uint32_t len;
+    uint32_t off, len;
 } str_slice_t;
+
+static bool valid_table_size(uint64_t rows, uint64_t cols) {
+    return rows && rows <= 16000000 && cols && cols <= 128 && rows * cols <= 32000000;
+}
+
+/* Count first so the parser needs only one allocation, even on long tables. */
+static str_slice_t *alloc_cells(const uint8_t *data, size_t len, size_t ncols, size_t *rows) {
+    if (!len || len > UINT32_MAX) return NULL;
+    size_t n = data[len - 1] != '\n';
+    for (size_t i = 0; i < len; i++) n += data[i] == '\n';
+    if (n < 16 || !valid_table_size(n, ncols)) return NULL;
+    *rows = n;
+    return malloc(n * ncols * sizeof(str_slice_t));
+}
 
 typedef enum {
     COL_CONST    = 0,
@@ -45,11 +59,10 @@ typedef enum {
 typedef struct {
     col_enc_t enc;
     /* Saved for cross-column / key-grouped predictors */
-    uint8_t *dict_ids;   /* if COL_DICT_U8 */
+    size_t dict_offset;  /* ID offset in s_small, which may grow */
     int dict_card;
     int64_t *int_vals;   /* if COL_INT_RANS */
-    int dec_scale;       /* 0, 1, 2, 3, 4 */
-    int dec_trim;        /* 0=fixed, 1=trim trailing zeros */
+    int dec_scale;       /* 0 through 6 */
 } col_state_t;
 
 /* Fast exact integer / decimal parser with optional suffix (e.g. "ms") */
@@ -248,7 +261,7 @@ static uint64_t score_residuals(const int64_t *res, size_t n) {
  * Emits streams into: meta, s_small (SMALL_IDS), s_num (NUMERIC),
  *                     s_bin (BINARY), s_str (STRUCTURED_TEXT)
  * ============================================================================ */
-static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
+static bool encode_columns(const uint8_t *data, const str_slice_t *cells, size_t nrows, size_t ncols,
                            kram_buf_t *meta, kram_buf_t *s_small, kram_buf_t *s_num,
                            kram_buf_t *s_bin, kram_buf_t *s_str) {
     col_state_t *cstates = (col_state_t *)calloc(ncols, sizeof(col_state_t));
@@ -256,17 +269,24 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
     int64_t *cand = (int64_t *)malloc(nrows * sizeof(int64_t));
     int64_t *best_res = (int64_t *)malloc(nrows * sizeof(int64_t));
 
+    bool encoded = false;
+    if (!cstates || !vals || !cand || !best_res) goto cleanup;
+
     buf_write_uvarint(meta, nrows);
     buf_write_uvarint(meta, ncols);
 
     for (size_t c = 0; c < ncols; c++) {
         const str_slice_t *col0 = &cells[c]; /* stride = ncols */
+        if (!vals) {
+            vals = malloc(nrows * sizeof(*vals));
+            if (!vals) goto cleanup;
+        }
 
         /* 1. Check COL_CONST */
         bool all_const = true;
         for (size_t r = 1; r < nrows; r++) {
             const str_slice_t *cur = &cells[r * ncols + c];
-            if (cur->len != col0->len || (cur->len > 0 && memcmp(cur->ptr, col0->ptr, cur->len) != 0)) {
+            if (cur->len != col0->len || (cur->len > 0 && memcmp(data + cur->off, data + col0->off, cur->len) != 0)) {
                 all_const = false; break;
             }
         }
@@ -274,43 +294,42 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
             cstates[c].enc = COL_CONST;
             buf_push(meta, COL_CONST);
             buf_write_uvarint(meta, col0->len);
-            if (col0->len > 0) buf_append(meta, col0->ptr, col0->len);
+            if (col0->len > 0) buf_append(meta, data + col0->off, col0->len);
             continue;
         }
 
         /* 2. Check COL_ISO_UTC */
         int64_t ts0;
-        if (col0->len == 20 && parse_iso_utc(col0->ptr, col0->len, &ts0)) {
+        if (col0->len == 20 && parse_iso_utc(data + col0->off, col0->len, &ts0)) {
             bool ok = true;
             vals[0] = ts0;
             for (size_t r = 1; r < nrows; r++) {
                 const str_slice_t *cur = &cells[r * ncols + c];
-                if (!parse_iso_utc(cur->ptr, cur->len, &vals[r])) { ok = false; break; }
+                if (!parse_iso_utc(data + cur->off, cur->len, &vals[r])) { ok = false; break; }
             }
             if (ok) {
                 /* Order-1 delta + bit-level rANS */
                 best_res[0] = vals[0];
                 for (size_t r = 1; r < nrows; r++) best_res[r] = vals[r] - vals[r - 1];
-                kram_buf_t enc; buf_init(&enc);
-                rans_encode_i64_col(best_res, nrows, &enc);
+                size_t start = s_num->len;
+                if (!rans_encode_i64_col(best_res, nrows, s_num)) goto cleanup;
                 cstates[c].enc = COL_ISO_UTC;
                 buf_push(meta, COL_ISO_UTC);
-                buf_write_uvarint(meta, enc.len);
-                buf_append(s_num, enc.data, enc.len);
-                buf_free(&enc);
+                buf_write_uvarint(meta, s_num->len - start);
                 continue;
             }
         }
 
         /* 3. Check COL_IPV4 */
         uint8_t oct0[4];
-        if (parse_ipv4(col0->ptr, col0->len, oct0)) {
+        if (parse_ipv4(data + col0->off, col0->len, oct0)) {
             bool ok = true;
-            uint8_t *planes = (uint8_t *)malloc(nrows * 4);
+            /* Predictor scratch is idle during IPv4 and dictionary trials. */
+            uint8_t *planes = (uint8_t *)cand;
             for (size_t r = 0; r < nrows; r++) {
                 uint8_t o[4];
                 const str_slice_t *cur = &cells[r * ncols + c];
-                if (!parse_ipv4(cur->ptr, cur->len, o)) { ok = false; break; }
+                if (!parse_ipv4(data + cur->off, cur->len, o)) { ok = false; break; }
                 planes[0 * nrows + r] = o[0];
                 planes[1 * nrows + r] = o[1];
                 planes[2 * nrows + r] = o[2];
@@ -320,10 +339,8 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                 cstates[c].enc = COL_IPV4;
                 buf_push(meta, COL_IPV4);
                 buf_append(s_small, planes, nrows * 4);
-                free(planes);
                 continue;
             }
-            free(planes);
         }
 
         /* 4. Check COL_HEX (fixed even length >= 8, all lowercase or all uppercase hex,
@@ -337,7 +354,7 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                     const str_slice_t *cur = &cells[r * ncols + c];
                     if (cur->len != col0->len) { ok = false; break; }
                     for (size_t k = 0; k < cur->len; k++) {
-                        int nib = hex_nibble(cur->ptr[k], upper != 0);
+                        int nib = hex_nibble(data[cur->off + k], upper != 0);
                         if (nib < 0) { ok = false; break; }
                         if (nib >= 10) any_alpha = true;
                     }
@@ -350,7 +367,7 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                     buf_write_uvarint(meta, blen);
                     buf_reserve(s_bin, nrows * blen);
                     for (size_t r = 0; r < nrows; r++) {
-                        const uint8_t *p = cells[r * ncols + c].ptr;
+                        const uint8_t *p = data + cells[r * ncols + c].off;
                         for (size_t k = 0; k < blen; k++) {
                             int hi = hex_nibble(p[k * 2], upper != 0);
                             int lo = hex_nibble(p[k * 2 + 1], upper != 0);
@@ -366,16 +383,18 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
         {
             str_slice_t dict[128];
             int ndict = 0;
-            uint8_t *ids = (uint8_t *)malloc(nrows);
+            uint8_t *ids = (uint8_t *)cand;
             bool dict_ok = true;
             /* Use dict for tiny cardinalities (<= 64) OR string-like enums up to 128 */
-            bool looks_numeric = (col0->len > 0 && ((col0->ptr[0] >= '0' && col0->ptr[0] <= '9') || col0->ptr[0] == '-'));
+            bool looks_numeric = col0->len > 0 &&
+                ((data[col0->off] >= '0' && data[col0->off] <= '9') || data[col0->off] == '-');
             int max_card = looks_numeric ? 24 : 128;
             for (size_t r = 0; r < nrows; r++) {
                 const str_slice_t *cur = &cells[r * ncols + c];
                 int hit = -1;
                 for (int d = 0; d < ndict; d++) {
-                    if (dict[d].len == cur->len && (cur->len == 0 || memcmp(dict[d].ptr, cur->ptr, cur->len) == 0)) {
+                    if (dict[d].len == cur->len &&
+                        (cur->len == 0 || memcmp(data + dict[d].off, data + cur->off, cur->len) == 0)) {
                         hit = d; break;
                     }
                 }
@@ -388,18 +407,17 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
             }
             if (dict_ok && ndict > 1 && (size_t)ndict * 8 < nrows) {
                 cstates[c].enc = COL_DICT_U8;
-                cstates[c].dict_ids = ids; /* keep for key-grouped delta on later columns! */
+                cstates[c].dict_offset = s_small->len;
                 cstates[c].dict_card = ndict;
                 buf_push(meta, COL_DICT_U8);
                 buf_push(meta, (uint8_t)ndict);
                 for (int d = 0; d < ndict; d++) {
                     buf_write_uvarint(meta, dict[d].len);
-                    if (dict[d].len > 0) buf_append(meta, dict[d].ptr, dict[d].len);
+                    if (dict[d].len > 0) buf_append(meta, data + dict[d].off, dict[d].len);
                 }
                 buf_append(s_small, ids, nrows);
                 continue;
             }
-            free(ids);
         }
 
         /* 6. Check COL_INT_RANS (integer, fixed decimal, trim decimal, or suffixed integer like "329ms") */
@@ -409,11 +427,11 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
             size_t suflen = 0;
             if (col0->len >= 2) {
                 size_t p = col0->len;
-                while (p > 0 && ((col0->ptr[p - 1] >= 'a' && col0->ptr[p - 1] <= 'z') ||
-                                 (col0->ptr[p - 1] >= 'A' && col0->ptr[p - 1] <= 'Z') ||
-                                 col0->ptr[p - 1] == '%')) p--;
+                while (p > 0 && ((data[col0->off + p - 1] >= 'a' && data[col0->off + p - 1] <= 'z') ||
+                                 (data[col0->off + p - 1] >= 'A' && data[col0->off + p - 1] <= 'Z') ||
+                                 data[col0->off + p - 1] == '%')) p--;
                 if (p > 0 && p < col0->len && (col0->len - p) <= 8) {
-                    suf = (const char *)(col0->ptr + p);
+                    suf = (const char *)(data + col0->off + p);
                     suflen = col0->len - p;
                 }
             }
@@ -428,8 +446,8 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                 const str_slice_t *cur = &cells[r * ncols + c];
                 if (cur->len <= suflen) { max_dec = 99; break; }
                 size_t cl = cur->len - suflen;
-                const uint8_t *dot = (const uint8_t *)memchr(cur->ptr, '.', cl);
-                int fd = dot ? (int)(cl - (size_t)(dot - cur->ptr) - 1) : 0;
+                const uint8_t *dot = (const uint8_t *)memchr(data + cur->off, '.', cl);
+                int fd = dot ? (int)(cl - (size_t)(dot - (data + cur->off)) - 1) : 0;
                 if (dot) any_dot = true;
                 if (fd > max_dec) max_dec = fd;
                 if (first_dec < 0) first_dec = fd;
@@ -450,12 +468,12 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                     char fbuf[48];
                     for (size_t r = 0; r < nrows; r++) {
                         const str_slice_t *cur = &cells[r * ncols + c];
-                        if (!parse_scaled_i64(cur->ptr, cur->len, max_dec, trim_m, suf, suflen, &vals[r])) {
+                        if (!parse_scaled_i64(data + cur->off, cur->len, max_dec, trim_m, suf, suflen, &vals[r])) {
                             ok = false; break;
                         }
                         /* Self-verify exact round-trip formatting! */
                         size_t fl = format_scaled_i64(vals[r], max_dec, trim_m, suf, suflen, fbuf);
-                        if (fl != cur->len || memcmp(fbuf, cur->ptr, fl) != 0) {
+                        if (fl != cur->len || memcmp(fbuf, data + cur->off, fl) != 0) {
                             ok = false; break;
                         }
                     }
@@ -487,7 +505,7 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                         if (cstates[kc].enc != COL_DICT_U8 || cstates[kc].dict_card > 128) continue;
                         int64_t last_k[128] = {0};
                         bool seen_k[128] = {0};
-                        const uint8_t *kids = cstates[kc].dict_ids;
+                        const uint8_t *kids = s_small->data + cstates[kc].dict_offset;
                         for (size_t r = 0; r < nrows; r++) {
                             uint8_t k = kids[r];
                             cand[r] = seen_k[k] ? (vals[r] - last_k[k]) : vals[r];
@@ -514,14 +532,14 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                     }
 
                     /* #3 UPGRADE: Bit-level magnitude-bucket + extra-bits rANS! */
-                    kram_buf_t enc; buf_init(&enc);
-                    rans_encode_i64_col(best_res, nrows, &enc);
+                    size_t start = s_num->len;
+                    if (!rans_encode_i64_col(best_res, nrows, s_num)) goto cleanup;
 
                     cstates[c].enc = COL_INT_RANS;
                     cstates[c].dec_scale = max_dec;
-                    cstates[c].dec_trim = trim_m ? 1 : 0;
-                    cstates[c].int_vals = (int64_t *)malloc(nrows * sizeof(int64_t));
-                    memcpy(cstates[c].int_vals, vals, nrows * sizeof(int64_t));
+                    /* Later columns can use these numbers for prediction. */
+                    cstates[c].int_vals = vals;
+                    vals = NULL;
 
                     buf_push(meta, COL_INT_RANS);
                     buf_push(meta, (uint8_t)max_dec);
@@ -530,9 +548,7 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
                     buf_push(meta, best_ref);
                     buf_push(meta, (uint8_t)suflen);
                     if (suflen > 0) buf_append(meta, suf, suflen);
-                    buf_write_uvarint(meta, enc.len);
-                    buf_append(s_num, enc.data, enc.len);
-                    buf_free(&enc);
+                    buf_write_uvarint(meta, s_num->len - start);
                     goto col_done;
                 }
             }
@@ -542,39 +558,55 @@ static bool encode_columns(const str_slice_t *cells, size_t nrows, size_t ncols,
         {
             cstates[c].enc = COL_RAW_STR;
             buf_push(meta, COL_RAW_STR);
-            kram_buf_t lbuf, vbuf;
-            buf_init(&lbuf); buf_init(&vbuf);
+            size_t num_start = s_num->len, str_start = s_str->len;
             for (size_t r = 0; r < nrows; r++) {
                 const str_slice_t *cur = &cells[r * ncols + c];
-                buf_write_uvarint(&lbuf, cur->len);
-                if (cur->len > 0) buf_append(&vbuf, cur->ptr, cur->len);
+                buf_write_uvarint(s_num, cur->len);
+                if (cur->len > 0) buf_append(s_str, data + cur->off, cur->len);
             }
-            buf_write_uvarint(meta, lbuf.len);
-            buf_write_uvarint(meta, vbuf.len);
-            buf_append(s_num, lbuf.data, lbuf.len);
-            buf_append(s_str, vbuf.data, vbuf.len);
-            buf_free(&lbuf); buf_free(&vbuf);
+            buf_write_uvarint(meta, s_num->len - num_start);
+            buf_write_uvarint(meta, s_str->len - str_start);
         }
 
 col_done:;
     }
 
-    for (size_t c = 0; c < ncols; c++) {
-        free(cstates[c].dict_ids);
-        free(cstates[c].int_vals);
+    encoded = true;
+cleanup:
+    if (cstates) {
+        for (size_t c = 0; c < ncols; c++) free(cstates[c].int_vals);
+        free(cstates);
     }
-    free(cstates);
     free(vals);
     free(cand);
     free(best_res);
-    return true;
+    return encoded;
 }
 
+/* Borrow slices from the metadata and input streams. Keep one slice per
+ * dictionary value. Retain numbers for prediction and format them when
+ * writing the output row. */
 typedef struct {
-    kram_buf_t storage;
-    size_t *offs;
-    uint32_t *lens;
+    col_enc_t enc;
+    const uint8_t *data;
+    size_t width;             /* Constant, suffix or binary field length */
+    const uint8_t *ids;
+    str_slice_t *dict;
+    int64_t *vals;
+    uint32_t *ends;           /* End positions for variable-length raw strings */
+    int dec;
+    bool trim;
+    const char *hex;
 } dec_col_t;
+
+static void free_dec_cols(dec_col_t *cols, size_t ncols) {
+    for (size_t c = 0; c < ncols; c++) {
+        free(cols[c].dict);
+        free(cols[c].vals);
+        free(cols[c].ends);
+    }
+    free(cols);
+}
 
 static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
                            const kram_buf_t *s_small, const kram_buf_t *s_num,
@@ -583,68 +615,59 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
     uint64_t nrows64 = 0, ncols64 = 0;
     if (!buf_read_uvarint(meta, mlen, mpos, &nrows64)) return false;
     if (!buf_read_uvarint(meta, mlen, mpos, &ncols64)) return false;
+    if (!valid_table_size(nrows64, ncols64) || mlen > UINT32_MAX) return false;
     size_t nrows = (size_t)nrows64, ncols = (size_t)ncols64;
-    if (!nrows64 || nrows64 > 16000000 || !ncols64 || ncols64 > 128 || nrows64 * ncols64 > 32000000) return false;
 
-    dec_col_t *cols = (dec_col_t *)calloc(ncols, sizeof(dec_col_t));
-    col_state_t *cstates = (col_state_t *)calloc(ncols, sizeof(col_state_t));
+    dec_col_t *cols = calloc(ncols, sizeof(*cols));
+    if (!cols) return false;
     size_t p_small = 0, p_num = 0, p_bin = 0, p_str = 0;
-    bool ok = true;
 
-    for (size_t c = 0; c < ncols && ok; c++) {
-        if (*mpos >= mlen) { ok = false; break; }
-        uint8_t enc = meta[(*mpos)++];
-        cols[c].offs = (size_t *)malloc(nrows * sizeof(size_t));
-        cols[c].lens = (uint32_t *)malloc(nrows * sizeof(uint32_t));
-        buf_init(&cols[c].storage);
-        cstates[c].enc = (col_enc_t)enc;
+    for (size_t c = 0; c < ncols; c++) {
+        if (*mpos >= mlen) goto fail;
+        dec_col_t *col = &cols[c];
+        col->enc = (col_enc_t)meta[(*mpos)++];
 
-        if (enc == COL_CONST) {
+        if (col->enc == COL_CONST) {
             uint64_t sl = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &sl) || sl > mlen - *mpos) { ok = false; break; }
-            if (sl > 0) buf_append(&cols[c].storage, meta + *mpos, (size_t)sl);
+            if (!buf_read_uvarint(meta, mlen, mpos, &sl) || sl > mlen - *mpos) goto fail;
+            col->data = meta + *mpos;
+            col->width = (size_t)sl;
             *mpos += (size_t)sl;
-            for (size_t r = 0; r < nrows; r++) { cols[c].offs[r] = 0; cols[c].lens[r] = (uint32_t)sl; }
-        } else if (enc == COL_DICT_U8) {
-            if (*mpos >= mlen) { ok = false; break; }
-            int ndict = meta[(*mpos)++];
-            size_t doff[256]; uint32_t dlen[256];
-            for (int d = 0; d < ndict; d++) {
+        } else if (col->enc == COL_DICT_U8) {
+            if (*mpos >= mlen || nrows > s_small->len - p_small) goto fail;
+            uint8_t ndict = meta[(*mpos)++];
+            if (!ndict) goto fail;
+            col->dict = malloc(ndict * sizeof(*col->dict));
+            if (!col->dict) goto fail;
+            col->data = meta;
+            for (size_t d = 0; d < ndict; d++) {
                 uint64_t sl = 0;
-                if (!buf_read_uvarint(meta, mlen, mpos, &sl) || sl > mlen - *mpos) { ok = false; break; }
-                doff[d] = cols[c].storage.len;
-                dlen[d] = (uint32_t)sl;
-                if (sl > 0) buf_append(&cols[c].storage, meta + *mpos, (size_t)sl);
+                if (!buf_read_uvarint(meta, mlen, mpos, &sl) || sl > mlen - *mpos) goto fail;
+                col->dict[d] = (str_slice_t){ (uint32_t)*mpos, (uint32_t)sl };
                 *mpos += (size_t)sl;
             }
-            if (!ok || p_small + nrows > s_small->len) { ok = false; break; }
-            cstates[c].dict_ids = (uint8_t *)malloc(nrows);
-            cstates[c].dict_card = ndict;
-            memcpy(cstates[c].dict_ids, s_small->data + p_small, nrows);
-            for (size_t r = 0; r < nrows; r++) {
-                uint8_t id = s_small->data[p_small + r];
-                if (id >= ndict) { ok = false; break; }
-                cols[c].offs[r] = doff[id];
-                cols[c].lens[r] = dlen[id];
-            }
+            col->ids = s_small->data + p_small;
+            for (size_t r = 0; r < nrows; r++)
+                if (col->ids[r] >= ndict) goto fail;
             p_small += nrows;
-        } else if (enc == COL_INT_RANS) {
-            if (*mpos + 5 > mlen) { ok = false; break; }
-            int dec = meta[(*mpos)++];
-            bool trim_m = (meta[(*mpos)++] != 0);
-            int_pred_t pred = (int_pred_t)meta[(*mpos)++];
-            uint8_t ref_c = meta[(*mpos)++];
-            uint8_t suflen = meta[(*mpos)++];
-            if (dec > 6 || suflen > 8 || *mpos + suflen > mlen) { ok = false; break; }
-            const char *suf = (const char *)(meta + *mpos);
-            *mpos += suflen;
-            uint64_t elen = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &elen) || elen > s_num->len - p_num) { ok = false; break; }
-
-            int64_t *vals = (int64_t *)malloc(nrows * sizeof(int64_t));
-            if (!rans_decode_i64_col(s_num->data + p_num, (size_t)elen, nrows, vals)) {
-                free(vals); ok = false; break;
+        } else if (col->enc == COL_INT_RANS || col->enc == COL_ISO_UTC) {
+            int_pred_t pred = IPRED_DELTA1;
+            uint8_t ref_c = 0;
+            if (col->enc == COL_INT_RANS) {
+                if (mlen - *mpos < 5) goto fail;
+                col->dec = meta[(*mpos)++];
+                col->trim = (meta[(*mpos)++] != 0);
+                pred = (int_pred_t)meta[(*mpos)++];
+                ref_c = meta[(*mpos)++];
+                col->width = meta[(*mpos)++];
+                if (col->dec > 6 || col->width > 8 || col->width > mlen - *mpos) goto fail;
+                col->data = meta + *mpos;
+                *mpos += col->width;
             }
+            uint64_t elen = 0;
+            if (!buf_read_uvarint(meta, mlen, mpos, &elen) || !elen || elen > s_num->len - p_num) goto fail;
+            int64_t *vals = col->vals = malloc(nrows * sizeof(*vals));
+            if (!vals || !rans_decode_i64_col(s_num->data + p_num, (size_t)elen, nrows, vals)) goto fail;
             p_num += (size_t)elen;
 
             if (pred == IPRED_DELTA1) {
@@ -659,131 +682,104 @@ static bool decode_columns(const uint8_t *meta, size_t mlen, size_t *mpos,
                     }
                 }
             } else if (pred == IPRED_KEY_DELTA) {
-                if (ref_c >= c || !cstates[ref_c].dict_ids) { free(vals); ok = false; break; }
+                if (ref_c >= c || !cols[ref_c].ids) goto fail;
                 int64_t last_k[256] = {0};
-                bool seen_k[256] = {0};
-                const uint8_t *kids = cstates[ref_c].dict_ids;
+                const uint8_t *kids = cols[ref_c].ids;
                 for (size_t r = 0; r < nrows; r++) {
                     uint8_t k = kids[r];
-                    if (seen_k[k]) vals[r] += last_k[k];
+                    vals[r] += last_k[k];
                     last_k[k] = vals[r];
-                    seen_k[k] = true;
                 }
             } else if (pred == IPRED_COL_DIFF) {
-                if (ref_c >= c || !cstates[ref_c].int_vals) { free(vals); ok = false; break; }
-                const int64_t *rvals = cstates[ref_c].int_vals;
+                if (ref_c >= c || cols[ref_c].enc != COL_INT_RANS) goto fail;
+                const int64_t *rvals = cols[ref_c].vals;
                 for (size_t r = 0; r < nrows; r++) vals[r] += rvals[r];
-            }
-
-            cstates[c].int_vals = vals;
-            cstates[c].dec_scale = dec;
-            buf_reserve(&cols[c].storage, nrows * 12);
-            char fbuf[48];
-            for (size_t r = 0; r < nrows; r++) {
-                size_t fl = format_scaled_i64(vals[r], dec, trim_m, suf, suflen, fbuf);
-                cols[c].offs[r] = cols[c].storage.len;
-                cols[c].lens[r] = (uint32_t)fl;
-                buf_append(&cols[c].storage, fbuf, fl);
-            }
-        } else if (enc == COL_ISO_UTC) {
-            uint64_t elen = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &elen) || elen > s_num->len - p_num) { ok = false; break; }
-            int64_t *vals = (int64_t *)malloc(nrows * sizeof(int64_t));
-            if (!rans_decode_i64_col(s_num->data + p_num, (size_t)elen, nrows, vals)) {
-                free(vals); ok = false; break;
-            }
-            p_num += (size_t)elen;
-            for (size_t r = 1; r < nrows; r++) vals[r] += vals[r - 1];
-            buf_reserve(&cols[c].storage, nrows * 20);
-            char tbuf[20];
-            for (size_t r = 0; r < nrows; r++) {
-                format_iso_utc(vals[r], tbuf);
-                cols[c].offs[r] = cols[c].storage.len;
-                cols[c].lens[r] = 20;
-                buf_append(&cols[c].storage, tbuf, 20);
-            }
-            free(vals);
-        } else if (enc == COL_IPV4) {
-            if (p_small + nrows * 4 > s_small->len) { ok = false; break; }
-            const uint8_t *pl = s_small->data + p_small;
+            } else if (pred != IPRED_RAW) goto fail;
+        } else if (col->enc == COL_IPV4) {
+            if (nrows * 4 > s_small->len - p_small) goto fail;
+            col->data = s_small->data + p_small;
             p_small += nrows * 4;
-            buf_reserve(&cols[c].storage, nrows * 16);
-            char ipbuf[20];
-            for (size_t r = 0; r < nrows; r++) {
-                int il = snprintf(ipbuf, sizeof(ipbuf), "%u.%u.%u.%u",
-                                  pl[0 * nrows + r], pl[1 * nrows + r],
-                                  pl[2 * nrows + r], pl[3 * nrows + r]);
-                cols[c].offs[r] = cols[c].storage.len;
-                cols[c].lens[r] = (uint32_t)il;
-                buf_append(&cols[c].storage, ipbuf, (size_t)il);
-            }
-        } else if (enc == COL_HEX) {
-            if (*mpos >= mlen) { ok = false; break; }
-            uint8_t upper = meta[(*mpos)++];
+        } else if (col->enc == COL_HEX) {
+            if (*mpos >= mlen) goto fail;
+            col->hex = meta[(*mpos)++] ? "0123456789ABCDEF" : "0123456789abcdef";
             uint64_t blen = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &blen) || p_bin + nrows * blen > s_bin->len) { ok = false; break; }
-            const char *hx = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-            buf_reserve(&cols[c].storage, nrows * (size_t)blen * 2);
-            const uint8_t *bp = s_bin->data + p_bin;
-            for (size_t r = 0; r < nrows; r++) {
-                cols[c].offs[r] = cols[c].storage.len;
-                cols[c].lens[r] = (uint32_t)(blen * 2);
-                for (size_t k = 0; k < (size_t)blen; k++) {
-                    uint8_t b = bp[r * (size_t)blen + k];
-                    buf_push(&cols[c].storage, (uint8_t)hx[b >> 4]);
-                    buf_push(&cols[c].storage, (uint8_t)hx[b & 0x0F]);
-                }
-            }
-            p_bin += nrows * (size_t)blen;
-        } else if (enc == COL_RAW_STR) {
+            if (!buf_read_uvarint(meta, mlen, mpos, &blen) || !blen ||
+                blen > (s_bin->len - p_bin) / nrows || blen > SIZE_MAX / 2) goto fail;
+            col->width = (size_t)blen;
+            col->data = s_bin->data + p_bin;
+            p_bin += nrows * col->width;
+        } else if (col->enc == COL_RAW_STR) {
             uint64_t ll = 0, vl = 0;
-            if (!buf_read_uvarint(meta, mlen, mpos, &ll) || !buf_read_uvarint(meta, mlen, mpos, &vl)) { ok = false; break; }
-            if (ll > s_num->len - p_num || vl > s_str->len - p_str) { ok = false; break; }
-            size_t lp = p_num, lend = p_num + (size_t)ll;
-            size_t vp = 0;
-            buf_append(&cols[c].storage, s_str->data + p_str, (size_t)vl);
+            if (!buf_read_uvarint(meta, mlen, mpos, &ll) || !buf_read_uvarint(meta, mlen, mpos, &vl)) goto fail;
+            if (ll < nrows || ll > s_num->len - p_num || vl > s_str->len - p_str || vl > UINT32_MAX) goto fail;
+            size_t lend = p_num + (size_t)ll;
+            uint32_t vp = 0;
+            col->data = vl ? s_str->data + p_str : NULL;
+            col->ends = malloc(nrows * sizeof(*col->ends));
+            if (!col->ends) goto fail;
             for (size_t r = 0; r < nrows; r++) {
                 uint64_t cl = 0;
-                if (!buf_read_uvarint(s_num->data, lend, &lp, &cl) || vp + cl > vl) { ok = false; break; }
-                cols[c].offs[r] = vp;
-                cols[c].lens[r] = (uint32_t)cl;
-                vp += (size_t)cl;
+                if (!buf_read_uvarint(s_num->data, lend, &p_num, &cl) || cl > vl - vp) goto fail;
+                vp += (uint32_t)cl;
+                col->ends[r] = vp;
             }
-            p_num += (size_t)ll;
+            if (p_num != lend || vp != vl) goto fail;
             p_str += (size_t)vl;
-        } else {
-            ok = false; break;
-        }
+        } else goto fail;
     }
 
-    for (size_t c = 0; c < ncols; c++) {
-        free(cstates[c].dict_ids);
-        free(cstates[c].int_vals);
-    }
-    free(cstates);
-
-    if (!ok) {
-        for (size_t c = 0; c < ncols; c++) {
-            buf_free(&cols[c].storage);
-            free(cols[c].offs);
-            free(cols[c].lens);
-        }
-        free(cols);
-        return false;
-    }
     *out_nrows = nrows;
     *out_ncols = ncols;
     *out_cols = cols;
     return true;
+fail:
+    free_dec_cols(cols, ncols);
+    return false;
 }
 
-static void free_dec_cols(dec_col_t *cols, size_t ncols) {
-    for (size_t c = 0; c < ncols; c++) {
-        buf_free(&cols[c].storage);
-        free(cols[c].offs);
-        free(cols[c].lens);
+static void append_cell(kram_buf_t *out, const dec_col_t *col, size_t r, size_t nrows) {
+    char buf[48];
+    switch (col->enc) {
+        case COL_CONST:
+            buf_append(out, col->data, col->width);
+            break;
+        case COL_DICT_U8: {
+            str_slice_t s = col->dict[col->ids[r]];
+            buf_append(out, col->data + s.off, s.len);
+            break;
+        }
+        case COL_INT_RANS: {
+            size_t n = format_scaled_i64(col->vals[r], col->dec, col->trim,
+                                         (const char *)col->data, col->width, buf);
+            buf_append(out, buf, n);
+            break;
+        }
+        case COL_ISO_UTC:
+            format_iso_utc(col->vals[r], buf);
+            buf_append(out, buf, 20);
+            break;
+        case COL_IPV4: {
+            const uint8_t *ip = col->data + r;
+            int n = snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                             ip[0], ip[nrows], ip[2 * nrows], ip[3 * nrows]);
+            buf_append(out, buf, (size_t)n);
+            break;
+        }
+        case COL_HEX: {
+            const uint8_t *src = col->data + r * col->width;
+            buf_reserve(out, 2 * col->width);
+            for (size_t i = 0; i < col->width; i++) {
+                out->data[out->len++] = (uint8_t)col->hex[src[i] >> 4];
+                out->data[out->len++] = (uint8_t)col->hex[src[i] & 15];
+            }
+            break;
+        }
+        case COL_RAW_STR: {
+            uint32_t off = r ? col->ends[r - 1] : 0;
+            if (col->ends[r] > off) buf_append(out, col->data + off, col->ends[r] - off);
+            break;
+        }
     }
-    free(cols);
 }
 
 /* ============================================================================
@@ -797,7 +793,7 @@ typedef struct {
     bool quoted;
 } json_col_skel_t;
 
-static bool parse_json_line(const uint8_t *line, size_t llen, size_t max_cols,
+static bool parse_json_line(const uint8_t *data, const uint8_t *line, size_t llen, size_t max_cols,
                             json_col_skel_t *skel, str_slice_t *vals,
                             const uint8_t **out_tail, size_t *out_tlen,
                             size_t *out_ncols, bool check_skel) {
@@ -847,7 +843,7 @@ static bool parse_json_line(const uint8_t *line, size_t llen, size_t max_cols,
             while (p < llen && line[p] != ',' && line[p] != '}') p++;
         }
         size_t ve = p;
-        if (quoted) p++; /* closing quote becomes first char of next prefix or tail! */
+        if (quoted) p++; /* The decoder writes the closing quote after the value. */
 
         if (check_skel) {
             if (nc >= *out_ncols || skel[nc].quoted != quoted ||
@@ -860,7 +856,7 @@ static bool parse_json_line(const uint8_t *line, size_t llen, size_t max_cols,
             skel[nc].prefix_len = pfx_len;
             skel[nc].quoted = quoted;
         }
-        vals[nc].ptr = line + vs;
+        vals[nc].off = (uint32_t)(line + vs - data);
         vals[nc].len = (uint32_t)(ve - vs);
         nc++;
     }
@@ -868,61 +864,33 @@ static bool parse_json_line(const uint8_t *line, size_t llen, size_t max_cols,
 }
 
 bool tx_json_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
-    /* Split into lines */
-    size_t lcap = 256, nlines = 0;
-    const uint8_t **lptrs = (const uint8_t **)malloc(lcap * sizeof(uint8_t *));
-    size_t *llens = (size_t *)malloc(lcap * sizeof(size_t));
-
-    size_t pos = 0;
-    while (pos < len) {
-        size_t s = pos;
-        while (pos < len && data[pos] != '\n') pos++;
-        if (pos < len) pos++;
-        if (nlines == lcap) {
-            lcap *= 2;
-            lptrs = (const uint8_t **)realloc(lptrs, lcap * sizeof(uint8_t *));
-            llens = (size_t *)realloc(llens, lcap * sizeof(size_t));
-        }
-        lptrs[nlines] = data + s;
-        llens[nlines] = pos - s;
-        nlines++;
-    }
-    if (nlines < 16) { free(lptrs); free(llens); return false; }
-
-    /* Note: for quoted values, the closing '"' belongs right before the next comma/brace!
-     * Adjust parse_json_line by putting closing '"' as part of next prefix (since p++ happened before loop).
-     * Wait: in parse_json_line above, pfx_start is `p` AFTER `if (quoted) p++`, so the closing `"` was skipped!
-     * Let's keep `quoted` flag cleanly and emit `"` on reconstruction right after the value! */
+    if (!len || len > UINT32_MAX) return false;
+    const uint8_t *nl = memchr(data, '\n', len);
+    if (!nl) return false;
+    size_t pos = (size_t)(nl - data) + 1;
     json_col_skel_t skel[128];
     str_slice_t row0[128];
     const uint8_t *tail0 = NULL;
-    size_t tlen0 = 0, ncols = 0;
+    size_t tlen0 = 0, ncols = 0, nlines = 0;
+    if (!parse_json_line(data, data, pos, 128, skel, row0, &tail0, &tlen0, &ncols, false)) return false;
 
-    if (!parse_json_line(lptrs[0], llens[0], 128, skel, row0, &tail0, &tlen0, &ncols, false) || ncols == 0) {
-        free(lptrs); free(llens); return false;
-    }
+    str_slice_t *cells = alloc_cells(data, len, ncols, &nlines);
+    if (!cells) return false;
+    memcpy(cells, row0, ncols * sizeof(*cells));
 
-    str_slice_t *cells = (str_slice_t *)malloc(nlines * ncols * sizeof(str_slice_t));
-    memcpy(cells, row0, ncols * sizeof(str_slice_t));
-
-    /* Check uniform schema across all lines (allow last line to have slightly different newline tail) */
-    size_t tail_diff_idx = nlines;
-    for (size_t r = 1; r < nlines; r++) {
-        const uint8_t *tr = NULL;
-        size_t tl = 0;
-        if (!parse_json_line(lptrs[r], llens[r], 128, skel, cells + r * ncols, &tr, &tl, &ncols, true)) {
-            free(cells); free(lptrs); free(llens); return false;
-        }
-        if (tl != tlen0 || memcmp(tr, tail0, tl) != 0) {
-            if (r == nlines - 1) { tail_diff_idx = r; }
-            else { free(cells); free(lptrs); free(llens); return false; }
-        }
-    }
-
+    /* Keep the last tail separately in case the final newline is missing. */
     const uint8_t *last_tail = tail0;
     size_t last_tlen = tlen0;
-    if (tail_diff_idx == nlines - 1) {
-        parse_json_line(lptrs[nlines - 1], llens[nlines - 1], 128, skel, cells + (nlines - 1) * ncols, &last_tail, &last_tlen, &ncols, true);
+    for (size_t r = 1; r < nlines; r++) {
+        size_t start = pos;
+        while (pos < len && data[pos] != '\n') pos++;
+        if (pos < len) pos++;
+        if (!parse_json_line(data, data + start, pos - start, ncols, skel, cells + r * ncols,
+                             &last_tail, &last_tlen, &ncols, true) ||
+            (r + 1 < nlines && (last_tlen != tlen0 || memcmp(last_tail, tail0, tlen0)))) {
+            free(cells);
+            return false;
+        }
     }
 
     kram_buf_t s_skel, s_small, s_num, s_bin, s_str;
@@ -941,8 +909,8 @@ bool tx_json_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
     buf_append(&s_skel, last_tail, last_tlen);
 
     tx_out_init(out, TX_JSON_COL);
-    bool ok = encode_columns(cells, nlines, ncols, &out->meta, &s_small, &s_num, &s_bin, &s_str);
-    free(cells); free(lptrs); free(llens);
+    bool ok = encode_columns(data, cells, nlines, ncols, &out->meta, &s_small, &s_num, &s_bin, &s_str);
+    free(cells);
 
     if (!ok) {
         buf_free(&s_skel); buf_free(&s_small); buf_free(&s_num); buf_free(&s_bin); buf_free(&s_str);
@@ -988,8 +956,7 @@ bool tx_json_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < ncols; c++) {
             buf_append(out, pfx[c], pfx_len[c]);
-            uint32_t vl = cols[c].lens[r];
-            if (vl > 0) buf_append(out, cols[c].storage.data + cols[c].offs[r], vl);
+            append_cell(out, &cols[c], r, nrows);
             if (quoted[c]) buf_push(out, '"');
         }
         if (r + 1 < nrows) buf_append(out, tail0, (size_t)tl0);
@@ -1004,6 +971,7 @@ bool tx_json_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams
  * 2. CSV / TSV Columnar Shredder (TX_CSV_COL)
  * ============================================================================ */
 bool tx_csv_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
+    if (!len || len > UINT32_MAX) return false;
     /* First line = header */
     const uint8_t *nl = (const uint8_t *)memchr(data, '\n', len);
     if (!nl) return false;
@@ -1025,12 +993,12 @@ bool tx_csv_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
     bool crlf = (hdr_len >= 2 && data[hdr_len - 2] == '\r');
 
     /* Split remaining lines into exact cells */
-    size_t rcap = 256, nrows = 0;
-    str_slice_t *cells = (str_slice_t *)malloc(rcap * ncols * sizeof(str_slice_t));
-    size_t pos = hdr_len;
+    size_t nrows = 0, pos = hdr_len;
+    str_slice_t *cells = alloc_cells(data + hdr_len, len - hdr_len, ncols, &nrows);
+    if (!cells) return false;
     bool last_has_nl = true;
 
-    while (pos < len) {
+    for (size_t r = 0; r < nrows; r++) {
         size_t ls = pos;
         while (pos < len && data[pos] != '\n') pos++;
         bool has_nl = (pos < len && data[pos] == '\n');
@@ -1046,27 +1014,20 @@ bool tx_csv_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
             last_has_nl = false;
         }
 
-        if (nrows == rcap) {
-            rcap *= 2;
-            cells = (str_slice_t *)realloc(cells, rcap * ncols * sizeof(str_slice_t));
-        }
-
         /* Split [ls..le) by delim (reject embedded quotes/newlines for simple fast path) */
         size_t c = 0, cs = ls;
         for (size_t p = ls; p <= le; p++) {
             if (p < le && data[p] == '"') { free(cells); return false; }
             if (p == le || data[p] == delim) {
                 if (c >= ncols) { free(cells); return false; }
-                cells[nrows * ncols + c].ptr = data + cs;
-                cells[nrows * ncols + c].len = (uint32_t)(p - cs);
+                cells[r * ncols + c].off = (uint32_t)cs;
+                cells[r * ncols + c].len = (uint32_t)(p - cs);
                 c++;
                 cs = p + 1;
             }
         }
         if (c != ncols) { free(cells); return false; }
-        nrows++;
     }
-    if (nrows < 16) { free(cells); return false; }
 
     kram_buf_t s_skel, s_small, s_num, s_bin, s_str;
     buf_init(&s_skel); buf_init(&s_small); buf_init(&s_num); buf_init(&s_bin); buf_init(&s_str);
@@ -1077,7 +1038,7 @@ bool tx_csv_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
     buf_append(&s_skel, data, hdr_len);
 
     tx_out_init(out, TX_CSV_COL);
-    bool ok = encode_columns(cells, nrows, ncols, &out->meta, &s_small, &s_num, &s_bin, &s_str);
+    bool ok = encode_columns(data, cells, nrows, ncols, &out->meta, &s_small, &s_num, &s_bin, &s_str);
     free(cells);
     if (!ok) {
         buf_free(&s_skel); buf_free(&s_small); buf_free(&s_num); buf_free(&s_bin); buf_free(&s_str);
@@ -1115,8 +1076,7 @@ bool tx_csv_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < ncols; c++) {
             if (c > 0) buf_push(out, delim);
-            uint32_t vl = cols[c].lens[r];
-            if (vl > 0) buf_append(out, cols[c].storage.data + cols[c].offs[r], vl);
+            append_cell(out, &cols[c], r, nrows);
         }
         if (r + 1 < nrows || last_has_nl) {
             if (crlf) buf_push(out, '\r');
@@ -1132,13 +1092,14 @@ bool tx_csv_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
  * Tokenizes fixed-column space-delimited logs (like NGINX/Apache/app logs)
  * with exact whitespace preservation -> feeds directly into Smart Column Engine!
  * ============================================================================ */
-static size_t split_log_line(const uint8_t *line, size_t llen, str_slice_t *toks, size_t max_toks) {
+static size_t split_log_line(const uint8_t *data, const uint8_t *line, size_t llen,
+                             str_slice_t *toks, size_t max_toks) {
     size_t n = 0, p = 0;
     while (p < llen) {
         if (n >= max_toks) return 0;
         size_t s = p;
         while (p < llen && line[p] != ' ') p++;
-        toks[n].ptr = line + s;
+        toks[n].off = (uint32_t)(line + s - data);
         toks[n].len = (uint32_t)(p - s);
         n++;
         if (p < llen) {
@@ -1150,6 +1111,7 @@ static size_t split_log_line(const uint8_t *line, size_t llen, str_slice_t *toks
 }
 
 bool tx_log_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
+    if (!len || len > UINT32_MAX) return false;
     const uint8_t *nl0 = (const uint8_t *)memchr(data, '\n', len);
     if (!nl0) return false;
     size_t l0_end = (size_t)(nl0 - data);
@@ -1157,15 +1119,15 @@ bool tx_log_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
     if (crlf) l0_end--;
 
     str_slice_t t0[64];
-    size_t ncols = split_log_line(data, l0_end, t0, 64);
+    size_t ncols = split_log_line(data, data, l0_end, t0, 64);
     if (ncols < 3) return false;
 
-    size_t rcap = 256, nrows = 0;
-    str_slice_t *cells = (str_slice_t *)malloc(rcap * ncols * sizeof(str_slice_t));
-    size_t pos = 0;
+    size_t nrows = 0, pos = 0;
+    str_slice_t *cells = alloc_cells(data, len, ncols, &nrows);
+    if (!cells) return false;
     bool last_has_nl = true;
 
-    while (pos < len) {
+    for (size_t r = 0; r < nrows; r++) {
         size_t ls = pos;
         while (pos < len && data[pos] != '\n') pos++;
         bool has_nl = (pos < len && data[pos] == '\n');
@@ -1178,24 +1140,18 @@ bool tx_log_forward(const uint8_t *data, size_t len, kram_tx_out_t *out) {
         } else {
             last_has_nl = false;
         }
-        if (nrows == rcap) {
-            rcap *= 2;
-            cells = (str_slice_t *)realloc(cells, rcap * ncols * sizeof(str_slice_t));
-        }
-        size_t c = split_log_line(data + ls, le - ls, cells + nrows * ncols, ncols);
+        size_t c = split_log_line(data, data + ls, le - ls, cells + r * ncols, ncols);
         if (c != ncols) { free(cells); return false; }
         /* Ensure no trailing space was swallowed silently */
         if (le > ls && data[le - 1] == ' ') { free(cells); return false; }
-        nrows++;
     }
-    if (nrows < 16) { free(cells); return false; }
 
     kram_buf_t s_skel, s_small, s_num, s_bin, s_str;
     buf_init(&s_skel); buf_init(&s_small); buf_init(&s_num); buf_init(&s_bin); buf_init(&s_str);
     buf_push(&s_skel, (uint8_t)((crlf ? 1 : 0) | (last_has_nl ? 2 : 0)));
 
     tx_out_init(out, TX_LOG_TEMPLATE);
-    bool ok = encode_columns(cells, nrows, ncols, &out->meta, &s_small, &s_num, &s_bin, &s_str);
+    bool ok = encode_columns(data, cells, nrows, ncols, &out->meta, &s_small, &s_num, &s_bin, &s_str);
     free(cells);
     if (!ok) {
         buf_free(&s_skel); buf_free(&s_small); buf_free(&s_num); buf_free(&s_bin); buf_free(&s_str);
@@ -1224,8 +1180,7 @@ bool tx_log_inverse(const uint8_t *meta, size_t mlen, const kram_buf_t *streams,
     for (size_t r = 0; r < nrows; r++) {
         for (size_t c = 0; c < ncols; c++) {
             if (c > 0) buf_push(out, ' ');
-            uint32_t vl = cols[c].lens[r];
-            if (vl > 0) buf_append(out, cols[c].storage.data + cols[c].offs[r], vl);
+            append_cell(out, &cols[c], r, nrows);
         }
         if (r + 1 < nrows || last_has_nl) {
             if (crlf) buf_push(out, '\r');

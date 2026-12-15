@@ -1,11 +1,11 @@
 CC      ?= gcc
+.DEFAULT_GOAL := all
 PREFIX  ?= /usr
 DESTDIR ?=
 
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
 ALL_CFLAGS := $(CFLAGS) -std=c17 -pthread -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 \
-              -Iinclude -Ivendor/blake3 \
-              -DBLAKE3_NO_AVX512 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_SSE2
+              -Iinclude -Ivendor/blake3 -DBLAKE3_USE_NEON=0
 LDFLAGS ?=
 LDLIBS  := -lz -lzstd -llzma -lm -ldl -lpthread
 
@@ -40,6 +40,17 @@ CORE_SRCS := \
 	vendor/blake3/blake3_portable.c
 
 OBJDIR := obj/linux
+
+# BLAKE3 selects a supported implementation at runtime. Keep the compiler's
+# target features local to each implementation, including for cross builds.
+ifneq (,$(filter x86_64% amd64% i386% i486% i586% i686%,$(shell $(CC) -dumpmachine)))
+CORE_SRCS += vendor/blake3/blake3_sse2.c vendor/blake3/blake3_sse41.c \
+             vendor/blake3/blake3_avx2.c vendor/blake3/blake3_avx512.c
+$(OBJDIR)/vendor/blake3/blake3_sse2.o:   ALL_CFLAGS += -msse2
+$(OBJDIR)/vendor/blake3/blake3_sse41.o:  ALL_CFLAGS += -msse4.1
+$(OBJDIR)/vendor/blake3/blake3_avx2.o:   ALL_CFLAGS += -mavx2
+$(OBJDIR)/vendor/blake3/blake3_avx512.o: ALL_CFLAGS += -mavx512f -mavx512vl
+endif
 OBJS   := $(patsubst %.c,$(OBJDIR)/%.o,$(CORE_SRCS))
 
 .PHONY: all clean install test deb
@@ -49,7 +60,7 @@ all: kram
 kram: $(OBJS)
 	$(CC) $(CFLAGS) -pthread $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
-$(OBJDIR)/%.o: %.c
+$(OBJDIR)/%.o: %.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CFLAGS) -c -o $@ $<
 

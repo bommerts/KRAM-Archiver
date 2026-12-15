@@ -6,6 +6,7 @@ typedef HMODULE kram_dl_t;
 #define KRAM_DLSYM(lib, sym) ((void *)GetProcAddress((lib), (sym)))
 #else
 #include <dlfcn.h>
+#include <pthread.h>
 #define KRAM_CU_CALL
 typedef void *kram_dl_t;
 #define KRAM_DLSYM(lib, sym) dlsym((lib), (sym))
@@ -379,7 +380,10 @@ static const char *k_cuda_kernels_src =
 "    float qv[4];\n"
 "    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };\n"
 "    const u16 *qptr = q + ((size_t)b * Hq + qh) * Dh;\n"
-"    for (int j = 0; j < epl; j++) qv[j] = bf16_to_f32(qptr[lane + (j << 5)]) * scale;\n"
+"    /* Constant bounds keep Q and the running result in registers. Preserve\n"
+"     * the order of the dot products and online softmax for older streams. */\n"
+"    #pragma unroll\n"
+"    for (int j = 0; j < 4; j++) if (j < epl) qv[j] = bf16_to_f32(qptr[lane + (j << 5)]) * scale;\n"
 "    const u16 *kb = k_cache + ((size_t)b * Hkv + kvh) * max_seq * Dh;\n"
 "    const u16 *vb = v_cache + ((size_t)b * Hkv + kvh) * max_seq * Dh;\n"
 "    __shared__ u16 s_K[16 * 128];\n"
@@ -400,11 +404,13 @@ static const char *k_cuda_kernels_src =
 "            s_V[idx] = vt[idx];\n"
 "        }\n"
 "        __syncthreads();\n"
+"        #pragma unroll 8\n"
 "        for (int tt = 0; tt < tlen; tt++) {\n"
 "            const u16 *kr = s_K + tt * Dh;\n"
 "            const u16 *vr = s_V + tt * Dh;\n"
 "            float dot = 0.0f;\n"
-"            for (int j = 0; j < epl; j++) dot += qv[j] * bf16_to_f32(kr[lane + (j << 5)]);\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < 4; j++) if (j < epl) dot += qv[j] * bf16_to_f32(kr[lane + (j << 5)]);\n"
 "            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 16);\n"
 "            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);\n"
 "            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);\n"
@@ -414,14 +420,16 @@ static const char *k_cuda_kernels_src =
 "            float alpha = expf(m - m_new);\n"
 "            float wt = expf(dot - m_new);\n"
 "            l = l * alpha + wt;\n"
-"            for (int j = 0; j < epl; j++) acc[j] = acc[j] * alpha + wt * bf16_to_f32(vr[lane + (j << 5)]);\n"
+"            #pragma unroll\n"
+"            for (int j = 0; j < 4; j++) if (j < epl) acc[j] = acc[j] * alpha + wt * bf16_to_f32(vr[lane + (j << 5)]);\n"
 "            m = m_new;\n"
 "        }\n"
 "        __syncthreads();\n"
 "    }\n"
 "    u16 *optr = out + ((size_t)b * Hq + qh) * Dh;\n"
 "    float inv_l = 1.0f / l;\n"
-"    for (int j = 0; j < epl; j++) optr[lane + (j << 5)] = f32_to_bf16(acc[j] * inv_l);\n"
+"    #pragma unroll\n"
+"    for (int j = 0; j < 4; j++) if (j < epl) optr[lane + (j << 5)] = f32_to_bf16(acc[j] * inv_l);\n"
 "}\n"
 "\n"
 "/* 9. Deterministic Top-512 CDF Quantizer + Fused Encode OR Zero-Sync On-GPU rANS Decode!\n"
@@ -790,6 +798,18 @@ typedef struct {
 static cuda_api_t  g_cu;
 static gpu_model_t g_mod;
 
+/* The preview worker and archive operations share one context, model and scratch space. */
+#ifdef _WIN32
+static SRWLOCK neural_lock = SRWLOCK_INIT;
+static volatile LONG cuda_ready;
+static void lock_neural(void) { AcquireSRWLockExclusive(&neural_lock); }
+static void unlock_neural(void) { ReleaseSRWLockExclusive(&neural_lock); }
+#else
+static pthread_mutex_t neural_lock = PTHREAD_MUTEX_INITIALIZER;
+static void lock_neural(void) { pthread_mutex_lock(&neural_lock); }
+static void unlock_neural(void) { pthread_mutex_unlock(&neural_lock); }
+#endif
+
 #define LOAD_SYM(lib, var, name) do { \
     g_cu.var = (pfn_##name)KRAM_DLSYM(lib, #name); \
     if (!g_cu.var) { fprintf(stderr, "[KRAM CUDA] Missing symbol: %s\n", #name); return false; } \
@@ -933,53 +953,110 @@ static bool cuda_init_once(void) {
     g_cu.cuModuleGetFunction(&g_cu.fn_inc_step_pos, g_cu.mod, "k_inc_step_pos");
 
     g_cu.ok = true;
+#ifdef _WIN32
+    InterlockedExchange(&cuda_ready, 1);
+#endif
     return true;
 }
 
 bool kram_neural_available(void) {
-    return cuda_init_once();
+#ifdef _WIN32
+    /* About calls this while painting. Never wait for a preview or an encode. */
+    if (!TryAcquireSRWLockExclusive(&neural_lock))
+        return InterlockedCompareExchange(&cuda_ready, 0, 0) != 0;
+#else
+    lock_neural();
+#endif
+    bool ok = cuda_init_once();
+    unlock_neural();
+    return ok;
 }
 
-/* Upload BF16 tensor -> GPU (either BF16 directly or on-GPU FP8 E4M3 quantized with per-tensor scale!) */
-static bool upload_weight(const uint8_t *host_bf16, size_t nelems, int to_fp8,
-                          CUdeviceptr *out_w, CUdeviceptr *out_scale) {
-    *out_w = 0;
-    if (out_scale) *out_scale = 0;
+/* Concatenate on the device so even the largest embedding or fused weight
+ * only needs one small staging buffer on the host. Compute the FP8 scale
+ * over the whole matrix, exactly as for a single contiguous upload. */
+#define WEIGHT_CHUNK_BYTES (4u * 1024 * 1024)
 
-    CUdeviceptr d_tmp = 0;
+typedef struct {
+    const st_tensor_t *tensor;
+    size_t count; /* BF16 elements */
+} weight_part_t;
+
+static bool upload_weight(uint8_t *buf, const weight_part_t *parts, size_t count,
+                          bool optional, CUdeviceptr *out_w, CUdeviceptr *out_scale) {
+    size_t nelems = 0;
+    for (size_t i = 0; i < count; i++) {
+        const st_tensor_t *t = parts[i].tensor;
+        if (!parts[i].count || parts[i].count > SIZE_MAX / 2 - nelems ||
+            (t ? t->nbytes != 2 * parts[i].count : !optional)) return false;
+        nelems += parts[i].count;
+    }
+    /* The FP8 kernels advance a signed index by up to 1024 blocks of 256. */
+    if (out_scale && nelems > INT32_MAX - 1024 * 256) return false;
+
+    CUdeviceptr d_tmp = 0, d_fp8 = 0, d_sc = 0, d_am = 0;
     if (g_cu.cuMemAlloc(&d_tmp, nelems * 2) != 0) return false;
-    if (g_cu.cuMemcpyHtoD(d_tmp, host_bf16, nelems * 2) != 0) { g_cu.cuMemFree(d_tmp); return false; }
-
-    if (!to_fp8) {
+    CUdeviceptr dst = d_tmp;
+    for (size_t i = 0; i < count; i++) {
+        const st_tensor_t *t = parts[i].tensor;
+        size_t left = parts[i].count * 2;
+        if (!t) { /* Missing projection biases are zero. */
+            if (g_cu.cuMemsetD8(dst, 0, left) != 0) goto fail;
+            dst += left;
+            continue;
+        }
+        if (kram_seek(t->file, t->data_off, SEEK_SET)) goto fail;
+        while (left) {
+            size_t n = left < WEIGHT_CHUNK_BYTES ? left : WEIGHT_CHUNK_BYTES;
+            if (fread(buf, 1, n, t->file) != n || g_cu.cuMemcpyHtoD(dst, buf, n) != 0) goto fail;
+            dst += n;
+            left -= n;
+        }
+    }
+    if (!out_scale) {
         *out_w = d_tmp;
         return true;
     }
 
-    CUdeviceptr d_fp8 = 0, d_sc = 0, d_am = 0;
     if (g_cu.cuMemAlloc(&d_fp8, nelems) != 0 ||
         g_cu.cuMemAlloc(&d_sc, sizeof(float)) != 0 ||
-        g_cu.cuMemAlloc(&d_am, sizeof(uint32_t)) != 0) {
-        g_cu.cuMemFree(d_tmp); if (d_fp8) g_cu.cuMemFree(d_fp8);
-        if (d_sc) g_cu.cuMemFree(d_sc); if (d_am) g_cu.cuMemFree(d_am);
-        return false;
-    }
+        g_cu.cuMemAlloc(&d_am, sizeof(uint32_t)) != 0) goto fail;
 
     int N = (int)nelems;
-    void *a0[] = { &d_am };
-    g_cu.cuLaunchKernel(g_cu.fn_absmax_init, 1, 1, 1, 1, 1, 1, 0, g_cu.stream, a0, NULL);
     unsigned int grid = (unsigned int)((nelems + 255) / 256);
     if (grid > 1024) grid = 1024;
+    void *a0[] = { &d_am };
     void *a1[] = { &d_tmp, &N, &d_am };
-    g_cu.cuLaunchKernel(g_cu.fn_bf16_absmax, grid, 1, 1, 256, 1, 1, 0, g_cu.stream, a1, NULL);
     void *a2[] = { &d_tmp, &d_fp8, &N, &d_am, &d_sc };
-    g_cu.cuLaunchKernel(g_cu.fn_bf16_to_fp8, grid, 1, 1, 256, 1, 1, 0, g_cu.stream, a2, NULL);
-    g_cu.cuStreamSynchronize(g_cu.stream);
+    if (g_cu.cuLaunchKernel(g_cu.fn_absmax_init, 1, 1, 1, 1, 1, 1, 0, g_cu.stream, a0, NULL) ||
+        g_cu.cuLaunchKernel(g_cu.fn_bf16_absmax, grid, 1, 1, 256, 1, 1, 0, g_cu.stream, a1, NULL) ||
+        g_cu.cuLaunchKernel(g_cu.fn_bf16_to_fp8, grid, 1, 1, 256, 1, 1, 0, g_cu.stream, a2, NULL) ||
+        g_cu.cuStreamSynchronize(g_cu.stream)) goto fail;
 
     g_cu.cuMemFree(d_tmp);
     g_cu.cuMemFree(d_am);
     *out_w = d_fp8;
     *out_scale = d_sc;
     return true;
+
+fail:
+    g_cu.cuMemFree(d_tmp);
+    if (d_fp8) g_cu.cuMemFree(d_fp8);
+    if (d_sc) g_cu.cuMemFree(d_sc);
+    if (d_am) g_cu.cuMemFree(d_am);
+    return false;
+}
+
+static bool upload_tensor(uint8_t *buf, const st_tensor_t *t, size_t elems,
+                          CUdeviceptr *out_w, CUdeviceptr *out_scale) {
+    const weight_part_t part = { t, elems };
+    return upload_weight(buf, &part, 1, false, out_w, out_scale);
+}
+
+static const st_tensor_t *layer_tensor(const qwen_weights_t *w, int layer, const char *suffix) {
+    char name[128];
+    snprintf(name, sizeof(name), "model.layers.%d.%s", layer, suffix);
+    return qwen_tensor(w, name);
 }
 
 static void free_lt_plans(gpu_model_t *m) {
@@ -1112,7 +1189,6 @@ static void free_scratch(gpu_model_t *m) {
 }
 
 static void unload_model(gpu_model_t *m) {
-    if (!m->loaded) return;
     free_scratch(m);
     if (m->embed_w) g_cu.cuMemFree(m->embed_w);
     if (!m->tied_head && m->lm_head_w) g_cu.cuMemFree(m->lm_head_w);
@@ -1141,14 +1217,12 @@ static void unload_model(gpu_model_t *m) {
 }
 
 static bool ensure_model_loaded(const char *model_spec, int use_fp8) {
-    if (!cuda_init_once()) return false;
-    g_cu.cuCtxSetCurrent(g_cu.ctx);
-
     char snap[512];
     if (!qwen_resolve_snapshot(model_spec, snap)) {
         fprintf(stderr, "[KRAM Neural] Cannot locate model snapshot for: %s\n", model_spec);
         return false;
     }
+    if (!cuda_init_once() || g_cu.cuCtxSetCurrent(g_cu.ctx) != 0) return false;
     if (g_mod.loaded && strcmp(g_mod.snapshot_dir, snap) == 0 && g_mod.use_fp8 == use_fp8) {
         return true;
     }
@@ -1182,87 +1256,54 @@ static bool ensure_model_loaded(const char *model_spec, int use_fp8) {
     int qdim = Hq * Dh;
     int kvdim = Hkv * Dh;
 
-    const uint8_t *p = qwen_tensor_ptr(&w, "model.embed_tokens.weight", NULL, NULL);
-    if (!p || !upload_weight(p, (size_t)V * H, 0, &g_mod.embed_w, NULL)) { qwen_weights_close(&w); unload_model(&g_mod); return false; }
-
-    const uint8_t *ph = qwen_tensor_ptr(&w, "lm_head.weight", NULL, NULL);
-    if (ph) {
-        g_mod.tied_head = false;
-        if (!upload_weight(ph, (size_t)V * H, 0, &g_mod.lm_head_w, NULL)) { qwen_weights_close(&w); unload_model(&g_mod); return false; }
+    uint8_t *buf = malloc(WEIGHT_CHUNK_BYTES);
+    if (!buf || (size_t)w.cfg.num_layers > w.n_tensors) goto fail_load;
+    const st_tensor_t *embed = qwen_tensor(&w, "model.embed_tokens.weight");
+    const st_tensor_t *head = qwen_tensor(&w, "lm_head.weight");
+    if (!upload_tensor(buf, embed, (size_t)V * H, &g_mod.embed_w, NULL)) goto fail_load;
+    g_mod.tied_head = !head;
+    if (head) {
+        if (!upload_tensor(buf, head, (size_t)V * H, &g_mod.lm_head_w, NULL)) goto fail_load;
     } else {
-        g_mod.tied_head = true;
         g_mod.lm_head_w = g_mod.embed_w;
     }
+    if (!upload_tensor(buf, qwen_tensor(&w, "model.norm.weight"), H, &g_mod.final_ln, NULL)) goto fail_load;
 
-    p = qwen_tensor_ptr(&w, "model.norm.weight", NULL, NULL);
-    if (!p || !upload_weight(p, (size_t)H, 0, &g_mod.final_ln, NULL)) { qwen_weights_close(&w); unload_model(&g_mod); return false; }
-
-    g_mod.layers = (gpu_layer_t *)calloc((size_t)w.cfg.num_layers, sizeof(gpu_layer_t));
-    uint8_t *qkv_cat = (uint8_t *)malloc((size_t)(qdim + 2 * kvdim) * H * 2);
-    uint8_t *qkv_bcat = (uint8_t *)malloc((size_t)(qdim + 2 * kvdim) * 2);
-    uint8_t *gu_cat = (uint8_t *)malloc((size_t)(2 * I) * H * 2);
-
+    g_mod.layers = calloc((size_t)w.cfg.num_layers, sizeof(*g_mod.layers));
+    if (!g_mod.layers) goto fail_load;
     for (int l = 0; l < w.cfg.num_layers; l++) {
         gpu_layer_t *L = &g_mod.layers[l];
-        char nm[128];
-
-        snprintf(nm, sizeof(nm), "model.layers.%d.input_layernorm.weight", l);
-        p = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        if (!p || !upload_weight(p, (size_t)H, 0, &L->in_ln, NULL)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "model.layers.%d.post_attention_layernorm.weight", l);
-        p = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        if (!p || !upload_weight(p, (size_t)H, 0, &L->post_ln, NULL)) goto fail_load;
-
-        /* Fuse Q, K, V projection weights & biases */
-        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_proj.weight", l);
-        const uint8_t *qw = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_proj.weight", l);
-        const uint8_t *kw = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.v_proj.weight", l);
-        const uint8_t *vw = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        if (!qw || !kw || !vw) goto fail_load;
-        memcpy(qkv_cat, qw, (size_t)qdim * H * 2);
-        memcpy(qkv_cat + (size_t)qdim * H * 2, kw, (size_t)kvdim * H * 2);
-        memcpy(qkv_cat + (size_t)(qdim + kvdim) * H * 2, vw, (size_t)kvdim * H * 2);
-        if (!upload_weight(qkv_cat, (size_t)(qdim + 2 * kvdim) * H, use_fp8, &L->qkv_w, &L->qkv_sc)) goto fail_load;
-
-        memset(qkv_bcat, 0, (size_t)(qdim + 2 * kvdim) * 2);
-        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.q_proj.bias", l);
-        p = qwen_tensor_ptr(&w, nm, NULL, NULL); if (p) memcpy(qkv_bcat, p, (size_t)qdim * 2);
-        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.k_proj.bias", l);
-        p = qwen_tensor_ptr(&w, nm, NULL, NULL); if (p) memcpy(qkv_bcat + (size_t)qdim * 2, p, (size_t)kvdim * 2);
-        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.v_proj.bias", l);
-        p = qwen_tensor_ptr(&w, nm, NULL, NULL); if (p) memcpy(qkv_bcat + (size_t)(qdim + kvdim) * 2, p, (size_t)kvdim * 2);
-        if (!upload_weight(qkv_bcat, (size_t)(qdim + 2 * kvdim), 0, &L->qkv_b, NULL)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "model.layers.%d.self_attn.o_proj.weight", l);
-        p = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        if (!p || !upload_weight(p, (size_t)H * H, use_fp8, &L->o_w, &L->o_sc)) goto fail_load;
-
-        /* Fuse Gate & Up MLP weights */
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.gate_proj.weight", l);
-        const uint8_t *gw = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.up_proj.weight", l);
-        const uint8_t *uw = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        if (!gw || !uw) goto fail_load;
-        memcpy(gu_cat, gw, (size_t)I * H * 2);
-        memcpy(gu_cat + (size_t)I * H * 2, uw, (size_t)I * H * 2);
-        if (!upload_weight(gu_cat, (size_t)(2 * I) * H, use_fp8, &L->gu_w, &L->gu_sc)) goto fail_load;
-
-        snprintf(nm, sizeof(nm), "model.layers.%d.mlp.down_proj.weight", l);
-        p = qwen_tensor_ptr(&w, nm, NULL, NULL);
-        if (!p || !upload_weight(p, (size_t)H * I, use_fp8, &L->down_w, &L->down_sc)) goto fail_load;
+        const weight_part_t qkv[] = {
+            { layer_tensor(&w, l, "self_attn.q_proj.weight"), (size_t)qdim * H },
+            { layer_tensor(&w, l, "self_attn.k_proj.weight"), (size_t)kvdim * H },
+            { layer_tensor(&w, l, "self_attn.v_proj.weight"), (size_t)kvdim * H }
+        };
+        const weight_part_t bias[] = {
+            { layer_tensor(&w, l, "self_attn.q_proj.bias"), qdim },
+            { layer_tensor(&w, l, "self_attn.k_proj.bias"), kvdim },
+            { layer_tensor(&w, l, "self_attn.v_proj.bias"), kvdim }
+        };
+        const weight_part_t gu[] = {
+            { layer_tensor(&w, l, "mlp.gate_proj.weight"), (size_t)I * H },
+            { layer_tensor(&w, l, "mlp.up_proj.weight"), (size_t)I * H }
+        };
+        if (!upload_tensor(buf, layer_tensor(&w, l, "input_layernorm.weight"), H, &L->in_ln, NULL) ||
+            !upload_tensor(buf, layer_tensor(&w, l, "post_attention_layernorm.weight"), H, &L->post_ln, NULL) ||
+            !upload_weight(buf, qkv, 3, false, &L->qkv_w, use_fp8 ? &L->qkv_sc : NULL) ||
+            !upload_weight(buf, bias, 3, true, &L->qkv_b, NULL) ||
+            !upload_tensor(buf, layer_tensor(&w, l, "self_attn.o_proj.weight"), (size_t)H * H,
+                           &L->o_w, use_fp8 ? &L->o_sc : NULL) ||
+            !upload_weight(buf, gu, 2, false, &L->gu_w, use_fp8 ? &L->gu_sc : NULL) ||
+            !upload_tensor(buf, layer_tensor(&w, l, "mlp.down_proj.weight"), (size_t)H * I,
+                           &L->down_w, use_fp8 ? &L->down_sc : NULL)) goto fail_load;
     }
-
-    free(qkv_cat); free(qkv_bcat); free(gu_cat);
-    qwen_weights_close(&w);
-
-    /* Precompute RoPE cos/sin tables up to 2048 positions */
+    /* Reuse the staging buffer for RoPE tables up to 2048 positions. */
     g_mod.max_rope = 2048;
     int half = Dh / 2;
-    float *hcos = (float *)malloc((size_t)g_mod.max_rope * half * sizeof(float));
-    float *hsin = (float *)malloc((size_t)g_mod.max_rope * half * sizeof(float));
+    size_t table_bytes = (size_t)g_mod.max_rope * half * sizeof(float);
+    if (table_bytes > WEIGHT_CHUNK_BYTES / 2) goto fail_load;
+    float *hcos = (float *)buf;
+    float *hsin = (float *)(buf + table_bytes);
     for (int pos = 0; pos < g_mod.max_rope; pos++) {
         for (int i = 0; i < half; i++) {
             double inv_freq = 1.0 / pow((double)g_mod.cfg.rope_theta, (double)(2 * i) / (double)Dh);
@@ -1271,11 +1312,12 @@ static bool ensure_model_loaded(const char *model_spec, int use_fp8) {
             hsin[pos * half + i] = (float)sin(ang);
         }
     }
-    g_cu.cuMemAlloc(&g_mod.cos_tbl, (size_t)g_mod.max_rope * half * sizeof(float));
-    g_cu.cuMemAlloc(&g_mod.sin_tbl, (size_t)g_mod.max_rope * half * sizeof(float));
-    g_cu.cuMemcpyHtoD(g_mod.cos_tbl, hcos, (size_t)g_mod.max_rope * half * sizeof(float));
-    g_cu.cuMemcpyHtoD(g_mod.sin_tbl, hsin, (size_t)g_mod.max_rope * half * sizeof(float));
-    free(hcos); free(hsin);
+    if (g_cu.cuMemAlloc(&g_mod.cos_tbl, table_bytes) ||
+        g_cu.cuMemAlloc(&g_mod.sin_tbl, table_bytes) ||
+        g_cu.cuMemcpyHtoD(g_mod.cos_tbl, hcos, table_bytes) ||
+        g_cu.cuMemcpyHtoD(g_mod.sin_tbl, hsin, table_bytes)) goto fail_load;
+    free(buf);
+    qwen_weights_close(&w);
 
     g_mod.loaded = true;
     fprintf(stderr, "[KRAM Neural] Loaded %s (%dL H=%d %s) in %.2fs\n",
@@ -1284,9 +1326,8 @@ static bool ensure_model_loaded(const char *model_spec, int use_fp8) {
     return true;
 
 fail_load:
-    free(qkv_cat); free(qkv_bcat); free(gu_cat);
+    free(buf);
     qwen_weights_close(&w);
-    g_mod.loaded = true;
     unload_model(&g_mod);
     return false;
 }
@@ -1537,7 +1578,7 @@ static void encode_n_streams_rans(const uint32_t *cf, int n_steps, int B,
  * ============================================================================ */
 #define WARM_PREFIX 32
 
-bool kram_neural_compress(const uint8_t *raw, size_t len, const kram_neural_opts_t *opts, kram_buf_t *out) {
+static bool neural_compress(const uint8_t *raw, size_t len, const kram_neural_opts_t *opts, kram_buf_t *out) {
     const char *mspec = (opts && opts->model_spec && opts->model_spec[0]) ? opts->model_spec : "Qwen/Qwen2.5-0.5B";
     int L = (opts && opts->chunk_len > 0) ? opts->chunk_len : 512;
     int max_B = (opts && opts->batch_size > 0) ? opts->batch_size : 512;
@@ -1750,7 +1791,7 @@ bool kram_neural_compress(const uint8_t *raw, size_t len, const kram_neural_opts
     return true;
 }
 
-bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
+static bool neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
     if (len < 16 || memcmp(comp, "KRN6", 4) != 0) return false;
     size_t pos = 4;
     int use_fp8 = comp[pos++] & 1;
@@ -1784,7 +1825,8 @@ bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
     if (!buf_read_uvarint(comp, len, &pos, &esc_clen) || esc_clen > len - pos) return false;
     const uint8_t *esc_c = comp + pos;
 
-    if (esc_clen != len - pos || rbytes_len > UINT32_MAX || !ensure_model_loaded(mspec, use_fp8)) return false;
+    if (esc_clen != len - pos || rbytes_len > UINT32_MAX ||
+        !cuda_init_once() || !ensure_model_loaded(mspec, use_fp8)) return false;
     int B = (int)B64, L = (int)L64, W = (int)W64, P = (int)P64;
     int max_seq = P + L + 1;
     if (!ensure_scratch(&g_mod, B, max_seq)) return false;
@@ -1935,8 +1977,27 @@ bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
     return ok;
 }
 
+bool kram_neural_compress(const uint8_t *raw, size_t len, const kram_neural_opts_t *opts, kram_buf_t *out) {
+    lock_neural();
+    bool ok = neural_compress(raw, len, opts, out);
+    unlock_neural();
+    return ok;
+}
+
+bool kram_neural_decompress(const uint8_t *comp, size_t len, kram_buf_t *out) {
+    lock_neural();
+    bool ok = neural_decompress(comp, len, out);
+    unlock_neural();
+    return ok;
+}
+
 void kram_neural_shutdown(void) {
-    if (!g_cu.ok) return;
+    lock_neural();
+    if (!g_cu.ok) { unlock_neural(); return; }
+#ifdef _WIN32
+    InterlockedExchange(&cuda_ready, 0);
+#endif
+    g_cu.cuCtxSetCurrent(g_cu.ctx);
     unload_model(&g_mod);
     if (g_cu.d_lt_ws) g_cu.cuMemFree(g_cu.d_lt_ws);
     if (g_cu.mod) g_cu.cuModuleUnload(g_cu.mod);
@@ -1945,4 +2006,5 @@ void kram_neural_shutdown(void) {
     if (g_cu.stream) g_cu.cuStreamDestroy(g_cu.stream);
     if (g_cu.ctx) g_cu.cuCtxDestroy(g_cu.ctx);
     memset(&g_cu, 0, sizeof(g_cu));
+    unlock_neural();
 }

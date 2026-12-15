@@ -93,6 +93,19 @@ static inline uint32_t rd_u32le(const uint8_t *p) {
 static inline uint64_t rd_u64le(const uint8_t *p) {
     return (uint64_t)rd_u32le(p) | ((uint64_t)rd_u32le(p + 4) << 32);
 }
+
+/* Extend a known ARJ or RAR match a word at a time, including on unaligned input. */
+static inline size_t kram_match_len(const uint8_t *a, const uint8_t *b, size_t n, size_t limit) {
+    while (n + 8 <= limit) {
+        uint64_t x, y;
+        memcpy(&x, a + n, 8);
+        memcpy(&y, b + n, 8);
+        if (x != y) break;
+        n += 8;
+    }
+    while (n < limit && a[n] == b[n]) n++;
+    return n;
+}
 static inline uint32_t rd_u32be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
@@ -119,6 +132,8 @@ bool kram_write_file(const char *path, const uint8_t *data, size_t len);
 bool kram_mkdir(const char *path);
 bool kram_mkdirs_for_file(const char *filepath);
 int kram_cpu_count(void);
+/* Estimate this phase's share of free memory, in MiB. No reservation. */
+unsigned kram_work_mib(unsigned cap_mib);
 
 typedef void (*kram_par_fn)(size_t idx, void *ctx);
 void kram_parallel_for(size_t count, int max_threads, kram_par_fn fn, void *ctx);
@@ -150,6 +165,8 @@ typedef struct {
 } kram_output_t;
 bool kram_output_open(kram_output_t *out, const char *path);
 void kram_output_abort(kram_output_t *out);
+typedef bool (*kram_check_fn)(const char *temp_path, void *ctx);
+bool kram_output_finish_checked(kram_output_t *out, kram_check_fn check, void *ctx);
 bool kram_output_finish(kram_output_t *out, size_t expected_files, uint64_t expected_bytes);
 bool kram_write_archive(const char *path, kram_buf_t *data, size_t files, uint64_t bytes);
 #ifdef _WIN32
@@ -292,7 +309,8 @@ void tx_out_add_stream(kram_tx_out_t *o, kram_sclass_t sc, kram_buf_t *move_buf)
 void tx_out_add_child(kram_tx_out_t *o, kram_tx_out_t *move_child);
 void tx_out_free(kram_tx_out_t *o);
 
-void tx_forward(const char *path, const uint8_t *data, size_t len, int depth, kram_tx_out_t *out);
+/* The transform consumes input unless a later delta needs the original bytes. */
+void tx_forward(const char *path, kram_buf_t *input, int depth, bool keep_input, kram_tx_out_t *out);
 bool tx_inverse(kram_tx_kind_t kind, const uint8_t *meta, size_t meta_len,
                 const kram_buf_t *streams, size_t n_streams,
                 const kram_buf_t *children, size_t n_children,
@@ -409,9 +427,10 @@ void manifest_encode(const kram_manifest_t *m, kram_buf_t *out);
 bool manifest_decode(const uint8_t *data, size_t len, kram_manifest_t *out);
 
 typedef struct kram_chunk_pool kram_chunk_pool_t;
+uint32_t pool_text_window(kram_chunk_pool_t *p);
 kram_chunk_pool_t *pool_create(size_t file_count);
 void pool_destroy(kram_chunk_pool_t *p);
-void pool_add_stream(kram_chunk_pool_t *p, kram_sclass_t sc, const uint8_t *data, size_t len, kram_stream_recipe_t *out_recipe);
+void pool_add_stream(kram_chunk_pool_t *p, kram_sclass_t sc, kram_buf_t *input, kram_stream_recipe_t *out_recipe);
 void pool_build_buckets(kram_chunk_pool_t *p,
                         kram_sclass_t **out_classes, kram_buf_t **out_bufs, size_t *out_nbuckets,
                         kram_chunk_rec_t **out_chunks, size_t *out_nchunks,
@@ -419,14 +438,18 @@ void pool_build_buckets(kram_chunk_pool_t *p,
 
 /* Backends (Zstd, LZMA2, rANS, Neural) */
 bool zstd_compress_buf(const uint8_t *src, size_t len, int level, bool ldm, kram_buf_t *dst);
+bool zstd_compress_block(void **context, const uint8_t *src, size_t len, int level, kram_buf_t *dst);
+void zstd_free_block_context(void *context);
 bool zstd_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst);
 bool lzma2_compress_buf(const uint8_t *src, size_t len, int level, kram_buf_t *dst);
 bool lzma2_decompress_buf(const uint8_t *src, size_t len, kram_buf_t *dst);
+bool lzma2_decode_file(FILE *fp, size_t len, kram_buf_t *dst, size_t expected);
 
 uint64_t backend_cpu_work_units(kram_sclass_t sc, size_t len, kram_mode_t mode);
+/* For CODEC_STORE the caller already owns the bytes. Leave out_data empty. */
 bool backend_compress_cpu_prog(kram_sclass_t sc, const uint8_t *raw, size_t len, kram_mode_t mode,
                                kram_codec_t *out_codec, kram_buf_t *out_data,
-                               kram_prog_span_t *span);
+                               kram_prog_span_t *span, int max_threads, uint32_t window);
 bool backend_compress_cpu(kram_sclass_t sc, const uint8_t *raw, size_t len, kram_mode_t mode,
                           kram_codec_t *out_codec, kram_buf_t *out_data);
 bool backend_decompress_cpu(kram_codec_t codec, const uint8_t *comp, size_t len, kram_buf_t *out_raw, size_t limit);
@@ -547,6 +570,12 @@ bool kram_arc_pack_multi(const char **input_paths, size_t n_paths, const char *o
 /* Per-format list / extract-one / pack-list hooks */
 bool kram_list_krm(const char *archive_path, kram_arc_listing_t *out);
 bool kram_extract_one_krm(const char *archive_path, const char *entry_path, kram_buf_t *out);
+/* One caller owns a preview reader. Initialize to NULL and close on archive changes. */
+typedef struct kram_reader kram_reader_t;
+bool kram_preview_current(kram_reader_t *reader, const char *archive_path);
+bool kram_preview_krm(kram_reader_t **reader, const char *archive_path, const char *entry_path,
+                      uint64_t listed_size, uint32_t checksum, kram_buf_t *out);
+void kram_preview_close(kram_reader_t **reader);
 bool kram_pack_list(const kram_in_list_t *fl, const char *output_path, kram_mode_t mode,
                     const kram_neural_opts_t *nopts, kram_pack_stats_t *stats, bool quiet);
 
@@ -578,6 +607,32 @@ typedef struct {
 } kram_huff_dec_t;
 
 bool kram_huff_dec_init(kram_huff_dec_t *d, const uint8_t *lens, size_t n, int max_bits);
+
+/* Shared ZIP, ARJ and RAR reader. Only the directory parser borrows views.
+ * Between scans the cache is read-only and can be shared by file workers. */
+enum { KRAM_HEADER_WINDOW = 65536 + 64 }; /* SFX prefix plus signature or ZIP end record. */
+typedef struct {
+    FILE *fp;
+    size_t len, first, end;
+    uint8_t *cache;
+} kram_input_t;
+bool kram_input_open(kram_input_t *in, const char *path);
+void kram_input_close(kram_input_t *in);
+bool kram_input_read(kram_input_t *in, size_t offset, void *dst, size_t n);
+const uint8_t *kram_input_view(kram_input_t *in, size_t offset, size_t n);
+void kram_input_prefetch(kram_input_t *in, size_t entries);
+
+/* Memory-budgeted parallel producer -> ordered streaming emitter pipeline */
+typedef bool (*kram_pipe_produce_fn)(size_t i, void *slot, uint64_t *held_bytes, void *ctx);
+typedef bool (*kram_pipe_emit_fn)(size_t i, void *slot, void *ctx);
+typedef void (*kram_pipe_free_fn)(void *slot);
+uint64_t kram_format_budget(unsigned cap_mib);
+bool kram_ordered_pipeline(size_t count, size_t slot_size, const uint64_t *item_costs,
+                           uint64_t mem_budget,
+                           kram_pipe_produce_fn produce,
+                           kram_pipe_emit_fn emit,
+                           kram_pipe_free_fn cleanup,
+                           void *ctx);
 
 /* Unified Multi-Format Archive Operations */
 bool kram_arc_pack(const char *input_path, const char *output_path, kram_arc_fmt_t fmt,

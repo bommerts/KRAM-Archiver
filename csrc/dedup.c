@@ -2,7 +2,7 @@
 
 /* ============================================================================
  * KRAM Pure C Gear-Hash FastCDC + BLAKE3 Chunk Deduplication Pool
- * Preserves exact contiguous file insertion order (no chunk shuffling!).
+ * Stream recipes preserve the original sequence of chunks in every file.
  * ============================================================================ */
 
 #define CDC_MIN_SIZE  4096
@@ -52,14 +52,10 @@ typedef struct {
     uint8_t used;
 } hash_slot_t;
 
-typedef struct {
-    kram_sclass_t sclass;
-    kram_buf_t data;
-} pool_chunk_t;
-
 struct kram_chunk_pool {
     bool enable_cdc;
-    pool_chunk_t *chunks;
+    kram_buf_t buckets[SCLASS_COUNT];
+    kram_chunk_rec_t *chunks;
     size_t n_chunks;
     size_t cap_chunks;
 
@@ -95,7 +91,8 @@ static void ht_grow(kram_chunk_pool_t *p) {
     p->ht_cap = new_cap;
 }
 
-static uint32_t pool_intern(kram_chunk_pool_t *p, kram_sclass_t sc, const uint8_t *data, size_t len) {
+static uint32_t pool_intern(kram_chunk_pool_t *p, kram_sclass_t sc, const uint8_t *data, size_t len,
+                            kram_buf_t *whole) {
     uint8_t h[32];
     kram_blake3(data, len, h);
 
@@ -112,13 +109,19 @@ static uint32_t pool_intern(kram_chunk_pool_t *p, kram_sclass_t sc, const uint8_
 
     if (p->n_chunks == p->cap_chunks) {
         p->cap_chunks = p->cap_chunks ? p->cap_chunks * 2 : 1024;
-        p->chunks = (pool_chunk_t *)realloc(p->chunks, p->cap_chunks * sizeof(pool_chunk_t));
+        p->chunks = realloc(p->chunks, p->cap_chunks * sizeof(*p->chunks));
         if (!p->chunks) { fprintf(stderr, "OOM in dedup chunks\n"); exit(1); }
     }
     uint32_t cid = (uint32_t)p->n_chunks++;
-    p->chunks[cid].sclass = sc;
-    buf_init_cap(&p->chunks[cid].data, len);
-    buf_append(&p->chunks[cid].data, data, len);
+    /* Deduplicate against the original class, then append once in file order.
+     * Code and prose share a compression bucket, as in the v3 layout. */
+    kram_sclass_t group = sc == SCLASS_SOURCE_CODE ? SCLASS_TEXT_PROSE : sc;
+    kram_buf_t *bucket = &p->buckets[group];
+    p->chunks[cid] = (kram_chunk_rec_t){ (uint16_t)group, bucket->len, len };
+    if (whole && !bucket->len) {
+        *bucket = *whole;
+        buf_init(whole);
+    } else buf_append(bucket, data, len);
 
     memcpy(p->ht[idx].hash, h, 32);
     p->ht[idx].chunk_id = cid;
@@ -137,7 +140,7 @@ kram_chunk_pool_t *pool_create(size_t file_count) {
 
 void pool_destroy(kram_chunk_pool_t *p) {
     if (!p) return;
-    for (size_t i = 0; i < p->n_chunks; i++) buf_free(&p->chunks[i].data);
+    for (int i = 0; i < SCLASS_COUNT; i++) buf_free(&p->buckets[i]);
     free(p->chunks);
     free(p->ht);
     free(p);
@@ -149,13 +152,36 @@ static bool should_cdc_class(kram_sclass_t sc) {
             sc == SCLASS_RAW_BINARY || sc == SCLASS_EXECUTABLE_DATA);
 }
 
-void pool_add_stream(kram_chunk_pool_t *p, kram_sclass_t sc, const uint8_t *data, size_t len, kram_stream_recipe_t *out_recipe) {
+/* On a single large input, avoid a chunk list unless FastCDC finds real
+ * duplication. The table is a hint only. Normal chunk hashes still decide
+ * whether two chunks will share storage. */
+static bool has_repeated_chunks(const uint8_t *src, size_t len) {
+    const uint8_t *seen[4096] = {0};
+    size_t shared = 0;
+    for (size_t i = 0; i + CDC_MIN_SIZE <= len; ) {
+        size_t cut = fastcdc_cut(src + i, len - i);
+        uint64_t h = rd_u64le(src + i) * 0x9e3779b185ebca87ULL;
+        const uint8_t *prev = seen[h >> 52];
+        if (prev && !memcmp(prev, src + i, cut)) {
+            shared += cut;
+            if (shared >= len / 16) return true;
+        }
+        seen[h >> 52] = src + i;
+        i += cut;
+    }
+    return false;
+}
+
+void pool_add_stream(kram_chunk_pool_t *p, kram_sclass_t sc, kram_buf_t *input, kram_stream_recipe_t *out_recipe) {
+    const uint8_t *data = input->data;
+    size_t len = input->len;
     memset(out_recipe, 0, sizeof(*out_recipe));
     out_recipe->sclass = sc;
     out_recipe->raw_len = len;
     if (len == 0) return;
 
-    if (p->enable_cdc && len > CDC_MAX_SIZE && should_cdc_class(sc)) {
+    if (len > CDC_MAX_SIZE && should_cdc_class(sc) &&
+        (p->enable_cdc || (len >= 8u * 1024 * 1024 && has_repeated_chunks(data, len)))) {
         size_t cap = (len / CDC_MIN_SIZE) + 4;
         uint32_t *ids = (uint32_t *)malloc(cap * sizeof(uint32_t));
         size_t n = 0;
@@ -166,17 +192,91 @@ void pool_add_stream(kram_chunk_pool_t *p, kram_sclass_t sc, const uint8_t *data
                 cap *= 2;
                 ids = (uint32_t *)realloc(ids, cap * sizeof(uint32_t));
             }
-            ids[n++] = pool_intern(p, sc, data + off, cut);
+            ids[n++] = pool_intern(p, sc, data + off, cut, NULL);
             off += cut;
         }
         out_recipe->chunk_ids = ids;
         out_recipe->n_chunks = n;
     } else {
         uint32_t *ids = (uint32_t *)malloc(sizeof(uint32_t));
-        ids[0] = pool_intern(p, sc, data, len);
+        ids[0] = pool_intern(p, sc, data, len, input);
         out_recipe->chunk_ids = ids;
         out_recipe->n_chunks = 1;
     }
+}
+
+/* Sample long matches to find chunks that repeat distant passages (e.g.
+ * documentation shared with source files). Insert those chunks after the
+ * matching MiB of text so a small dictionary can still find the repeats.
+ * Only physical offsets change. File order, chunk IDs and recipes stay put. */
+typedef struct { size_t id, group; } text_chunk_t;
+
+static int compare_text_chunks(const void *a, const void *b) {
+    const text_chunk_t *x = a, *y = b;
+    if (x->group != y->group) return x->group > y->group ? 1 : -1;
+    return (x->id > y->id) - (x->id < y->id);
+}
+
+uint32_t pool_text_window(kram_chunk_pool_t *p) {
+    const uint32_t local = 2560u * 1024, extended = 4u * 1024 * 1024;
+    kram_buf_t *text = &p->buckets[SCLASS_TEXT_PROSE];
+    if (text->len < 2 * local || text->len > UINT32_MAX) return 0;
+    /* A single file or a heavily deduplicated stream has already retained
+     * its natural order. Keep its whole dictionary when it fits. */
+    if (!p->enable_cdc || p->dedup_saved >= text->len)
+        return text->len <= 8u * 1024 * 1024 ? (uint32_t)text->len : 0;
+    uint32_t *seen = calloc(1u << 18, sizeof(*seen));
+    text_chunk_t *order = malloc(p->n_chunks * sizeof(*order));
+    if (!seen || !order) { free(seen); free(order); return 0; }
+
+    size_t n = 0, moved = 0, distant = 0;
+    for (size_t i = 0; i < p->n_chunks; i++) {
+        const kram_chunk_rec_t *c = &p->chunks[i];
+        if (c->bucket_id != SCLASS_TEXT_PROSE) continue;
+        size_t start = (size_t)c->offset_in_bucket, end = start + (size_t)c->len;
+        size_t hits = 0, group = 2 * (start >> 20);
+        uint64_t positions = 0;
+        for (size_t j = start; j + 32 <= end; j++) {
+            const uint8_t *s = text->data + j;
+            uint64_t h = (rd_u64le(s) ^ rd_u64le(s + 8)) * 0x9e3779b185ebca87ULL;
+            if (h & 31) continue;
+            uint32_t prev = seen[h >> 46];
+            seen[h >> 46] = (uint32_t)j;
+            if (prev && (uint64_t)prev + local < start && !memcmp(text->data + prev, s, 32)) {
+                hits++;
+                positions += prev;
+                if (j - prev > extended) distant++;
+            }
+        }
+        /* One sample in 32, with at least 5 percent distant matches. */
+        if (hits >= 2 && hits * 32 * 20 > c->len) {
+            group = 2 * (size_t)((positions / hits) >> 20) + 1;
+            moved += (size_t)c->len;
+        }
+        order[n++] = (text_chunk_t){i, group};
+    }
+    free(seen);
+    /* Preserve the original layout if few chunks benefit or if most of
+     * the data would have to move. */
+    if (moved < text->len / 16 || moved > text->len / 4) {
+        free(order);
+        return distant * 32 < text->len / 256 ? extended : 0;
+    }
+    uint8_t *data = malloc(text->len);
+    if (!data) { free(order); return 0; }
+    qsort(order, n, sizeof(*order), compare_text_chunks);
+    size_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        kram_chunk_rec_t *c = &p->chunks[order[i].id];
+        memcpy(data + off, text->data + c->offset_in_bucket, (size_t)c->len);
+        c->offset_in_bucket = off;
+        off += (size_t)c->len;
+    }
+    free(order);
+    free(text->data);
+    text->data = data;
+    text->cap = text->len;
+    return local;
 }
 
 void pool_build_buckets(kram_chunk_pool_t *p,
@@ -186,17 +286,9 @@ void pool_build_buckets(kram_chunk_pool_t *p,
     int class_to_bid[SCLASS_COUNT];
     for (int i = 0; i < SCLASS_COUNT; i++) class_to_bid[i] = -1;
 
-    size_t class_bytes[SCLASS_COUNT] = {0};
-    for (size_t i = 0; i < p->n_chunks; i++) {
-        /* Pool TextProse & SourceCode together: docstrings/comments share vocabulary
-         * across prose & code (saves ~135KB on LZMA2 + consolidates GPU neural batches!) */
-        if (p->chunks[i].sclass == SCLASS_SOURCE_CODE) p->chunks[i].sclass = SCLASS_TEXT_PROSE;
-        class_bytes[p->chunks[i].sclass] += p->chunks[i].data.len;
-    }
-
     size_t nb = 0;
     for (int i = 0; i < SCLASS_COUNT; i++) {
-        if (class_bytes[i] > 0) class_to_bid[i] = (int)(nb++);
+        if (p->buckets[i].len) class_to_bid[i] = (int)(nb++);
     }
 
     kram_sclass_t *classes = nb ? (kram_sclass_t *)malloc(nb * sizeof(kram_sclass_t)) : NULL;
@@ -205,23 +297,19 @@ void pool_build_buckets(kram_chunk_pool_t *p,
         int bid = class_to_bid[i];
         if (bid >= 0) {
             classes[bid] = (kram_sclass_t)i;
-            buf_init_cap(&bufs[bid], class_bytes[i]);
+            bufs[bid] = p->buckets[i];
+            buf_init(&p->buckets[i]);
         }
     }
 
-    kram_chunk_rec_t *recs = p->n_chunks ? (kram_chunk_rec_t *)calloc(p->n_chunks, sizeof(kram_chunk_rec_t)) : NULL;
-    for (size_t i = 0; i < p->n_chunks; i++) {
-        int bid = class_to_bid[p->chunks[i].sclass];
-        recs[i].bucket_id = (uint16_t)bid;
-        recs[i].offset_in_bucket = bufs[bid].len;
-        recs[i].len = p->chunks[i].data.len;
-        buf_append(&bufs[bid], p->chunks[i].data.data, p->chunks[i].data.len);
-    }
+    for (size_t i = 0; i < p->n_chunks; i++)
+        p->chunks[i].bucket_id = (uint16_t)class_to_bid[p->chunks[i].bucket_id];
 
     *out_classes = classes;
     *out_bufs = bufs;
     *out_nbuckets = nb;
-    *out_chunks = recs;
+    *out_chunks = p->chunks;
+    p->chunks = NULL;
     *out_nchunks = p->n_chunks;
     *out_saved = p->dedup_saved;
 }

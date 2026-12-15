@@ -97,6 +97,20 @@ typedef struct {
     RECT rc;
 } menu_tab_t;
 
+/* A worker owns this record until it signals readiness. In particular,
+ * it never reads list rows, which can disappear during a filter or reload. */
+typedef struct {
+    char archive[KRAM_PATH_CAP];
+    char entry[KRAM_PATH_CAP];
+    uint64_t size;
+    uint32_t checksum;
+    kram_reader_t *reader;
+    kram_buf_t data;
+    HWND window;
+    volatile LONG ready;
+    bool ok;
+} krm_preview_t;
+
 typedef struct {
     HWND hwnd;
     HWND h_addr, h_filter, h_list, h_header, h_preview, h_popout;
@@ -151,9 +165,14 @@ typedef struct {
     RECT rc_insp_card;
     RECT rc_status;
 
-    /* Cached preview payload for current selection */
+    /* One reader per open archive and one verified file for Quick View. */
     char preview_name[1024];
-    kram_buf_t preview_data;
+    krm_preview_t preview;
+    HANDLE preview_thread;
+    bool preview_timer;
+    bool discard_preview;
+    bool popout_pending;
+    bool refreshing_list;
 
     /* Pending auto-update banner & prompt state */
     int     upd_state; /* 0 = none, 1 = downloading, 2 = ready, 3 = installing */
@@ -169,11 +188,16 @@ typedef struct {
     bool    shell_busy;
 } main_state_t;
 
+#define KRAM_PREVIEW_TIMER 1
+#define LIVE_PREVIEW_LIMIT (16u * 1024 * 1024)
+#define QUICK_VIEW_LIMIT (256u * 1024 * 1024)
+
 #define WM_KRAM_AUTO_UPDATE_READY  (WM_APP + 30)
 #define WM_KRAM_UPDATE_FOUND       (WM_APP + 31)
 #define WM_KRAM_SHOW_UPDATE_PROMPT (WM_APP + 32)
 #define WM_KRAM_SHELL_DONE         (WM_APP + 33)
 #define WM_KRAM_MANUAL_UPD_DONE    (WM_APP + 34)
+#define WM_KRAM_PREVIEW_READY      (WM_APP + 35)
 
 typedef struct {
     HWND main_hwnd;
@@ -484,7 +508,10 @@ static void populate_sidebar(main_state_t *st) {
     #undef SB_ADD
 }
 
+static void update_live_preview(main_state_t *st);
+
 static void refresh_listview_ui(main_state_t *st) {
+    st->refreshing_list = true;
     SendMessageW(st->h_list, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(st->h_list);
 
@@ -543,6 +570,8 @@ static void refresh_listview_ui(main_state_t *st) {
             }
         }
     }
+    st->refreshing_list = false;
+    update_live_preview(st);
     InvalidateRect(st->h_list, NULL, TRUE);
     InvalidateRect(st->hwnd, &st->rc_status, FALSE);
     InvalidateRect(st->hwnd, &st->rc_insp_card, FALSE);
@@ -725,15 +754,39 @@ static void push_history(main_state_t *st) {
     st->hist_len++;
 }
 
+static void clear_preview_file(krm_preview_t *p) {
+    buf_free(&p->data);
+    p->entry[0] = 0;
+    p->ok = false;
+}
+
+static void stop_preview_timer(main_state_t *st) {
+    if (st->preview_timer) KillTimer(st->hwnd, KRAM_PREVIEW_TIMER);
+    st->preview_timer = false;
+}
+
+static void close_archive_preview(main_state_t *st) {
+    st->popout_pending = false;
+    if (st->preview_thread) {
+        st->discard_preview = true;
+        return;
+    }
+    stop_preview_timer(st);
+    st->discard_preview = false;
+    clear_preview_file(&st->preview);
+    kram_preview_close(&st->preview.reader);
+}
+
 static void nav_open_dir(main_state_t *st, const char *dir, bool record_hist) {
     DWORD attr = GetFileAttributesA(dir);
     if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
     if (record_hist) push_history(st);
+    close_archive_preview(st);
     st->in_archive = false;
     st->arc_path[0] = 0;
     st->arc_subdir[0] = 0;
     kram_arc_listing_free(&st->listing);
-    snprintf(st->cur_dir, sizeof(st->cur_dir), "%s", dir);
+    if (dir != st->cur_dir) snprintf(st->cur_dir, sizeof(st->cur_dir), "%s", dir);
     st->filter_text[0] = 0;
     SetWindowTextW(st->h_filter, L"");
     reload_view(st);
@@ -746,10 +799,11 @@ static void nav_open_archive(main_state_t *st, const char *arc_path, bool record
         return;
     }
     if (record_hist) push_history(st);
+    close_archive_preview(st);
     kram_arc_listing_free(&st->listing);
     st->listing = lst;
     st->in_archive = true;
-    snprintf(st->arc_path, sizeof(st->arc_path), "%s", arc_path);
+    if (arc_path != st->arc_path) snprintf(st->arc_path, sizeof(st->arc_path), "%s", arc_path);
     st->arc_subdir[0] = 0;
     parent_dir_copy(arc_path, st->cur_dir, sizeof(st->cur_dir));
     st->filter_text[0] = 0;
@@ -787,10 +841,132 @@ static void nav_back(main_state_t *st) {
 /* ============================================================================
  * Live Inspector Quick-Preview Loader
  * ============================================================================ */
-static void update_live_preview(main_state_t *st) {
-    if (!st->show_inspector) return;
+static void render_live_preview(main_state_t *st, const kram_buf_t *data);
+
+static bool inspector_visible(const main_state_t *st) {
+    return st->show_inspector && !IsRectEmpty(&st->rc_inspector);
+}
+
+static DWORD WINAPI krm_preview_worker(LPVOID arg) {
+    krm_preview_t *p = (krm_preview_t *)arg;
+    HWND window = p->window;
+    if (!p->ok || !kram_preview_current(p->reader, p->archive)) {
+        buf_free(&p->data);
+        p->ok = kram_preview_krm(&p->reader, p->archive, p->entry, p->size, p->checksum, &p->data);
+    }
+    /* Return ownership before waking the UI. Never touch p after this. */
+    InterlockedExchange(&p->ready, 1);
+    PostMessageW(window, WM_KRAM_PREVIEW_READY, 0, 0);
+    return 0;
+}
+
+static void preview_failed(main_state_t *st) {
+    bool popout = st->popout_pending;
+    st->popout_pending = false;
+    if (inspector_visible(st)) SetWindowTextW(st->h_preview, L"(Unable to preview file)");
+    if (popout) gui_msgbox(st->hwnd, L"Unable to open file for preview.", L"KRAM", MB_ICONWARNING);
+}
+
+/* Only the current selection is pending. A short timer merges initial selection
+ * changes and also covers completion messages missed during a modal dialog. */
+static void service_krm_preview(main_state_t *st) {
+    /* Already queued timer messages can arrive after KillTimer. */
+    if (!st->preview_timer || !IsWindowEnabled(st->hwnd)) return;
+    krm_preview_t *p = &st->preview;
+    bool finished = false;
+    if (st->preview_thread) {
+        if (!InterlockedCompareExchange(&p->ready, 0, 0)) return;
+        CloseHandle(st->preview_thread);
+        st->preview_thread = NULL;
+        if (st->discard_preview) {
+            clear_preview_file(p);
+            kram_preview_close(&p->reader);
+            st->discard_preview = false;
+        } else finished = true;
+    }
+
     int sel = ListView_GetNextItem(st->h_list, -1, LVNI_SELECTED);
-    buf_free(&st->preview_data);
+    const view_row_t *r = sel >= 0 && (size_t)sel < st->n_rows ? &st->rows[sel] : NULL;
+    bool popout = st->popout_pending;
+    if (!r || !r->is_archive_entry || st->listing.fmt != ARC_FMT_KRM ||
+        r->kind == ROW_DIR || r->kind == ROW_PARENT || r->raw_size > QUICK_VIEW_LIMIT ||
+        (!popout && (!inspector_visible(st) || r->raw_size > LIVE_PREVIEW_LIMIT))) {
+        stop_preview_timer(st);
+        st->popout_pending = false;
+        clear_preview_file(p);
+        return;
+    }
+
+    bool same = !strcmp(p->entry, r->full_path) && !strcmp(p->archive, st->arc_path) &&
+                p->size == r->raw_size && p->checksum == r->checksum;
+    bool valid = finished && same && p->ok && p->data.len == r->raw_size;
+    /* A failed decode for this selection must not automatically retry. */
+    if (!same || !finished) {
+        if (!same) clear_preview_file(p);
+        strcpy(p->archive, st->arc_path);
+        if (strlen(r->full_path) < sizeof(p->entry)) {
+            strcpy(p->entry, r->full_path);
+            p->size = r->raw_size;
+            p->checksum = r->checksum;
+            p->window = st->hwnd;
+            InterlockedExchange(&p->ready, 0);
+            st->preview_thread = CreateThread(NULL, 0, krm_preview_worker, p, 0, NULL);
+            if (st->preview_thread) return;
+        }
+    }
+
+    stop_preview_timer(st);
+    if (!valid) {
+        clear_preview_file(p);
+        kram_preview_close(&p->reader);
+        preview_failed(st);
+        return;
+    }
+    st->popout_pending = false;
+    if (inspector_visible(st) && p->data.len <= LIVE_PREVIEW_LIMIT)
+        render_live_preview(st, &p->data);
+    if (popout) {
+        /* Keep the dialog's bytes alive even if its modal message loop
+         * processes a navigation or a refresh. Cache only small entries. */
+        kram_buf_t shown = p->data;
+        buf_init(&p->data);
+        if (shown.len > LIVE_PREVIEW_LIMIT) clear_preview_file(p);
+        gui_show_preview_dialog(st->hwnd, r->name, shown.data, shown.len);
+        if (!st->preview_thread && p->ok) p->data = shown;
+        else buf_free(&shown);
+    }
+}
+
+static void request_krm_preview(main_state_t *st, const view_row_t *r, bool popout) {
+    bool show_loading = inspector_visible(st) && r->raw_size <= LIVE_PREVIEW_LIMIT;
+    st->popout_pending = popout;
+    if (!st->preview_thread) {
+        st->preview_timer = SetTimer(st->hwnd, KRAM_PREVIEW_TIMER, 35, NULL) != 0;
+        if (!st->preview_timer) {
+            preview_failed(st);
+            return;
+        }
+        if (popout || st->preview.reader) {
+            service_krm_preview(st);
+            if (!st->preview_thread) return;
+        }
+    }
+    if (show_loading) {
+        SetWindowTextW(st->h_preview, L"Loading preview...");
+        InvalidateRect(st->hwnd, &st->rc_inspector, FALSE);
+    }
+}
+
+static void update_live_preview(main_state_t *st) {
+    st->popout_pending = false;
+    int sel = ListView_GetNextItem(st->h_list, -1, LVNI_SELECTED);
+    if (!st->preview_thread) {
+        stop_preview_timer(st);
+        if (st->preview.ok && (sel < 0 || (size_t)sel >= st->n_rows ||
+            strcmp(st->preview.entry, st->rows[sel].full_path)))
+            clear_preview_file(&st->preview);
+    }
+    if (!inspector_visible(st)) return;
     st->preview_name[0] = 0;
 
     if (sel < 0 || (size_t)sel >= st->n_rows) {
@@ -807,36 +983,45 @@ static void update_live_preview(main_state_t *st) {
     }
 
     snprintf(st->preview_name, sizeof(st->preview_name), "%s", r->name);
-    if (r->raw_size > 16ULL * 1024ULL * 1024ULL) {
+    if (r->raw_size > LIVE_PREVIEW_LIMIT) {
         SetWindowTextW(st->h_preview, L"File is larger than 16 MB.\r\nClick 'View' to inspect on demand.");
         InvalidateRect(st->hwnd, &st->rc_inspector, FALSE);
         return;
     }
 
+    if (r->is_archive_entry && st->listing.fmt == ARC_FMT_KRM) {
+        request_krm_preview(st, r, false);
+        return;
+    }
+
+    kram_buf_t data = {0};
     bool ok = false;
     if (r->is_archive_entry) {
-        ok = kram_arc_extract_one(st->arc_path, r->full_path, &st->preview_data);
+        ok = kram_arc_extract_one(st->arc_path, r->full_path, &data);
     } else {
         /* Read first 64 KB directly for instant disk preview */
         FILE *fp = kram_open_read(r->full_path);
         if (fp) {
             size_t cap = (r->raw_size > 65536) ? 65536 : (size_t)r->raw_size;
-            buf_init_cap(&st->preview_data, cap);
-            if (cap > 0) st->preview_data.len = fread(st->preview_data.data, 1, cap, fp);
+            buf_init_cap(&data, cap);
+            if (cap > 0) data.len = fread(data.data, 1, cap, fp);
             fclose(fp);
             ok = true;
         }
     }
 
-    if (!ok) {
+    if (ok) render_live_preview(st, &data);
+    else {
         SetWindowTextW(st->h_preview, L"(Unable to preview file)");
         InvalidateRect(st->hwnd, &st->rc_inspector, FALSE);
-        return;
     }
+    buf_free(&data);
+}
 
+static void render_live_preview(main_state_t *st, const kram_buf_t *data) {
     /* Render concise UTF-8 text or hex snippet (up to 16 KB) into preview box */
-    size_t n = st->preview_data.len;
-    const uint8_t *d = st->preview_data.data;
+    size_t n = data->len;
+    const uint8_t *d = data->data;
     bool bin = false;
     size_t chk = (n > 2048) ? 2048 : n;
     for (size_t i = 0; i < chk; i++) {
@@ -1091,8 +1276,12 @@ static void action_quick_view_selected(main_state_t *st) {
     const view_row_t *r = &st->rows[sel];
     if (r->kind == ROW_DIR || r->kind == ROW_PARENT) return;
 
-    if (r->raw_size > 256u * 1024 * 1024) {
+    if (r->raw_size > QUICK_VIEW_LIMIT) {
         gui_msgbox(st->hwnd, L"Files over 256 MB are too large for preview.", L"KRAM", MB_ICONINFORMATION);
+        return;
+    }
+    if (r->is_archive_entry && st->listing.fmt == ARC_FMT_KRM) {
+        request_krm_preview(st, r, true);
         return;
     }
     kram_buf_t data;
@@ -1101,6 +1290,7 @@ static void action_quick_view_selected(main_state_t *st) {
               kram_arc_extract_one(st->arc_path, r->full_path, &data) :
               kram_read_file(r->full_path, &data);
     if (!ok) {
+        buf_free(&data);
         gui_msgbox(st->hwnd, L"Unable to open file for preview.", L"KRAM", MB_ICONWARNING);
         return;
     }
@@ -2462,10 +2652,20 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 PostMessageW(hwnd, WM_KRAM_SHOW_UPDATE_PROMPT, 0, 0);
             }
             return 0;
-        case WM_SIZE:
+        case WM_KRAM_PREVIEW_READY:
+            if (st->preview_thread) service_krm_preview(st);
+            return 0;
+        case WM_TIMER:
+            if (wp == KRAM_PREVIEW_TIMER) service_krm_preview(st);
+            break;
+        case WM_SIZE: {
+            bool was_visible = inspector_visible(st);
             layout_main(st, LOWORD(lp), HIWORD(lp));
+            if (!was_visible && inspector_visible(st) && !st->popout_pending)
+                update_live_preview(st);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
+        }
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
@@ -2598,9 +2798,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             int code = HIWORD(wp);
             if (id == IDC_FILTER_EDIT && code == EN_CHANGE) {
                 wchar_t wf[128];
+                char filter[sizeof(st->filter_text)];
                 GetWindowTextW(st->h_filter, wf, 128);
-                gui_w2a(wf, st->filter_text, sizeof(st->filter_text));
-                reload_view(st);
+                gui_w2a(wf, filter, sizeof(filter));
+                if (strcmp(filter, st->filter_text)) {
+                    strcpy(st->filter_text, filter);
+                    reload_view(st);
+                }
                 return 0;
             }
             if (id == IDC_POPOUT_BTN) {
@@ -2626,7 +2830,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     else { st->sort_col = lv->iSubItem; st->sort_asc = true; }
                     reload_view(st);
                     InvalidateRect(st->h_header, NULL, TRUE);
-                } else if (nm->code == LVN_ITEMCHANGED) {
+                } else if (nm->code == LVN_ITEMCHANGED && !st->refreshing_list) {
                     NMLISTVIEW *lv = (NMLISTVIEW *)lp;
                     if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) {
                         update_live_preview(st);
@@ -2658,6 +2862,7 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_DESTROY:
+            stop_preview_timer(st);
             PostQuitMessage(0);
             return 0;
     }
@@ -2870,7 +3075,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
-    update_live_preview(&state);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -2878,7 +3082,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR lpCmdLine, int nC
         DispatchMessageW(&msg);
     }
 
-    buf_free(&state.preview_data);
+    if (state.preview_thread) {
+        WaitForSingleObject(state.preview_thread, INFINITE);
+        CloseHandle(state.preview_thread);
+        state.preview_thread = NULL;
+    }
+    close_archive_preview(&state);
     rows_clear(&state);
     free(state.rows);
     kram_arc_listing_free(&state.listing);
