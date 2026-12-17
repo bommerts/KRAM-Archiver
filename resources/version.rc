@@ -1,0 +1,28 @@
+// Version, original filename and file type are provided by build.rs.
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION KRAM_VERSION_NUM
+ PRODUCTVERSION KRAM_VERSION_NUM
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE KRAM_FILE_TYPE
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "KRAM"
+            VALUE "FileDescription", KRAM_DESCRIPTION
+            VALUE "FileVersion", KRAM_VERSION_STR
+            VALUE "InternalName", KRAM_FILENAME
+            VALUE "OriginalFilename", KRAM_FILENAME
+            VALUE "ProductName", "KRAM Archiver"
+            VALUE "ProductVersion", KRAM_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -2,13 +2,13 @@ Source: kram-archiver
 Section: utils
 Priority: optional
 Maintainer: KRAM Contributors <noreply@github.com>
-Build-Depends: debhelper-compat (= 13), zlib1g-dev, libzstd-dev, liblzma-dev
+Build-Depends: debhelper-compat (= 13), cargo, rustc, zlib1g-dev, libzstd-dev, liblzma-dev
 Standards-Version: 4.6.2
-Homepage: https://github.com/bommerts/KRAM
+Homepage: https://github.com/bommerts/KRAM-Archiver
 Rules-Requires-Root: no
 
 Package: kram-archiver
-Architecture: any
+Architecture: amd64
 Depends: ${shlibs:Depends}, ${misc:Depends}
 Provides: kram
 Description: Multi-format lossless archiver (.kram, .krm, .zip, .rar, .arj)

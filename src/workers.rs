@@ -1,0 +1,613 @@
+//! Bounded CPU workers for parallel loops and ordered archive output.
+//!
+//! The caller owns the jobs, input buffers and callback context. All native
+//! worker handles are joined before any of that storage leaves scope.
+use crate::*;
+use alloc::vec::Vec;
+use core::{
+    cell::UnsafeCell,
+    ptr::null_mut,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+const MAX_THREADS: usize = 32;
+const MAX_SLOTS: usize = 1024;
+
+#[cfg(windows)]
+type Handle = *mut c_void;
+#[cfg(target_os = "linux")]
+type Handle = u64;
+#[cfg(windows)]
+type ThreadResult = u32;
+#[cfg(target_os = "linux")]
+type ThreadResult = *mut c_void;
+type EntryPoint = unsafe extern "C" fn(*mut c_void) -> ThreadResult;
+
+struct Threads {
+    handles: [Handle; MAX_THREADS],
+    count: usize,
+}
+
+impl Threads {
+    /// The caller keeps arg alive and stationary until this group is dropped.
+    unsafe fn start(n: usize, entry: EntryPoint, arg: *mut c_void) -> Self {
+        let mut group = Self {
+            handles: core::mem::zeroed(),
+            count: 0,
+        };
+        for _ in 0..n.min(MAX_THREADS) {
+            let handle = &mut group.handles[group.count];
+            #[cfg(windows)]
+            {
+                *handle = CreateThread(null_mut(), 0, Some(entry), arg, 0, null_mut());
+                if !handle.is_null() {
+                    group.count += 1;
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if pthread_create(handle, null_mut(), Some(entry), arg) == 0 {
+                group.count += 1;
+            }
+        }
+        group
+    }
+}
+
+impl Drop for Threads {
+    fn drop(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        // A failed join would leave a worker with dangling pointers into
+        // the caller's stack. Never release those objects while it can run.
+        unsafe {
+            #[cfg(windows)]
+            {
+                let status = WaitForMultipleObjects(
+                    self.count as u32,
+                    self.handles.as_mut_ptr(),
+                    1,
+                    u32::MAX,
+                );
+                for &h in &self.handles[..self.count] {
+                    if status != 0 && WaitForSingleObject(h, u32::MAX) != 0 {
+                        abort();
+                    }
+                    CloseHandle(h);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            for &thread in &self.handles[..self.count] {
+                if pthread_join(thread, null_mut()) != 0 {
+                    abort();
+                }
+            }
+        }
+    }
+}
+
+type TaskFn = unsafe extern "C" fn(usize, *mut c_void);
+struct Job {
+    spread: bool,
+    next: AtomicUsize,
+    count: usize,
+    task: TaskFn,
+    context: *mut c_void,
+}
+
+unsafe extern "C" fn run_job(arg: *mut c_void) -> ThreadResult {
+    let job = &*arg.cast::<Job>();
+    loop {
+        // Only the index must be unique. Joining publishes the results.
+        let i = job.next.fetch_add(1, Relaxed);
+        if i >= job.count {
+            break;
+        }
+        let index = if job.spread {
+            spread_index(i, job.count)
+        } else {
+            i
+        };
+        (job.task)(index, job.context);
+    }
+    core::mem::zeroed()
+}
+
+pub(crate) unsafe fn kram_parallel_for(
+    count: usize,
+    max_threads: i32,
+    task: Option<TaskFn>,
+    context: *mut c_void,
+) {
+    if let Some(task) = task {
+        parallel_entries(count, max_threads, false, task, context);
+    }
+}
+
+// Start the largest job from each stride first. Only the work list
+// changes. Callers that need a stable output order queue indices.
+pub(crate) fn heavy_first<T>(jobs: &mut [T], workers: usize, cost: impl Fn(&T) -> usize) {
+    if workers <= 1 {
+        return;
+    }
+    for i in workers..jobs.len() {
+        let lane = i % workers;
+        if cost(&jobs[i]) > cost(&jobs[lane]) {
+            jobs.swap(i, lane);
+        }
+    }
+}
+
+// Nearby entries tend to share a parent folder. Take turns across 32
+// contiguous slices of the list to avoid making every writer wait for
+// the same directory. Give the first few slices one extra item each.
+#[inline]
+fn spread_index(i: usize, count: usize) -> usize {
+    const LANES: usize = 32;
+    let lane = i % LANES;
+    lane * (count / LANES) + lane.min(count % LANES) + i / LANES
+}
+
+// Only independent extraction jobs may be reordered. Each callback uses
+// the original index for both its input and its private result slot.
+pub(crate) unsafe fn parallel_entries(
+    count: usize,
+    max_threads: i32,
+    spread: bool,
+    task: TaskFn,
+    context: *mut c_void,
+) {
+    if count == 0 {
+        return;
+    }
+    let limit = count.min(max_threads.clamp(1, MAX_THREADS as i32) as usize);
+    let workers = if limit == 1 {
+        1
+    } else {
+        limit.min(kram_cpu_count().max(1) as usize)
+    };
+    if workers == 1 {
+        for i in 0..count {
+            task(i, context);
+        }
+        return;
+    }
+    let job = Job {
+        spread: spread && count >= 64,
+        next: AtomicUsize::new(0),
+        count,
+        task,
+        context,
+    };
+    let arg = (&raw const job).cast_mut().cast::<c_void>();
+    let threads = Threads::start(workers - 1, run_job, arg);
+    // The caller consumes any unclaimed work even if no thread started.
+    run_job(arg);
+    drop(threads);
+}
+
+pub(crate) unsafe fn kram_format_budget(cap_mib: u32) -> u64 {
+    u64::from(kram_work_mib(cap_mib)) << 20
+}
+
+#[cfg(windows)]
+type Mutex = _RTL_CRITICAL_SECTION;
+#[cfg(windows)]
+type Condition = _RTL_CONDITION_VARIABLE;
+#[cfg(target_os = "linux")]
+type Mutex = pthread_mutex_t;
+#[cfg(target_os = "linux")]
+type Condition = pthread_cond_t;
+
+struct Gate {
+    mutex: UnsafeCell<Mutex>,
+    space: UnsafeCell<Condition>,
+    ready: UnsafeCell<Condition>,
+    state: UnsafeCell<Queue>,
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Space,
+    Ready,
+}
+
+impl Gate {
+    // Initialize in place, after the pipeline has reached its final address.
+    unsafe fn initialize(&self) -> bool {
+        #[cfg(windows)]
+        {
+            InitializeCriticalSection(self.mutex.get());
+            InitializeConditionVariable(self.space.get());
+            InitializeConditionVariable(self.ready.get());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if pthread_mutex_init(self.mutex.get(), null_mut()) != 0 {
+                return false;
+            }
+            if pthread_cond_init(self.space.get(), null_mut()) != 0 {
+                pthread_mutex_destroy(self.mutex.get());
+                return false;
+            }
+            if pthread_cond_init(self.ready.get(), null_mut()) != 0 {
+                pthread_cond_destroy(self.space.get());
+                pthread_mutex_destroy(self.mutex.get());
+                return false;
+            }
+        }
+        true
+    }
+
+    unsafe fn destroy(&self) {
+        #[cfg(windows)]
+        DeleteCriticalSection(self.mutex.get());
+        #[cfg(target_os = "linux")]
+        {
+            pthread_cond_destroy(self.ready.get());
+            pthread_cond_destroy(self.space.get());
+            pthread_mutex_destroy(self.mutex.get());
+        }
+    }
+
+    fn lock(&self) -> Locked<'_> {
+        unsafe {
+            #[cfg(windows)]
+            EnterCriticalSection(self.mutex.get());
+            #[cfg(target_os = "linux")]
+            if pthread_mutex_lock(self.mutex.get()) != 0 {
+                abort();
+            }
+        }
+        Locked(self)
+    }
+
+    fn condition(&self, event: Event) -> *mut Condition {
+        match event {
+            Event::Space => self.space.get(),
+            Event::Ready => self.ready.get(),
+        }
+    }
+}
+
+// Waiting needs an exclusive borrow of the guard. Rust therefore cannot
+// keep a borrow of the queue across a wait that releases the lock.
+struct Locked<'a>(&'a Gate);
+
+impl Locked<'_> {
+    fn queue(&mut self) -> &mut Queue {
+        unsafe { &mut *self.0.state.get() }
+    }
+
+    fn wait(&mut self, event: Event) {
+        let condition = self.0.condition(event);
+        unsafe {
+            #[cfg(windows)]
+            if SleepConditionVariableCS(condition, self.0.mutex.get(), u32::MAX) == 0 {
+                abort();
+            }
+            #[cfg(target_os = "linux")]
+            if pthread_cond_wait(condition, self.0.mutex.get()) != 0 {
+                abort();
+            }
+        }
+    }
+
+    fn wake(&self, event: Event) {
+        let condition = self.0.condition(event);
+        unsafe {
+            #[cfg(windows)]
+            WakeAllConditionVariable(condition);
+            #[cfg(target_os = "linux")]
+            pthread_cond_broadcast(condition);
+        }
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            #[cfg(windows)]
+            LeaveCriticalSection(self.0.mutex.get());
+            #[cfg(target_os = "linux")]
+            pthread_mutex_unlock(self.0.mutex.get());
+        }
+    }
+}
+
+type Produce = unsafe extern "C" fn(usize, *mut c_void, *mut u64, *mut c_void) -> bool;
+type Emit = unsafe extern "C" fn(usize, *mut c_void, *mut c_void) -> bool;
+type Cleanup = unsafe extern "C" fn(*mut c_void);
+
+struct Queue {
+    next: usize,
+    emitted: usize,
+    bytes: u64,
+    failed: bool,
+    ready: Vec<bool>,
+    retained: Vec<u64>,
+}
+
+struct Pipeline<'a> {
+    gate: Gate,
+    costs: &'a [u64],
+    budget: u64,
+    slots: *mut u8,
+    stride: usize,
+    capacity: usize,
+    produce: Produce,
+    cleanup: Cleanup,
+    context: *mut c_void,
+}
+
+impl Pipeline<'_> {
+    fn claim(&self) -> Option<usize> {
+        let mut guard = self.gate.lock();
+        loop {
+            let q = guard.queue();
+            if q.failed || q.next == self.costs.len() {
+                return None;
+            }
+            let cost = self.costs[q.next];
+            let pending = q.next - q.emitted;
+            // A single entry larger than the budget may proceed alone.
+            if pending == 0
+                || (pending < self.capacity
+                    && q.bytes <= self.budget
+                    && cost <= self.budget - q.bytes)
+            {
+                let index = q.next;
+                q.next += 1;
+                q.bytes += cost;
+                return Some(index);
+            }
+            guard.wait(Event::Space);
+        }
+    }
+
+    unsafe fn slot(&self, id: usize) -> *mut c_void {
+        self.slots.add(id * self.stride).cast()
+    }
+
+    unsafe fn clear(&self, id: usize) {
+        (self.cleanup)(self.slot(id));
+    }
+
+    unsafe fn work(&self) {
+        while let Some(index) = self.claim() {
+            let id = index % self.capacity;
+            let slot = self.slot(id);
+            ptr::write_bytes(slot.cast::<u8>(), 0, self.stride);
+            let mut held = 0;
+            let ok = (self.produce)(index, slot, &mut held, self.context);
+            if !ok {
+                self.clear(id);
+            }
+            let mut guard = self.gate.lock();
+            let q = guard.queue();
+            q.bytes -= self.costs[index];
+            q.ready[id] = ok;
+            if ok {
+                q.retained[id] = held;
+                q.bytes += held;
+            } else {
+                q.failed = true;
+            }
+            let notify = !ok || index == q.emitted;
+            guard.wake(Event::Space);
+            if notify {
+                guard.wake(Event::Ready);
+            }
+            if !ok {
+                break;
+            }
+        }
+    }
+
+    unsafe fn write_all(&self, emit: Emit) -> bool {
+        for index in 0..self.costs.len() {
+            let id = index % self.capacity;
+            let mut guard = self.gate.lock();
+            loop {
+                let q = guard.queue();
+                if q.failed {
+                    return false;
+                }
+                if q.ready[id] {
+                    break;
+                }
+                guard.wait(Event::Ready);
+            }
+            drop(guard);
+            // This slot cannot be reclaimed until emitted advances.
+            let ok = emit(index, self.slot(id), self.context);
+            self.clear(id);
+            let mut guard = self.gate.lock();
+            let q = guard.queue();
+            q.ready[id] = false;
+            q.bytes -= q.retained[id];
+            q.emitted += 1;
+            if !ok {
+                q.failed = true;
+            }
+            guard.wake(Event::Space);
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+unsafe extern "C" fn run_pipeline(arg: *mut c_void) -> ThreadResult {
+    (*arg.cast::<Pipeline>()).work();
+    core::mem::zeroed()
+}
+
+// Each format supplies the three operations for one output slot. Both the
+// normal path and the early-error path must release any retained buffers.
+pub(crate) struct SlotOps {
+    pub(crate) produce: Produce,
+    pub(crate) emit: Emit,
+    pub(crate) cleanup: Cleanup,
+}
+
+pub(crate) unsafe fn kram_ordered_pipeline(
+    count: usize,
+    total_units: u64,
+    stride: usize,
+    costs: *mut u64,
+    budget: u64,
+    ops: SlotOps,
+    context: *mut c_void,
+) -> bool {
+    if count == 0 {
+        return true;
+    }
+    let SlotOps {
+        produce,
+        emit,
+        cleanup,
+    } = ops;
+    if stride == 0 || costs.is_null() {
+        return false;
+    }
+    // One unit per input byte plus 4 KiB per file for setup. Limiting
+    // concurrent dictionaries on smaller archives avoids holding a full
+    // set of workers while the writer waits on a few early entries.
+    let target = (total_units / (3 << 20)).clamp(12, MAX_THREADS as u64) as usize;
+    let workers = count.min(target).min(kram_cpu_count().max(1) as usize);
+    let capacity = if workers == 1 {
+        1
+    } else {
+        count.min(MAX_SLOTS)
+    };
+    let mut ready = Vec::new();
+    let mut retained = Vec::new();
+    if ready.try_reserve_exact(capacity).is_err() || retained.try_reserve_exact(capacity).is_err() {
+        return false;
+    }
+    ready.resize(capacity, false);
+    retained.resize(capacity, 0);
+    let slots = calloc(capacity, stride).cast::<u8>();
+    if slots.is_null() {
+        return false;
+    }
+    let queue = Queue {
+        next: 0,
+        emitted: 0,
+        bytes: 0,
+        failed: false,
+        ready,
+        retained,
+    };
+    let mut pipeline = Pipeline {
+        gate: Gate {
+            mutex: UnsafeCell::new(core::mem::zeroed()),
+            space: UnsafeCell::new(core::mem::zeroed()),
+            ready: UnsafeCell::new(core::mem::zeroed()),
+            state: UnsafeCell::new(queue),
+        },
+        costs: core::slice::from_raw_parts(costs, count),
+        budget,
+        slots,
+        stride,
+        capacity,
+        produce,
+        cleanup,
+        context,
+    };
+    let mut ok = true;
+    let mut inline = true;
+    if workers > 1 && pipeline.gate.initialize() {
+        let arg = (&raw const pipeline).cast_mut().cast();
+        let threads = Threads::start(workers, run_pipeline, arg);
+        inline = threads.count == 0;
+        if !inline {
+            ok = pipeline.write_all(emit);
+        }
+        drop(threads);
+        pipeline.gate.destroy();
+        for (id, &ready) in pipeline.gate.state.get_mut().ready.iter().enumerate() {
+            if ready {
+                cleanup(slots.add(id * stride).cast());
+            }
+        }
+    }
+    if inline {
+        // No worker claimed a slot if initialization or all starts failed.
+        for index in 0..count {
+            ptr::write_bytes(slots, 0, stride);
+            let mut held = 0;
+            ok = produce(index, slots.cast(), &mut held, context)
+                && emit(index, slots.cast(), context);
+            pipeline.clear(0);
+            if !ok {
+                break;
+            }
+        }
+    }
+    free(slots.cast());
+    ok
+}
+
+// Give each callback a distinct element, keeping the array and any borrowed
+// inputs alive until all the native workers have joined.
+pub(crate) fn parallel_items<T: Send, F: Fn(usize, &mut T) + Sync>(
+    items: &mut [T],
+    limit: i32,
+    f: F,
+) {
+    struct Work<T, F> {
+        first: *mut T,
+        apply: F,
+    }
+    unsafe extern "C" fn apply<T, F: Fn(usize, &mut T)>(i: usize, arg: *mut c_void) {
+        let work = &*arg.cast::<Work<T, F>>();
+        (work.apply)(i, &mut *work.first.add(i));
+    }
+    let mut job = Work {
+        first: items.as_mut_ptr(),
+        apply: f,
+    };
+    // The queue visits each index exactly once. It never returns before
+    // callbacks finish, even if the system could only start some threads.
+    unsafe {
+        kram_parallel_for(
+            items.len(),
+            limit,
+            Some(apply::<T, F>),
+            (&raw mut job).cast(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{heavy_first, spread_index};
+
+    #[test]
+    fn first_jobs_are_largest_without_dropping_entries() {
+        let mut entries = [1, 5, 4, 7, 1, 9, 2, 8, 3, 6];
+        let original = entries;
+        heavy_first(&mut entries, 1, |x| *x);
+        assert_eq!(entries, original);
+        heavy_first(&mut entries, 3, |x| *x);
+        assert_eq!(&entries[..3], &[7, 8, 9]);
+        entries.sort_unstable();
+        assert_eq!(entries, [1, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn interleaved_queue_visits_every_entry_once() {
+        for count in (1..=129).chain([175, 340, 556, 1023, 1024, 4096, 499999, 500000]) {
+            let mut seen = alloc::vec![false;count];
+            for i in 0..count {
+                let slot = &mut seen[spread_index(i, count)];
+                assert!(!*slot);
+                *slot = true;
+            }
+            assert!(seen.iter().all(|&set| set));
+        }
+    }
+}

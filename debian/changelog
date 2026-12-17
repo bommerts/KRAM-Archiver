@@ -1,3 +1,10 @@
+kram-archiver (1.1.0) unstable; urgency=medium
+
+  * Release the Rust CLI with KRAM v3 compatibility.
+  * Reduce memory use and speed up compression, verification and extraction.
+
+ -- KRAM Contributors <noreply@github.com>  Thu, 17 Dec 2026 18:40:00 -0500
+
 kram-archiver (1.0.7-1) unstable; urgency=medium
 
   * Release v1.0.7: Auto-close Explorer right-click extraction on completion by default and add a "Show Completion Window" setting (default off).

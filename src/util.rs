@@ -1,0 +1,1127 @@
+use crate::*;
+const KRAM_PATH_CAP: i32 = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct OutputExpected {
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+}
+
+// Bounds-checked reader shared by the manifest, codecs and file transforms.
+pub(crate) struct Decoder<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Decoder<'a> {
+    #[inline]
+    pub(crate) fn read(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let part = self.input.get(self.pos..end)?;
+        self.pos = end;
+        Some(part)
+    }
+
+    #[inline]
+    pub(crate) fn byte(&mut self) -> Option<i32> {
+        let value = *self.input.get(self.pos)?;
+        self.pos += 1;
+        Some(i32::from(value))
+    }
+
+    #[inline]
+    pub(crate) fn word(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.read(2)?.try_into().ok()?))
+    }
+
+    #[inline]
+    pub(crate) fn varint(&mut self) -> Option<u64> {
+        read_varint(self.input, &mut self.pos)
+    }
+
+    pub(crate) fn new(input: &'a [u8]) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        self.input.len() - self.pos
+    }
+
+    #[inline]
+    pub(crate) fn field(&mut self) -> Option<&'a [u8]> {
+        let n = usize::try_from(self.varint()?).ok()?;
+        self.read(n)
+    }
+}
+
+// ZIP, RAR and ARJ keep the original file when encoding cannot shrink
+// it. Avoid a final doubling of a nearly full output buffer on noisy data.
+pub(crate) fn reserve_encoded(bytes: &mut alloc::vec::Vec<u8>, extra: usize, limit: usize) {
+    let need = bytes.len().saturating_add(extra).min(limit);
+    if need > bytes.capacity() {
+        let target = bytes.capacity().saturating_mul(2).max(need).min(limit);
+        bytes.reserve_exact(target - bytes.len());
+    }
+}
+
+// The most recent bits are at the low end. A field is at most 32 bits,
+// so draining four whole bytes at once always leaves room for the next.
+pub(crate) struct BitWriter<'a> {
+    bytes: &'a mut alloc::vec::Vec<u8>,
+    word: u64,
+    used: u32,
+    limit: usize,
+}
+
+impl<'a> BitWriter<'a> {
+    pub(crate) fn new(bytes: &'a mut alloc::vec::Vec<u8>) -> Self {
+        Self::bounded(bytes, usize::MAX)
+    }
+
+    pub(crate) fn bounded(bytes: &'a mut alloc::vec::Vec<u8>, limit: usize) -> Self {
+        debug_assert!(bytes.len() <= limit);
+        Self {
+            bytes,
+            word: 0,
+            used: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn full(&self) -> bool {
+        self.bytes.len() >= self.limit
+    }
+
+    // Only a buffer that reaches the original file length can be clipped.
+    // At that point the caller discards the entire trial and stores the file.
+    #[inline]
+    fn append(&mut self, b: &[u8]) {
+        if b.len() <= self.bytes.capacity().min(self.limit) - self.bytes.len() {
+            self.bytes.extend_from_slice(b);
+        } else {
+            self.grow_and_append(b);
+        }
+    }
+
+    #[cold]
+    fn grow_and_append(&mut self, b: &[u8]) {
+        let n = b.len().min(self.limit - self.bytes.len());
+        reserve_encoded(self.bytes, n, self.limit);
+        self.bytes.extend_from_slice(&b[..n]);
+    }
+
+    #[inline]
+    pub(crate) fn write_code(&mut self, n: i32, value: u32) {
+        self.put(value, n as u32);
+    }
+
+    #[inline]
+    pub(crate) fn put(&mut self, value: u32, n: u32) {
+        debug_assert!(n <= 32);
+        self.word = (self.word << n) | (u64::from(value) & ((1 << n) - 1));
+        self.used += n;
+        if self.used >= 32 {
+            self.used -= 32;
+            self.append(&((self.word >> self.used) as u32).to_be_bytes());
+        }
+    }
+
+    /// Return the number of data bits in a partial final byte, or zero.
+    pub(crate) fn finish(mut self) -> u32 {
+        if self.used != 0 {
+            let bytes = (self.word << (64 - self.used)).to_be_bytes();
+            self.append(&bytes[..self.used.div_ceil(8) as usize]);
+        }
+        self.used & 7
+    }
+}
+
+pub(crate) trait ByteWriter {
+    fn put_size(&mut self, n: usize);
+    fn put_field(&mut self, field: &[u8]);
+}
+
+impl ByteWriter for alloc::vec::Vec<u8> {
+    #[inline]
+    fn put_size(&mut self, mut n: usize) {
+        while n >= 128 {
+            self.push(n as u8 | 128);
+            n >>= 7;
+        }
+        self.push(n as u8);
+    }
+
+    #[inline]
+    fn put_field(&mut self, field: &[u8]) {
+        self.put_size(field.len());
+        self.extend_from_slice(field);
+    }
+}
+
+impl KramBuf {
+    // ProcessHeap and the native archive code use the same malloc and free
+    // for byte allocations. The raw owner is now responsible for release.
+    pub(crate) fn from_vec(bytes: alloc::vec::Vec<u8>) -> Self {
+        if bytes.capacity() == 0 {
+            return Self::EMPTY;
+        }
+        let mut bytes = core::mem::ManuallyDrop::new(bytes);
+        Self {
+            data: bytes.as_mut_ptr(),
+            len: bytes.len(),
+            cap: bytes.capacity(),
+        }
+    }
+
+    /// Move an owned, writable allocation into a Rust vector. Do not call on
+    /// read-only bucket views (their capacity is zero even with live bytes).
+    pub(crate) unsafe fn take_vec(&mut self) -> alloc::vec::Vec<u8> {
+        let old = core::mem::replace(self, Self::EMPTY);
+        if old.data.is_null() {
+            alloc::vec::Vec::new()
+        } else {
+            alloc::vec::Vec::from_raw_parts(old.data, old.len, old.cap)
+        }
+    }
+}
+
+// The same buffer descriptor also represents borrowed chunks in codec
+// workers. Only the owner may resize or release its allocation.
+impl KramBuf {
+    pub const EMPTY: Self = Self {
+        data: ptr::null_mut(),
+        len: 0,
+        cap: 0,
+    };
+
+    /// The caller holds the unique owner and requests writable tail space.
+    #[inline]
+    pub(crate) unsafe fn reserve(&mut self, extra: usize) {
+        if extra <= self.cap.saturating_sub(self.len) {
+            return;
+        }
+        self.grow(extra);
+    }
+
+    #[cold]
+    unsafe fn grow(&mut self, extra: usize) {
+        let Some(need) = self
+            .len
+            .checked_add(extra)
+            .filter(|n| *n <= isize::MAX as usize)
+        else {
+            fprintf!(error_stream(), cstr!("Buffer size overflow\n"));
+            exit(1);
+        };
+        let mut cap = if self.cap == 0 { 256 } else { self.cap };
+        while cap < need {
+            cap = if cap <= isize::MAX as usize / 2 {
+                cap * 2
+            } else {
+                need
+            };
+        }
+        let p = realloc(self.data.cast(), cap);
+        if p.is_null() {
+            allocation_failed(cap);
+        }
+        self.data = p.cast();
+        self.cap = cap;
+    }
+
+    #[inline]
+    pub(crate) unsafe fn bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            core::slice::from_raw_parts(self.data, self.len)
+        }
+    }
+
+    /// Return writable space for a streaming decoder. At the exact size limit,
+    /// let it finish consuming a trailer. Any output to the sentinel is an
+    /// overflow and must be rejected before advancing len.
+    pub(crate) unsafe fn decode_window(
+        &mut self,
+        limit: usize,
+        sentinel: &mut u8,
+    ) -> (*mut u8, usize) {
+        if self.len >= limit {
+            return (sentinel, 1);
+        }
+        let remaining = limit - self.len;
+        if self.cap == self.len {
+            self.reserve(remaining.min(4096));
+        }
+        (
+            self.data.add(self.len),
+            (self.cap - self.len).min(remaining),
+        )
+    }
+
+    #[inline]
+    pub(crate) unsafe fn append(&mut self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            self.reserve(bytes.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(self.len), bytes.len());
+            self.len += bytes.len();
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn push(&mut self, byte: u8) {
+        if self.len == self.cap {
+            self.grow(1);
+        }
+        *self.data.add(self.len) = byte;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(crate) unsafe fn write_varint(&mut self, mut value: u64) {
+        if value < 128 {
+            self.push(value as u8);
+            return;
+        }
+        self.reserve(10);
+        let mut n = self.len;
+        while value >= 128 {
+            *self.data.add(n) = (value as u8) | 128;
+            n += 1;
+            value >>= 7;
+        }
+        *self.data.add(n) = value as u8;
+        self.len = n + 1;
+    }
+}
+
+#[cold]
+unsafe fn allocation_failed(n: usize) -> ! {
+    fprintf!(error_stream(), cstr!("OOM allocating %zu bytes\n"), n);
+    exit(1);
+}
+
+#[inline]
+pub(crate) unsafe fn buf_init(b: *mut KramBuf) {
+    b.write(KramBuf::EMPTY);
+}
+
+#[inline]
+pub(crate) unsafe fn buf_init_cap(b: *mut KramBuf, cap: usize) {
+    let data: *mut u8 = if cap == 0 {
+        ptr::null_mut()
+    } else {
+        malloc(cap).cast()
+    };
+    if cap != 0 && data.is_null() {
+        allocation_failed(cap);
+    }
+    b.write(KramBuf { data, len: 0, cap });
+}
+
+#[inline]
+pub(crate) unsafe fn buf_free(b: *mut KramBuf) {
+    let old = b.replace(KramBuf::EMPTY);
+    free(old.data.cast());
+}
+
+#[inline]
+pub(crate) unsafe fn buf_reserve(b: *mut KramBuf, n: usize) {
+    (*b).reserve(n);
+}
+
+#[inline]
+pub(crate) unsafe fn buf_push(b: *mut KramBuf, byte: u8) {
+    (*b).push(byte);
+}
+
+#[inline]
+pub(crate) unsafe fn buf_append(b: *mut KramBuf, src: *const c_void, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let b = &mut *b;
+    b.reserve(n);
+    ptr::copy_nonoverlapping(src.cast::<u8>(), b.data.add(b.len), n);
+    b.len += n;
+}
+
+#[inline]
+pub(crate) unsafe fn buf_append_u16le(b: *mut KramBuf, v: u16) {
+    (*b).append(&v.to_le_bytes());
+}
+#[inline]
+pub(crate) unsafe fn buf_append_u32le(b: *mut KramBuf, v: u32) {
+    (*b).append(&v.to_le_bytes());
+}
+#[inline]
+pub(crate) unsafe fn buf_append_u64le(b: *mut KramBuf, v: u64) {
+    (*b).append(&v.to_le_bytes());
+}
+#[inline]
+pub(crate) unsafe fn buf_write_uvarint(b: *mut KramBuf, v: u64) {
+    (*b).write_varint(v);
+}
+#[inline]
+pub(crate) unsafe fn buf_write_ivarint(b: *mut KramBuf, v: i64) {
+    (*b).write_varint(zigzag_enc(v));
+}
+
+/// Advance only over the bytes actually examined, including on a partial
+/// or overflowing value. The tenth byte holds at most one data bit.
+#[inline]
+pub(crate) fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let first = *bytes.get(*pos)?;
+    *pos += 1;
+    if first < 128 {
+        return Some(first as u64);
+    }
+    let mut value = (first & 127) as u64;
+    for shift in (7..=63).step_by(7) {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= ((byte & 127) as u64) << shift;
+        if byte < 128 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+#[inline]
+pub(crate) unsafe fn buf_read_uvarint(
+    data: *const u8,
+    len: usize,
+    pos: *mut usize,
+    out: *mut u64,
+) -> bool {
+    if len == 0 || len > isize::MAX as usize {
+        return false;
+    }
+    let bytes = core::slice::from_raw_parts(data, len);
+    let Some(value) = read_varint(bytes, &mut *pos) else {
+        return false;
+    };
+    *out = value;
+    true
+}
+
+#[inline]
+pub(crate) unsafe fn buf_read_ivarint(
+    data: *const u8,
+    len: usize,
+    pos: *mut usize,
+    out: *mut i64,
+) -> bool {
+    let mut value = 0;
+    if !buf_read_uvarint(data, len, pos, &mut value) {
+        return false;
+    }
+    *out = zigzag_dec(value);
+    true
+}
+
+pub(crate) fn sclass_name(class: i32) -> *mut i8 {
+    const NAMES: [&core::ffi::CStr; SCLASS_COUNT as usize] = [
+        c"TextProse",
+        c"SourceCode",
+        c"XmlMarkup",
+        c"StructuredText",
+        c"ColumnNumeric",
+        c"ColumnSmallIds",
+        c"ColumnBinary",
+        c"PixelResiduals",
+        c"AudioResiduals",
+        c"FloatPlanes",
+        c"ExecutableCode",
+        c"ExecutableData",
+        c"PreflateCorr",
+        c"Skeleton",
+        c"JpegCoded",
+        c"RawBinary",
+    ];
+    NAMES
+        .get(class as usize)
+        .copied()
+        .unwrap_or(c"Unknown")
+        .as_ptr()
+        .cast_mut()
+}
+
+pub(crate) fn tx_kind_name(kind: i32) -> *mut i8 {
+    const NAMES: [&core::ffi::CStr; TX_COUNT as usize] = [
+        c"Raw",
+        c"ZipDeflate",
+        c"GzipDeflate",
+        c"PdfFlate",
+        c"PngPixels",
+        c"JpegDct",
+        c"JsonCol",
+        c"CsvCol",
+        c"LogTemplate",
+        c"XmlSplit",
+        c"WavPcm",
+        c"BmpPixels",
+        c"FloatShuf",
+        c"PeX64",
+        c"DeltaRef",
+    ];
+    NAMES
+        .get(kind as usize)
+        .copied()
+        .unwrap_or(c"Unknown")
+        .as_ptr()
+        .cast_mut()
+}
+
+pub(crate) fn codec_name(codec: i32) -> *mut i8 {
+    match codec {
+        CODEC_STORE => c"Store",
+        CODEC_ZSTD => c"Zstd",
+        CODEC_LZMA2 => c"Lzma2",
+        CODEC_RANS_O0 => c"rANS-O0",
+        CODEC_RANS_O1 => c"rANS-O1",
+        CODEC_NEURAL_GPU => c"NeuralGPU",
+        _ => c"Unknown",
+    }
+    .as_ptr()
+    .cast_mut()
+}
+
+#[cfg(windows)]
+// Timing, Hashing, File I/O
+pub(crate) unsafe fn kram_now_sec() -> f64 {
+    let mut freq: _LARGE_INTEGER = unsafe { core::mem::zeroed() };
+    let mut now: _LARGE_INTEGER = unsafe { core::mem::zeroed() };
+    QueryPerformanceFrequency(&raw mut freq);
+    QueryPerformanceCounter(&raw mut now);
+    now.QuadPart as f64 / freq.QuadPart as f64
+}
+
+#[cfg(target_os = "linux")]
+// Timing, Hashing, File I/O
+pub(crate) unsafe fn kram_now_sec() -> f64 {
+    let mut ts: timespec = unsafe { core::mem::zeroed() };
+    clock_gettime(1, &raw mut ts);
+    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1.0000000000000001E-9f64
+}
+
+pub(crate) unsafe fn kram_blake3(data: *mut u8, len: usize, out: *mut u8) {
+    let mut h: blake3_hasher = unsafe { core::mem::zeroed() };
+    blake3_hasher_init(&raw mut h);
+    if len > 0usize {
+        blake3_hasher_update(&raw mut h, data.cast::<c_void>(), len);
+    }
+    blake3_hasher_finalize(&raw mut h, out, 32usize);
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_wpath(path: *mut i8, wide: *mut u16, cap: usize) -> bool {
+    MultiByteToWideChar(65001u32, 8u32, path, -1, wide, cap as i32) > 0
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
+    let mut wide: [u16; 4096] = [0; 4096];
+    if kram_wpath(path, &raw mut wide as *mut u16, KRAM_PATH_CAP as usize) {
+        _wfopen(wide.as_mut_ptr(), wide!("rb"))
+    } else {
+        ptr::null_mut::<_iobuf>()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
+    fopen(path, cstr!("rb"))
+}
+
+pub(crate) unsafe fn kram_read_file(path: *mut i8, out: *mut KramBuf) -> bool {
+    buf_init(out);
+    let f: *mut _iobuf = kram_open_read(path);
+    if f.is_null() {
+        return false;
+    }
+    let sz: i64 = if _fseeki64(f, 0i64, 2) != 0 {
+        -1i64
+    } else {
+        _ftelli64(f)
+    };
+    if sz < 0 || _fseeki64(f, 0i64, 0) != 0 {
+        fclose(f);
+        return false;
+    }
+    (*out).data = if sz != 0 {
+        malloc(sz as usize).cast::<u8>()
+    } else {
+        ptr::null_mut::<u8>()
+    };
+    if sz != 0 && (*out).data.is_null() {
+        fclose(f);
+        return false;
+    }
+    (*out).cap = sz as usize;
+    if sz > 0i64 {
+        let rd: usize = fread((*out).data as *mut c_void, 1usize, sz as usize, f);
+        if rd != sz as usize {
+            fclose(f);
+            buf_free(out);
+            return false;
+        }
+        (*out).len = sz as usize;
+    }
+    fclose(f);
+    true
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_mkdir(path: *mut i8) -> bool {
+    if path.is_null() || *path == 0 {
+        return false;
+    }
+    let mut wide: [u16; 4096] = [0; 4096];
+    if !kram_wpath(path, wide.as_mut_ptr(), KRAM_PATH_CAP as usize) {
+        return false;
+    }
+    let mut attr: u32 = GetFileAttributesW(wide.as_mut_ptr());
+    if attr == u32::MAX {
+        if CreateDirectoryW(wide.as_mut_ptr(), ptr::null_mut::<_SECURITY_ATTRIBUTES>()) != 0 {
+            return true;
+        }
+        if GetLastError() != 183u32 {
+            return false;
+        }
+        attr = GetFileAttributesW(wide.as_mut_ptr());
+    }
+    attr != u32::MAX && attr & 16u32 != 0 && attr & 1024u32 == 0
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_mkdir(path: *mut i8) -> bool {
+    if path.is_null() || *path == 0 {
+        return false;
+    }
+    let mut st: stat = unsafe { core::mem::zeroed() };
+    if lstat(path, &raw mut st) == 0 {
+        return st.st_mode & 61440u32 == 16384u32;
+    }
+    if *__errno_location() != 2 {
+        return false;
+    }
+    if mkdir(path, 493u32) == 0 {
+        return true;
+    }
+    *__errno_location() == 17 && lstat(path, &raw mut st) == 0 && st.st_mode & 61440u32 == 16384u32
+}
+
+pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
+    let path = core::ffi::CStr::from_ptr(filepath).to_bytes();
+    let mut tmp = [0u8; KRAM_PATH_CAP as usize];
+    if path.is_empty() || path.len() >= tmp.len() {
+        return false;
+    }
+    let n = path.len();
+    tmp[..n].copy_from_slice(path);
+
+    #[cfg(windows)]
+    let start = {
+        for b in &mut tmp[..n] {
+            if *b == b'\\' {
+                *b = b'/';
+            }
+        }
+        if tmp.starts_with(b"//") {
+            // Do not try to create the UNC server component.
+            let Some(separator) = tmp[2..n].iter().position(|&b| b == b'/') else {
+                return false;
+            };
+            separator + 3
+        } else if tmp[1] == b':' {
+            3
+        } else {
+            1
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let start = 1;
+    for i in start..n {
+        if tmp[i] == b'/' && tmp[i - 1] != b'/' {
+            tmp[i] = 0;
+            if !kram_mkdir(tmp.as_mut_ptr().cast()) {
+                return false;
+            }
+            tmp[i] = b'/';
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bool {
+    memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
+    if !kram_mkdirs_for_file(path) {
+        return false;
+    }
+    (*out).path = path;
+    let prefix: usize = kram_get_basename(path).offset_from(path) as usize;
+    let mut wide: [u16; 4096] = [0; 4096];
+    if !kram_wpath(path, wide.as_mut_ptr(), KRAM_PATH_CAP as usize) {
+        return false;
+    }
+    'exists: {
+        if GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX {
+            break 'exists;
+        }
+        static mut seq: i32 = 0;
+        'cycle1: for _ in 0..64 {
+            let n: i32 = snprintf!(
+                &raw mut (*out).temp as *mut i8,
+                size_of::<[i8; 4096]>(),
+                cstr!("%.*s.kram-%lx-%lx.tmp"),
+                prefix as i32,
+                path,
+                GetCurrentProcessId(),
+                _InterlockedIncrement(&raw mut seq) as u32
+            );
+            if n < 0
+                || n as usize >= size_of::<[i8; 4096]>()
+                || !kram_wpath(
+                    &raw mut (*out).temp as *mut i8,
+                    wide.as_mut_ptr(),
+                    KRAM_PATH_CAP as usize,
+                )
+            {
+                return false;
+            }
+            (*out).fp = _wfopen(wide.as_mut_ptr(), wide!("w+bx"));
+            if !(*out).fp.is_null() {
+                return true;
+            }
+            if *_errno() != 17 {
+                break 'cycle1;
+            }
+        }
+        return false;
+    }
+    fprintf!(
+        error_stream(),
+        cstr!("Destination already exists, choose another path: %s\n"),
+        path
+    );
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bool {
+    memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
+    if !kram_mkdirs_for_file(path) {
+        return false;
+    }
+    (*out).path = path;
+    let prefix: usize = kram_get_basename(path).offset_from(path) as usize;
+    let mut st: stat = unsafe { core::mem::zeroed() };
+    'exists: {
+        if lstat(path, &raw mut st) == 0 {
+            break 'exists;
+        }
+        let n: i32 = snprintf!(
+            &raw mut (*out).temp as *mut i8,
+            size_of::<[i8; 4096]>(),
+            cstr!("%.*s.kram-XXXXXX"),
+            prefix as i32,
+            path
+        );
+        if n < 0 || n as usize >= size_of::<[i8; 4096]>() {
+            return false;
+        }
+        let fd: i32 = mkstemp(&raw mut (*out).temp as *mut i8);
+        if fd >= 0 {
+            (*out).fp = fdopen(fd, cstr!("w+b"));
+            if !(*out).fp.is_null() {
+                return true;
+            }
+            close(fd);
+            unlink(&raw mut (*out).temp as *mut i8);
+        }
+        return false;
+    }
+    fprintf!(
+        error_stream(),
+        cstr!("Destination already exists, choose another path: %s\n"),
+        path
+    );
+    false
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
+    if !(*out).fp.is_null() {
+        fclose((*out).fp);
+    }
+    let mut wide: [u16; 4096] = [0; 4096];
+    if kram_wpath(
+        &raw mut (*out).temp as *mut i8,
+        wide.as_mut_ptr(),
+        KRAM_PATH_CAP as usize,
+    ) {
+        DeleteFileW(wide.as_mut_ptr());
+    }
+    memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
+    if !(*out).fp.is_null() {
+        fclose((*out).fp);
+    }
+    unlink(&raw mut (*out).temp as *mut i8);
+    memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_output_finish_checked(
+    out: *mut KramOutput,
+    check: Option<unsafe extern "C" fn(*mut i8, *mut c_void) -> bool>,
+    ctx: *mut c_void,
+) -> bool {
+    let mut ok: bool = ferror((*out).fp) == 0;
+    if fclose((*out).fp) != 0 {
+        ok = false;
+    }
+    (*out).fp = ptr::null_mut::<_iobuf>();
+    if let Some(verify) = check.filter(|_| ok) {
+        kram_progress_report(0.98, cstr!("Verifying archive..."));
+        ok = verify((*out).temp.as_mut_ptr(), ctx);
+    }
+    let mut temp: [u16; 4096] = [0; 4096];
+    let mut dest: [u16; 4096] = [0; 4096];
+    ok =
+        ok && kram_wpath(
+            &raw mut (*out).temp as *mut i8,
+            &raw mut temp as *mut u16,
+            KRAM_PATH_CAP as usize,
+        ) && kram_wpath(
+            (*out).path,
+            &raw mut dest as *mut u16,
+            KRAM_PATH_CAP as usize,
+        ) && MoveFileExW(temp.as_mut_ptr(), dest.as_mut_ptr(), 8u32) != 0;
+    if !ok {
+        kram_output_abort(out);
+    }
+    ok
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_output_finish_checked(
+    out: *mut KramOutput,
+    check: Option<unsafe extern "C" fn(*mut i8, *mut c_void) -> bool>,
+    ctx: *mut c_void,
+) -> bool {
+    let mut ok: bool = ferror((*out).fp) == 0;
+    if fclose((*out).fp) != 0 {
+        ok = false;
+    }
+    (*out).fp = ptr::null_mut::<_iobuf>();
+    if let Some(verify) = check.filter(|_| ok) {
+        kram_progress_report(0.98, cstr!("Verifying archive..."));
+        ok = verify((*out).temp.as_mut_ptr(), ctx);
+    }
+    ok = ok && link(&raw mut (*out).temp as *mut i8, (*out).path) == 0;
+    unlink(&raw mut (*out).temp as *mut i8);
+    ok
+}
+
+unsafe extern "C" fn check_archive(path: *mut i8, ctx: *mut c_void) -> bool {
+    let expected: *mut OutputExpected = ctx.cast::<OutputExpected>();
+    let mut stats: KramUnpackStats = unsafe { core::mem::zeroed() };
+    let ok: bool = kram_arc_unpack(path, ptr::null_mut::<i8>(), &raw mut stats, true)
+        && stats.file_count == (*expected).files
+        && stats.verified_ok == (*expected).files
+        && stats.total_raw_bytes == (*expected).bytes;
+    if !ok {
+        fprintf!(
+            error_stream(),
+            cstr!("Archive verification failed. Output discarded.\n")
+        );
+    }
+    ok
+}
+
+pub(crate) unsafe fn kram_output_finish(
+    out: *mut KramOutput,
+    expected_files: usize,
+    expected_bytes: u64,
+) -> bool {
+    let mut expected: OutputExpected = OutputExpected {
+        files: expected_files,
+        bytes: expected_bytes,
+    };
+    kram_output_finish_checked(
+        out,
+        if expected_files != 0 {
+            Some(check_archive)
+        } else {
+            None
+        },
+        &raw mut expected as *mut c_void,
+    )
+}
+
+pub(crate) unsafe fn kram_write_file(path: *mut i8, data: *mut u8, len: usize) -> bool {
+    let mut out: KramOutput = unsafe { core::mem::zeroed() };
+    if !kram_output_open(&raw mut out, path) {
+        return false;
+    }
+    if len != 0 && fwrite(data.cast::<c_void>(), 1usize, len, out.fp) != len {
+        kram_output_abort(&raw mut out);
+        return false;
+    }
+    kram_output_finish(&raw mut out, 0usize, 0u64)
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_cpu_count() -> i32 {
+    let mut si: _SYSTEM_INFO = unsafe { core::mem::zeroed() };
+    GetSystemInfo(&raw mut si);
+    let n: i32 = si.dwNumberOfProcessors as i32;
+    if n > 0 {
+        n
+    } else {
+        4
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_cpu_count() -> i32 {
+    let n: i64 = sysconf(_SC_NPROCESSORS_ONLN);
+    return if n > 0i64 { n as i32 } else { 4 };
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
+    // Sample at the start of each phase. Leave room for other programs,
+    // the filesystem cache, and any one entry larger than the target.
+    let mut available: u64 = 0;
+    let mut mem: _MEMORYSTATUSEX = _MEMORYSTATUSEX {
+        dwLength: size_of::<_MEMORYSTATUSEX>() as u32,
+        ..unsafe { core::mem::zeroed() }
+    };
+    if GlobalMemoryStatusEx(&raw mut mem) != 0 {
+        available = mem.ullAvailPhys;
+        if mem.ullAvailPageFile < available {
+            available = mem.ullAvailPageFile;
+        }
+    }
+    // Use one eighth of available RAM, with a small fallback if the
+    // estimate is unavailable. A phase can request a lower limit.
+    let mut share: u64 = available / (8u32 * 1024u32 * 1024u32) as u64;
+    if share < 32u64 {
+        share = 32u64;
+    }
+    if share > cap_mib as u64 {
+        cap_mib
+    } else {
+        share as u32
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
+    // Sample at the start of each phase. Leave room for other programs,
+    // the filesystem cache, and any one entry larger than the target.
+    let mut available: u64 = 0;
+    let pages: i64 = sysconf(_SC_AVPHYS_PAGES);
+    let size: i64 = sysconf(_SC_PAGESIZE);
+    if pages > 0i64 && size > 0i64 {
+        available = pages as u64 * size as u64;
+    }
+    // Use one eighth of available RAM, with a small fallback if the
+    // estimate is unavailable. A phase can request a lower limit.
+    let mut share: u64 = available / (8u32 * 1024u32 * 1024u32) as u64;
+    if share < 32u64 {
+        share = 32u64;
+    }
+    return if share > cap_mib as u64 {
+        cap_mib
+    } else {
+        share as u32
+    };
+}
+
+// Thread-Safe Real-Time Progress Reporting
+type ProgressFn = unsafe extern "C" fn(f64, *mut i8, *mut c_void);
+
+// Set once before starting a job and clear only after all workers join.
+static mut s_prog_fn: Option<ProgressFn> = None;
+static mut s_prog_ctx: *mut c_void = ptr::null_mut();
+
+pub(crate) unsafe fn kram_progress_set(callback: Option<ProgressFn>, ctx: *mut c_void) {
+    s_prog_ctx = ctx;
+    s_prog_fn = callback;
+}
+
+pub(crate) unsafe fn kram_progress_active() -> bool {
+    let callback = s_prog_fn;
+    callback.is_some()
+}
+
+pub(crate) unsafe fn kram_progress_report(fraction: f64, stage: *mut i8) {
+    if let Some(report) = s_prog_fn {
+        report(fraction.clamp(0.0, 1.0), stage, s_prog_ctx);
+    }
+}
+
+pub(crate) unsafe fn kram_prog_span_init(
+    sp: *mut KramProgSpan,
+    base_frac: f64,
+    span_frac: f64,
+    total_units: u64,
+    stage: *mut i8,
+) {
+    if sp.is_null() {
+        return;
+    }
+    (*sp).base_frac = base_frac;
+    (*sp).span_frac = span_frac;
+    (*sp).total_units = total_units;
+    (*sp).done_units = 0i64;
+    (*sp).stage = stage;
+    kram_progress_report(base_frac, stage);
+}
+
+pub(crate) unsafe fn kram_prog_span_add(sp: *mut KramProgSpan, delta_units: u64) {
+    if sp.is_null() || !kram_progress_active() || delta_units == 0u64 {
+        return;
+    }
+    let done: i64 = _InterlockedExchangeAdd64(&raw mut (*sp).done_units, delta_units as i64)
+        + delta_units as i64;
+    let fraction = if (*sp).total_units > 0 {
+        (done as f64 / (*sp).total_units as f64).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    kram_progress_report((*sp).base_frac + (*sp).span_frac * fraction, (*sp).stage);
+}
+
+pub(crate) unsafe fn kram_write_archive(
+    path: *mut i8,
+    data: *mut KramBuf,
+    files: usize,
+    bytes: u64,
+) -> bool {
+    let mut out: KramOutput = unsafe { core::mem::zeroed() };
+    if !kram_output_open(&raw mut out, path) {
+        return false;
+    }
+    let mut off: usize = 0;
+    while off < (*data).len {
+        let mut n: usize = (*data).len - off;
+        if n > (4 * 1024 * 1024) as usize {
+            n = (4 * 1024 * 1024) as usize;
+        }
+        if fwrite(
+            (*data).data.wrapping_add(off) as *mut c_void,
+            1usize,
+            n,
+            out.fp,
+        ) != n
+        {
+            kram_output_abort(&raw mut out);
+            return false;
+        }
+        off += n;
+        kram_progress_report(
+            0.95f64 + 0.03f64 * off as f64 / (*data).len as f64,
+            cstr!("Writing archive..."),
+        );
+    }
+    buf_free(data);
+    kram_output_finish(&raw mut out, files, bytes)
+}
+
+#[cfg(windows)]
+pub(crate) type ReadHandle = *mut c_void;
+#[cfg(target_os = "linux")]
+pub(crate) type ReadHandle = i32;
+
+#[cfg(windows)]
+pub(crate) unsafe fn reopen_for_offsets(fp: *mut _iobuf) -> ReadHandle {
+    const READ: u32 = 0x8000_0000;
+    const SHARE_ALL: u32 = 7;
+    const OVERLAPPED: u32 = 0x4000_0000;
+    let original = _get_osfhandle(_fileno(fp)) as *mut c_void;
+    ReOpenFile(original, READ, SHARE_ALL, OVERLAPPED)
+}
+
+// Reads do not change the buffered file's seek position. Each
+// OVERLAPPED has its own signal because other workers share this handle.
+#[cfg(windows)]
+pub(crate) unsafe fn read_at(handle: ReadHandle, at: u64, data: *mut u8, n: usize) -> bool {
+    let Ok(count) = u32::try_from(n) else {
+        return false;
+    };
+    let mut ov: _OVERLAPPED = core::mem::zeroed();
+    ov.anon.anon.Offset = at as u32;
+    ov.anon.anon.OffsetHigh = (at >> 32) as u32;
+    ov.hEvent = CreateEventW(ptr::null_mut(), 1, 0, ptr::null_mut());
+    if ov.hEvent.is_null() {
+        return false;
+    }
+    let mut done = 0;
+    const IO_PENDING: u32 = 997;
+    let ok = (ReadFile(handle, data.cast(), count, ptr::null_mut(), &mut ov) != 0
+        || GetLastError() == IO_PENDING)
+        && GetOverlappedResult(handle, &mut ov, &mut done, 1) != 0
+        && done == count;
+    CloseHandle(ov.hEvent);
+    ok
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn read_at(fd: ReadHandle, mut at: u64, mut data: *mut u8, mut n: usize) -> bool {
+    while n != 0 {
+        let got = pread(fd, data.cast(), n, at as i64);
+        if got < 0 && *__errno_location() == libc::EINTR {
+            continue;
+        }
+        if got <= 0 {
+            return false;
+        }
+        at += got as u64;
+        data = data.add(got as usize);
+        n -= got as usize;
+    }
+    true
+}
+
+#[cfg(test)]
+mod bit_tests {
+    use super::*;
+    #[test]
+    fn encoded_prefix_matches_at_each_capacity() {
+        // Cross a word boundary at all offsets and finish on a partial byte.
+        fn write(b: &mut alloc::vec::Vec<u8>, limit: usize) {
+            let mut w = BitWriter::bounded(b, limit);
+            for bits in 0..=32 {
+                w.put(0x5feb_909a, bits);
+            }
+            w.put(0x15, 5);
+            assert_eq!(w.finish(), 5);
+        }
+        let mut full = alloc::vec::Vec::new();
+        write(&mut full, usize::MAX);
+        assert_eq!(full.len(), 67);
+        for limit in 0..=full.len() + 4 {
+            for cap in [0, 1, 3, 8, 63, 80] {
+                let mut b = alloc::vec::Vec::with_capacity(cap);
+                write(&mut b, limit);
+                assert_eq!(b, full[..limit.min(full.len())]);
+                assert!(b.capacity() <= cap.max(limit));
+            }
+        }
+    }
+}

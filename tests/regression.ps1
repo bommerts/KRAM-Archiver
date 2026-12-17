@@ -56,6 +56,42 @@ try {
         [IO.File]::WriteAllBytes($short, $data[0..($data.Length-2)])
         $null = Invoke-KramTest @('verify', $short) 1
     }
+    # A partial final group exercises the interleaved directory writers.
+    # Include both stored and compressed entries near block boundaries.
+    $mixed = Join-Path $root 'mixed-entries'
+    $random = [Random]::new(1758)
+    $lengths = @(0, 1, 2, 3, 7, 15, 16, 17, 63, 64, 65, 16383, 16384, 16385,
+                 65535, 65536, 65537, 262143, 262144, 262145)
+    $paths = foreach ($i in 0..68) {
+        $name = "dir-$($i % 9)/entry-$i.dat"
+        $path = Join-Path $mixed $name
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        $buf = [byte[]]::new($lengths[$i % $lengths.Count])
+        if ($i -lt $lengths.Count) {
+            $random.NextBytes($buf)
+        } elseif ($buf.Length) {
+            $buf[0] = $i
+            $buf[-1] = 255 - $i
+        }
+        [IO.File]::WriteAllBytes($path, $buf)
+        $name
+    }
+    foreach ($ext in 'krm','zip','rar','arj') {
+        foreach ($mode in 'fast','balanced') {
+            $archive = "$root/mixed-$mode.$ext"
+            $dest = "$root/mixed-$mode-$ext"
+            Invoke-KramTest @('pack', $mixed, $archive, '--mode', $mode)
+            Invoke-KramTest @('verify', $archive)
+            Invoke-KramTest @('unpack', $archive, $dest)
+            if (@(Get-ChildItem -LiteralPath $dest -File -Recurse).Count -ne $paths.Count) {
+                throw "Wrong file count for mixed $mode $ext extraction"
+            }
+            foreach ($name in $paths) {
+                Assert-SameFile (Join-Path $mixed $name) (Join-Path $dest $name)
+            }
+        }
+    }
+
     # A flat 256 x 256 grayscale JPEG. Change only the DC code counts.
     # A damaged table must bypass the transform and preserve the input.
     $jpegHead = @(255,216,255,219,0,67,0) + (@(1) * 64) +
@@ -171,6 +207,52 @@ try {
     Invoke-KramTest @('unpack', "$root/embedded.krm", "$root/embedded-out")
     Assert-SameFile "$root/embedded.zip" "$root/embedded-out/embedded.zip"
 
+    # A document with multiple large compressed members exercises the
+    # parallel recipe search and reconstruction. A false size hint must
+    # only change scheduling, never the bytes in the nested document.
+    $members = "$root/members"
+    [void][IO.Directory]::CreateDirectory($members)
+    foreach ($i in 0..11) {
+        [IO.File]::WriteAllText("$members/part-$i.txt", "$i $lines")
+    }
+    $document = "$root/document.zip"
+    Invoke-KramTest @('pack', $members, $document, '--mode', 'fast')
+    $documentBytes = [IO.File]::ReadAllBytes($document)
+    $directoryOffset = [BitConverter]::ToUInt32($documentBytes, $documentBytes.Length - 6)
+    if ([BitConverter]::ToUInt32($documentBytes, $directoryOffset) -ne 0x02014b50) {
+        throw 'The test document has no ZIP directory'
+    }
+    [BitConverter]::GetBytes([uint32]9).CopyTo($documentBytes, $directoryOffset + 24)
+    [IO.File]::WriteAllBytes("$root/hint.zip", $documentBytes)
+    foreach ($name in 'document','hint') {
+        Invoke-KramTest @('pack', "$root/$name.zip", "$root/$name.krm", '--mode', 'fast')
+        if ((Invoke-KramTest @('info', "$root/$name.krm")) -notmatch 'PreflateCorr') {
+            throw "Skipped the embedded ZIP transform in $name"
+        }
+        Invoke-KramTest @('unpack', "$root/$name.krm", "$root/$name-out")
+        Assert-SameFile "$root/$name.zip" "$root/$name-out/$name.zip"
+    }
+
+    # Identical transforms may be shared, including between a duplicate
+    # and a later delta base. Every path must still get its own checked output.
+    $copySet = "$root/copies"
+    foreach ($i in 0..11) {
+        $dir = "$copySet/v$i"
+        [void][IO.Directory]::CreateDirectory($dir)
+        [IO.File]::Copy("$root/embedded.zip", "$dir/report.zip")
+        [IO.File]::Copy("$variants/normal/report.txt", "$dir/reference.txt")
+        $suffix = if ($i % 3) { 'changed' } else { 'original' }
+        [IO.File]::WriteAllText("$dir/notes.txt", "$lines$suffix")
+        [IO.File]::Copy("$dir/notes.txt", "$dir/$i.bak")
+    }
+    Invoke-KramTest @('pack', $copySet, "$root/copies.krm", '--mode', 'fast')
+    Invoke-KramTest @('verify', "$root/copies.krm")
+    Invoke-KramTest @('unpack', "$root/copies.krm", "$root/copies-out")
+    foreach ($item in Get-ChildItem -LiteralPath $copySet -File -Recurse) {
+        $name = [IO.Path]::GetRelativePath($copySet, $item.FullName)
+        Assert-SameFile $item.FullName "$root/copies-out/$name"
+    }
+
     [IO.File]::WriteAllText("$variants/middle.txt", 'x' * (2MB + 1))
     if ($Large) {
         # Keep the delta base live across two input batches. Also exercise
@@ -254,6 +336,33 @@ try {
         }
     }
 
+    # Cross many input and output windows with literals and matches.
+    # The reader must check the CRC before publishing a streamed file.
+    $arjData = [byte[]]::new(1MB + 113)
+    [Random]::new(6389).NextBytes($arjData)
+    for ($pos = 0; $pos + 8192 -le $arjData.Length; $pos += 8192) {
+        [Buffer]::BlockCopy($arjData, $pos, $arjData, $pos + 4096, 4096)
+    }
+    [IO.File]::WriteAllBytes("$root/window.bin", $arjData)
+    foreach ($mode in 'fast','balanced') {
+        $archive = "$root/window-$mode.arj"
+        Invoke-KramTest @('pack', "$root/window.bin", $archive, '--mode', $mode)
+        $packed = [IO.File]::ReadAllBytes($archive)
+        $entry = 10 + [BitConverter]::ToUInt16($packed, 2)
+        $method = if ($mode -eq 'fast') { 4 } else { 1 }
+        if ($packed[$entry + 9] -ne $method) { throw "ARJ did not use method $method" }
+        Invoke-KramTest @('unpack', $archive, "$root/window-$mode")
+        Assert-SameFile "$root/window.bin" "$root/window-$mode/window.bin"
+        $payload = $entry + 10 + [BitConverter]::ToUInt16($packed, $entry + 2)
+        $change = $payload + 250KB
+        $packed[$change] = $packed[$change] -bxor 1
+        [IO.File]::WriteAllBytes("$root/changed-$mode.arj", $packed)
+        $null = Invoke-KramTest @('unpack', "$root/changed-$mode.arj", "$root/changed-$mode") 1
+        if (Get-ChildItem -LiteralPath "$root/changed-$mode" -File -Force -ErrorAction SilentlyContinue) {
+            throw "Failed ARJ method $method left output behind"
+        }
+    }
+
     # Every region looks random in isolation. The last 512 KiB repeat
     # earlier bytes at an unaligned offset and must still compress.
     $noise = [byte[]]::new(2MB)
@@ -295,6 +404,57 @@ try {
         Invoke-KramTest @('unpack', "$root/staged.krm", "$root/staged-out")
         Assert-SameFile "$staged/data.bin" "$root/staged-out/data.bin"
         Assert-SameFile "$staged/values.csv" "$root/staged-out/values.csv"
+
+        # A full direct batch is 16 eight-MiB blocks on a 16-core machine.
+        # Include a final partial block on each side of that boundary.
+        $direct = Join-Path $root 'blocks.bin'
+        $random = [Random]::new(579)
+        $block = [byte[]]::new(8MB)
+        $file = [IO.File]::Open($direct, [IO.FileMode]::CreateNew)
+        try {
+            foreach ($i in 1..16) {
+                $random.NextBytes($block)
+                # An unaligned, local repeat gives a large Zstd frame that
+                # fits in the decoder's shared input and output allocation.
+                [Buffer]::BlockCopy($block, 929, $block, 1MB, 768KB)
+                $file.Write($block)
+            }
+            $file.WriteByte(33)
+        } finally { $file.Dispose() }
+        foreach ($delta in 1, 0, -1) {
+            $file = [IO.File]::Open($direct, [IO.FileMode]::Open)
+            try { $file.SetLength(128MB + $delta) } finally { $file.Dispose() }
+            $archive = "$root/blocks-$delta.krm"
+            Invoke-KramTest @('pack', $direct, $archive, '--mode', 'fast')
+            if ((Get-Item -LiteralPath $archive).Length -ge 125MB) { throw 'Expected compressed blocks' }
+            Invoke-KramTest @('verify', $archive)
+            Invoke-KramTest @('unpack', $archive, "$root/blocks-$delta")
+            Assert-SameFile $direct "$root/blocks-$delta/blocks.bin"
+            # Preserve all lengths and damage a frame in the middle.
+            $file = [IO.File]::Open($archive, [IO.FileMode]::Open)
+            try {
+                $file.Position = 32MB + 77
+                $old = $file.ReadByte()
+                $file.Position--
+                $file.WriteByte($old -bxor 128)
+            } finally { $file.Dispose() }
+            $null = Invoke-KramTest @('verify', $archive) 1
+            $null = Invoke-KramTest @('unpack', $archive, "$root/blocks-bad-$delta") 1
+            if (Test-Path -LiteralPath "$root/blocks-bad-$delta/blocks.bin") {
+                throw 'A damaged block was published'
+            }
+        }
+
+        # End a full set of 16 blocks with a short, separate final read.
+        $file = [IO.File]::Open("$root/tail.bin", [IO.FileMode]::CreateNew)
+        try {
+            $file.WriteByte(71)
+            $file.Position = 128MB - 1
+            $file.Write([byte[]](85, 42, 13))
+        } finally { $file.Dispose() }
+        Invoke-KramTest @('pack', "$root/tail.bin", "$root/tail.krm", '--mode', 'fast')
+        Invoke-KramTest @('unpack', "$root/tail.krm", "$root/tail-out")
+        Assert-SameFile "$root/tail.bin" "$root/tail-out/tail.bin"
 
         # Repetition crosses block and batch boundaries at varying offsets.
         $unit = [byte[]]::new(1MB + 71)

@@ -1,200 +1,135 @@
-# KRAM v1.0.7 (`.kram` / `.krm`) - Semantic Multi-Format Archiver + CUDA Neural Engine
+# KRAM Archiver 1.1.0
 
-![KRAM Archiver GUI showing compressed files with ratio bars, Archive Inspector, and live file preview](docs/screenshot.png)
+KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. The Windows desktop app, Explorer commands, command line, archive engine and GPU host code now run in Rust. The KRAM v3 archive format stays the same. You can open existing archives without converting them.
 
-## In Plain English: Why KRAM Is Better Than Other Archivers
+## Downloads
 
-If you have ever zipped up a folder of Word documents, PDFs, photos, or project backups using Windows ZIP, 7-Zip, or WinRAR, you have probably noticed that the archive barely gets smaller. That happens because traditional archivers pack files **blindly**: they only look at raw data without knowing whether a file is a photo, a spreadsheet, a Word document, or an older copy of another file.
+| Platform | Release file |
+| --- | --- |
+| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.1.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.1.0/KRAM-Setup-1.1.0-x64.exe) |
+| Debian or Ubuntu, amd64 | [kram_1.1.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.1.0/kram_1.1.0_amd64.deb) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.1.0/SHA256SUMS.txt) |
 
-**KRAM is built differently:**
+**Windows** users can run the installer over the previous release. It keeps the same installation folder, Explorer integration and settings. Launch **KRAM Archiver** from Start or run `kramgui.exe`. Use `kram.exe` in a terminal. The installer offers Explorer commands, file associations, a PATH entry and a desktop shortcut.
 
-- **It understands what is inside your files.** Before shrinking a folder, KRAM recognizes common file types (Word/Excel documents, PDFs, JPG/PNG photos, WAV audio, CSV spreadsheets, logs, and programs) and gently unpacks or reorganizes their internal structure so standard compression can squeeze them much tighter.
-- **It spots duplicates in smaller jobs.** KRAM finds shared data between files and can store it once.
-- **It verifies new archives before saving them.** KRAM checks the file count, total size and each file's checksum. Choose a new name if the destination already exists. Extraction also preserves existing files. If extraction stops, files restored successfully before the error remain in place.
-- **It checks the whole selection.** Missing or unreadable inputs, links, junctions, duplicate target names and explicitly selected folders with no files stop compression. Empty subfolders have no file entries.
-- **It supports four formats.** KRAM opens, creates, verifies and converts KRAM, ZIP, RAR and ARJ archives.
+This release is unsigned. To upgrade from an unsigned version, download the installer from [GitHub Releases](https://github.com/bommerts/KRAM-Archiver/releases/latest) and run it manually. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.1.0-x64.exe` with the published SHA-256 checksum.
 
-### Large backups
+**Debian and Ubuntu** users can install the command line with the package manager.
 
-Kram checks available memory at each stage. It uses one eighth of available memory to plan the work, up to 1 GiB for file preparation, large folder batches and parallel Balanced or Max compression. Other stages use 512 MiB or less for planning. These are scheduling estimates. File lists, compression libraries and the optional neural model need their own space.
-
-Balanced and Max can split large streams across CPU cores. Workers share recent text and executable data so they can find matches across boundaries. Max searches farther. The archive stays compatible with the existing KRAM v3 reader. Some inputs, especially text with distant repeats, can produce slightly larger archives when split.
-
-After each job, the Windows app asks the system to reclaim unused memory. Neural mode keeps its model loaded until you exit so the next job starts faster.
-
-KRAM jobs above 64 MiB or 4,096 files use Zstd or store blocks unchanged. With enough memory and multiple cores, Kram reads folders in parallel, groups related files and compresses 2 MiB blocks. It can keep up to 340 MiB of input together to avoid a second temporary file. Larger jobs reuse up to 128 MiB of input space per batch. Kram streams oversized files separately and reuses the work buffers to read back the saved archive and verify every file before publishing it.
-
-Within each folder batch, Kram compares bytes before sharing duplicate files or matching starts and ends. It also rearranges numeric data in eligible `.f32` and `.f64` files. Max looks farther for matches in this data. Single files and jobs that exceed the smaller block count or memory limits use blocks of up to 8 MiB. A single large file can share repeated sections when they cover at least half a batch. Large jobs skip the GPU pass and most specialized transforms. Repeats across batches can increase archive size. Allow temporary space beside the destination for up to twice the compressed size.
-
-ZIP, RAR and ARJ use a queue to keep files in order while compressing them in parallel. Verification and extraction can share a read buffer for archives up to 8 MiB with many small entries. Larger archives are read in parts. Some operations still need a complete entry in memory.
-
-The current KRAM limits are 500,000 files, a 64 MiB manifest and 65,536 blocks (512 GiB of input for block compression). The reader limits individual compressed and decoded buckets and transformed files to 512 MiB each. Older archives with larger individual buckets can exceed that limit. An archive already written with an incorrect length or missing files may need to be recreated from the original files.
-
----
-
-## Technical Overview: How KRAM Works
-
-**KRAM** is a 100% bit-for-bit lossless archiver with zero external runtime dependencies (no Python, no PyTorch, no Electron, no .NET, and no external CLI wrappers). It combines **reversible domain-specific semantic transforms**, **FastCDC/BLAKE3 cross-file deduplication**, **adaptive Zstd/LZMA2/rANS**, and an **optional direct CUDA LLM neural engine**, alongside native support for **`.zip`**, **`.rar` (RAR5/RAR4)**, and **`.arj`**.
-
-Most archivers (ZIP, 7-Zip, WinRAR, `tar.xz`, `tar.zst`) treat files as **opaque streams of raw bytes**. When you archive modern workloads such as Office files (`.docx`/`.xlsx`), `.pdf`, `.gz`, `.jpg`, `.png`, `.wav`, JSON/CSV/logs, or versioned project folders, traditional archivers hit a hard ceiling because they cannot look inside structured or already-compressed formats.
-
-KRAM takes a fundamentally different approach:
-
-### 1. Reversible Semantic Domain Transforms (100% Bit-Exact)
-Before entropy coding, KRAM automatically detects each file's structure and applies **bijective, self-verifying transforms** that expose massive hidden redundancy traditional compressors miss:
-- **Nested Deflate Unwrapping (`.docx`, `.xlsx`, `.pdf`, `.gz`, `.zip`)**: Extracts exact Deflate recipes and recursively transforms inner XML/text/media, shrinking Office/PDF/GZ bundles **60.5% smaller than LZMA2-9 (7-Zip Ultra)**.
-- **Lossless Media Re-Coding (`.jpg`, `.png`, `.bmp`, `.wav`)**: Baseline JPEG DCT-domain rANS re-coding, PNG/BMP Sub-Green + LOCO-I MED pixel residuals, and WAV Mid-Side + Levinson-Durbin Order-10 LPC, shrinking media archives **27.0% smaller than LZMA2-9**, bit-for-bit identical on restore.
-- **Structured Data Shredding (`.csv`, `.ndjson`, `.log`, `.xml`/`.html`/`.svg`)**: Columnar shredding with key-grouped deltas, cross-column diffs, ISO-UTC timestamp deltas, IPv4 byte planes, XML template splitting, and bit-level rANS, shrinking structured data **53.5% smaller than LZMA2-9** (with **411 MB/s** decompression).
-- **Executable & Binary Normalization (`.exe`, `.dll`, Float32/64)**: PE32/PE64 section splitting with bijective x86-64 branch/IAT/RIP normalization and adaptive float byte-plane predictors, achieving **12.8%-14.2% smaller archives than LZMA2-9**.
-
-### 2. Global FastCDC/BLAKE3 Deduplication + Semantic Bucketing
-Instead of relying solely on a fixed-size sliding dictionary window that loses track of duplicate blocks across directories:
-- KRAM chunks data with **Gear-hash FastCDC** and deduplicates globally with **BLAKE3**.
-- Applies **depth-1 line-level cross-file delta coding** across related/versioned files.
-- Routes transformed streams into **semantic buckets** (grouping code with code, numeric columns with numeric columns, pixel residuals with pixel residuals) and picks the optimal backend per bucket (`Zstd`, `LZMA2`, `Order-0/Order-1 rANS`, or `Neural GPU`).
-- Result: **67.7% smaller than LZMA2-9** on versioned backups.
-
-### 3. Direct CUDA Neural Compression (Zero Python / Zero PyTorch)
-KRAM tries neural compression on eligible text and code. It keeps the neural result only if it is smaller than the CPU result and decodes to exactly the original bytes. Each block is stored once. If the GPU or model is unavailable during compression, KRAM keeps the CPU result.
-
-**Restoring or verifying neural data requires a compatible NVIDIA GPU and the matching Qwen model.** KRAM records the model name and decoding settings in the archive. Keep the model available. For CPU-only recovery, choose Max or convert the archive to Max on a machine that can read it. KRAM can still read older archives that include a CPU recovery copy.
-
-### 4. Modern Native Windows 11 Experience & Built-In Auto-Updates
-- **True Windows 11 Top-Level Right-Click Menu** (native COM `IExplorerCommand` + Sparse Package): appears directly at the top level (above *"Show more options"*) with dynamic filenames (`Add to "<name>.kram"`, `Extract to "<name>\"`, `Shrink to "<name>.kram"`), plus classic HKCU fallback, **requiring zero Admin/UAC elevation**.
-- **Modern Native Win32 UI**: System / Light / Dark theming on every window, dialog, and popup, inline color-coded compression ratio bars, Live Savings Inspector, and instant zero-extract Text/Hex Quick Preview.
-- **User-Friendly Settings**: Choose default `.kram` (default) or `.krm` extension, toggle **Auto-Update** (on by default, checks GitHub releases and installs trusted updates), and install or cleanly remove Windows Explorer context menus (with an option to keep `.kram`/`.krm` file associations).
-
-### 5. All-in-One Multi-Format Interoperability
-Native read, write, verify, inspect, and cross-format conversion across **KRAM (`.kram`/`.krm`)**, **ZIP/ZIP64 (`.zip`)**, **RAR5/RAR4 (`.rar`)**, and **ARJ (`.arj`)**, including one-click **"Shrink to `.kram`"** to recompress legacy `.zip`/`.rar`/`.arj` files.
-
----
-
-## Comparison vs. Existing Archivers
-
-| Capability | **KRAM v1.0.7** | **7-Zip (`.7z`)** | **WinRAR (`.rar`)** | **Windows / OS `.zip`** |
-|---|---|---|---|---|
-| **Bit-Exact Lossless Compression** | Yes (100% BLAKE3 verified) | Yes (CRC32) | Yes (BLAKE2sp / CRC32) | Yes (CRC32) |
-| **Office / PDF / GZ Unwrapping** | **Yes (-60.5% vs LZMA2-9)** | No | No | No |
-| **Lossless JPEG / PNG / WAV Transforms** | **Yes (-27.0% vs LZMA2-9)** | No | Limited (audio/RGB delta) | No |
-| **CSV / NDJSON / Log Columnar Coding** | **Yes (-53.5% vs LZMA2-9)** | No | No | No |
-| **Global FastCDC/BLAKE3 Deduplication** | **Yes** | No | No | No |
-| **Optional CUDA LLM Neural Mode** | **Yes (Native CUDA, zero Python)** | No | No | No |
-| **Multi-Format Write** | **`.kram`/`.krm`, `.zip`, `.rar` (RAR5), `.arj`** | `.7z`, `.zip`, `.tar`, etc. (no RAR write) | `.rar`, `.zip` | `.zip` only |
-| **Windows 11 Top-Level Context Menu** | **Yes (Zero-UAC Sparse Pkg)** | Classic menu / extra step | Yes | Built-in ZIP only |
-| **Dark / Light / System Theme** | **Full native theme on all windows & popups** | Legacy Win32 look | Partial / skins | System |
-| **Built-In GitHub Auto-Update** | **Yes (On/Off in Settings)** | Manual download | Manual download | OS Update |
-| **License / Nag Screens** | **Open, zero nag screens** | Open (LGPL) | Proprietary trial nag | OS built-in |
-
----
-
-## Historical benchmark results (556 files, 54.15 MB)
-
-These measurements predate automatic verification. Current archive sizes and timings may differ.
-
-| Workload | Raw | LZMA2-9 (7-Zip Ultra) | **KRAM Best** | vs LZMA2-9 | Mode |
-|---|---:|---:|---:|---:|---|
-| `01_office_nested` (20 DOCX/XLSX/GZ/PDF) | 1.21 MB | 1,217,988 B | **480,886 B** (486,481 B CPU) | **-60.5%** | Neural / Max |
-| `02_media_assets` (14 JPG/PNG/WAV/BMP) | 10.58 MB | 7,791,548 B | **5,684,501 B** | **-27.0%** | Max (158 MB/s dec) |
-| `03_structured_data` (4 NDJSON/CSV/LOG/XML) | 16.19 MB | 1,848,344 B | **859,858 B** | **-53.5%** | Balanced (74 MB/s / 411 MB/s dec) |
-| `04_text_and_code` (340 Python/Rust/Prose) | 7.89 MB | 1,326,116 B | **441,349 B** | **-66.7%** | Neural 3B BF16 ctx=1024 |
-| `05_versioned_backups` (175 files) | 4.79 MB | 209,456 B | **67,691 B** | **-67.7%** | Neural 3B BF16 ctx=1024 |
-| `06_numeric_binaries` (F32/F64/DLL) | 13.49 MB | 6,754,132 B | **5,888,518 B** | **-12.8%** | Max (153 MB/s dec) |
-| `python313.dll` (x86-64 PE64) | 5.86 MB | 1,957,768 B | **1,679,071 B** | **-14.2%** | Max (100 MB/s dec) |
-| `market_ticks.csv` | 4.55 MB | 616,628 B | **195,447 B** | **-68.3%** | Max (49 MB/s / 195 MB/s dec) |
-| `english_technical_prose.txt` | 1.03 MB | 262,448 B | **86,417 B** | **-67.1%** | Neural 3B BF16 ctx=1024 |
-| `argparse.py` | 0.10 MB | 19,856 B | **5,581 B** | **-71.9%** | Neural 3B BF16 ctx=1024 |
-| **ALL_CORPUS (556 files)** | **54.15 MB** | **18.95 MB** | **13.35 MB** (14.27 MB CPU) | **-29.6%** (-24.7% CPU) | 3B Neural / Max (468 MB/s dec) |
-
----
-
-## Regression checks
-
-After building, run `pwsh -File tests/regression.ps1`. Add `-Large` to test a folder spanning multiple batches and a file over 4 GiB. Allow about 11 GiB of free space for this run. Add `-Neural` on a machine with the CUDA runtime and local Qwen2.5-0.5B model to compare neural and Max sizes, check an exact GPU restore and test behavior with an empty model cache. The tests use a temporary directory and clean it up afterward.
-
-## Installation
-
-### Windows (x64 Installer)
-Download and run **`dist/KRAM-Setup-1.0.7-x64.exe`** (or from [GitHub Releases](https://github.com/bommerts/KRAM/releases)):
-- Installs `kramgui.exe`, `kram.exe`, and `KramShellExt.dll` (Windows 11 top-level shell extension) per-user with **no Admin/UAC prompt required**.
-- Optionally registers Windows Explorer right-click menus, `.kram`/`.krm` file associations, and adds `kram.exe` to `PATH`.
-- Cleanly unregisters all Explorer menus and PATH entries on uninstall.
-
-### Debian / Ubuntu Linux (`.deb` Package)
-Download and install **`dist/kram_1.0.7_amd64.deb`** (or from [GitHub Releases](https://github.com/bommerts/KRAM/releases)):
-```bash
-sudo apt install ./kram_1.0.7_amd64.deb
+```sh
+sudo apt install ./kram_1.1.0_amd64.deb
 kram --version
 ```
 
----
+## Windows desktop
 
-## Supported Archive Formats
+![KRAM desktop with the archive list, file details and preview](docs/screenshot.png)
 
-| Format | Extension | Pack (Write) | Unpack / Verify / Info | Details |
-|---|---|---|---|---|
-| **KRAM** | `.kram` / `.krm` | Yes | Yes | Semantic transforms + FastCDC/BLAKE3 dedup + Zstd/LZMA2/rANS/CUDA LLM |
-| **ZIP** | `.zip` | Yes | Yes | Parallel Deflate (L1/L6/L9) + Store, ZIP64, Data Descriptors, CRC32 |
-| **RAR** | `.rar` | Yes (RAR5) | Yes (RAR5 & RAR4) | RAR5 LZSS+Huffman (LRU `old_dist[4]`, solid, Delta/E8/E8E9/ARM filters) + RAR4 (`v29`) |
-| **ARJ** | `.arj` | Yes | Yes | Method 0 (Store), Methods 1-3 (26 KB LZSS + Block Huffman), Method 4 (Fastest LZSS) |
+Open Settings with `Ctrl+,` to change the theme, default archive extension, update checks and Explorer options. Preferences are stored under `HKCU\Software\KRAM`. The app checks for updates by default and respects your existing preference. Use **Help > Check for Updates** for a manual check. On unsigned builds the **View release** button opens GitHub. Automatic installation requires trusted signatures from the same publisher on both the app and the installer.
 
----
+## Archive files
 
-## Desktop GUI & Settings
+Drag files into Kram, open a folder in the desktop app, or use the CLI. With no explicit mode Kram chooses Balanced. The destination extension selects the format. Use a new filename for each archive and an empty folder for each extraction.
 
-```bat
-kramgui.exe                                   # Open KRAM Explorer GUI
-kramgui.exe archive.kram                      # Open straight inside an archive (.kram/.krm/.zip/.rar/.arj)
-kramgui.exe --register-shell                  # Install Windows Explorer context menus (HKCU, no admin)
-kramgui.exe --unregister-shell [--keep-assoc] # Remove Windows Explorer context menus (optionally keep .kram/.krm association)
-kramgui.exe --check-update [--install]        # Check GitHub Releases for a newer version
+```powershell
+.\kram.exe pack .\documents .\backup.krm --mode balanced
+.\kram.exe info .\backup.krm
+.\kram.exe verify .\backup.krm
+.\kram.exe unpack .\backup.krm .\restored
+.\kram.exe convert .\backup.krm .\backup.zip
 ```
 
-Open **Settings** from the toolbar or `Tools -> Settings...` (`Ctrl+,`) to configure:
-- **Window Theme**: System (Auto), Light Mode, or Dark Mode (applied to all windows, dialogs, and popups)
-- **Default KRAM Archive Extension**: `.kram` (default) or `.krm`
-- **Automatic Updates**: On by default, with manual **Check for Updates** available. Automatic installation requires Windows to trust the signatures of both the running GUI and the installer. They must use the same signing key. Unsigned builds can check for releases but cannot install updates automatically.
-- **Windows Explorer Context Menus**: Install/reinstall or remove Windows 11 top-level & classic context menus, with live component status and an option to keep `.kram`/`.krm` file associations
+Use Fast when time matters most. Max spends more CPU time searching for a smaller archive. Neural can use a supported NVIDIA GPU to compress text. If the stored result uses NeuralGPU, recovery requires a compatible GPU and the matching model. For an archive you must be able to open on a CPU alone, choose Fast, Balanced or Max.
 
-## CLI Usage
+Before removing any originals, verify your archive and check the restored files. If extraction is interrupted, files that were already restored can remain in the destination. Kram represents files by their relative paths. Empty subfolders have no entries. Links and junctions inside a selection are rejected.
 
-```bash
-kram pack <input> <output.kram|.krm|.zip|.rar|.arj> [--format kram|krm|zip|rar|arj] [--mode fast|balanced|max|neural] [--model Qwen/Qwen2.5-0.5B|1.5B|3B] [--fp8|--bf16] [--ctx 512|1024]
-kram unpack <archive> <output_dir>
-kram verify <archive>
-kram info <archive>
-kram convert <in_archive> <out_archive> [--format kram|krm|zip|rar|arj] [--mode fast|balanced|max|neural]
-kram bench [corpus_dir] [--modes fast,balanced,max,neural] [--model ...] [--fp8|--bf16] [--ctx 512|1024]
-kram --version
+## Memory and temporary space
+
+Kram limits how much work it queues based on available memory. Large jobs switch to block compression above 64 MiB of input or 4,096 files. Folder batches can share repeated bytes. Oversized files stream through smaller blocks. The compression and extraction queues use a fixed maximum number of workers and release completed output in order. The scheduling budget is separate from codec buffers, file metadata, GPU memory and the optional model.
+
+A large single file that fits in one batch is written directly. For multi-batch jobs, leave room beside the output for up to twice the compressed size. Conversion also needs temporary room for the extracted files. The verification and comparison scripts use unique temporary directories and remove them when finished.
+
+## Optional NVIDIA support
+
+Kram dynamically loads the NVIDIA driver, NVRTC 12 with its built-ins, and cuBLASLt 12. On Windows the optional libraries can be placed in cuda_rt beside the executable. CPU operations work without them. Kram looks for a local snapshot of Qwen/Qwen2.5-0.5B by default. Install the matching model separately in the usual Hugging Face cache. No model or GPU library is included in the application binaries.
+
+```powershell
+.\kram.exe pack .\article.txt .\article.krm --mode neural
+.\kram.exe info .\article.krm
 ```
 
----
+Check for NeuralGPU in the archive details. When no suitable model is available or CPU compression produces a smaller file, a successful pack can use the CPU result.
 
-## Building from Source
+## Build on Windows
 
-### Windows (MSVC x64 + Inno Setup 6)
-```bat
-vendor\build_vendor.bat
-build.bat
-packaging\windows\build_installer.bat
+Use 64-bit Windows 10 or 11, an AVX2-capable CPU, stable Rust for the x64 MSVC target, Visual Studio C++ build tools with the Windows SDK, and PowerShell 7. Run the following command in the project folder.
+
+```powershell
+pwsh -NoProfile -File .\build.ps1
 ```
-Produces `kram.exe`, `kramgui.exe`, `KramShellExt.dll`, and **`dist\KRAM-Setup-1.0.7-x64.exe`**. *(For optional GPU `--mode neural`, place CUDA 12 runtime DLLs in `cuda_rt/` locally.)*
 
-### Debian / Ubuntu Linux (`.deb`)
-```bash
-sudo apt-get install build-essential zlib1g-dev libzstd-dev liblzma-dev dpkg-dev
+The CLI links its C runtime statically. The desktop app and Explorer library use the Universal C Runtime included with Windows. No separate Visual C++ redistributable is required.
+
+If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma and the Zstandard optimal parser. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
+
+To produce `dist/KRAM-Setup-1.1.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+
+The build puts the desktop app, CLI and Explorer library in the project root. The target directory is Cargo's build cache. The script does not register Explorer commands, install a package or change your default archive handler. The shell package assets are in shell_pkg.
+
+## Test the Windows build
+
+The comparison examples assume a second checkout containing the older C binaries and a sample corpus. You can substitute your own paths. The regular tests exercise all four formats, damaged input, Unicode names, duplicate files, parallel work, conversion and refusal to replace existing files. The optional large test writes a file over 4 GiB. Allow at least 12 GiB free. The GPU test checks for actual neural output and exact recovery, including the error shown without the model.
+
+```powershell
+cargo test --locked --bin kram
+pwsh -NoProfile -File .\tests\regression.ps1
+pwsh -NoProfile -File .\tests\regression.ps1 -Large -Neural
+.\tests\compare.ps1 -Baseline '..\Kram Archiver\kram.exe' -InputPath '..\Kram Archiver\bench\corpus' -Mode balanced -Runs 6
+.\tests\desktop.ps1 -Baseline '..\Kram Archiver\kramgui.exe'
+```
+
+The comparison uses a warm file cache, reverses the run order each time and includes process startup. It times both readers on the same archive. It checks the relative paths, lengths and SHA-256 hashes after cross-version extraction. Reported memory is for the CLI process on the host. It excludes GPU memory and the operating system's file cache.
+
+Use `-Mode fast`, `-Mode max` or `-Mode neural` to change compression. For neural tests use a text file and a local model. Use `-Format zip`, `-Format rar` or `-Format arj` to measure other formats. Add `-Strict` to fail the run if a median time, a median memory peak or a compared binary size exceeds the C build. `-AsObject` returns the raw samples as well as medians.
+
+The desktop test needs 64-bit PowerShell 7.4 or newer. It generates a temporary ZIP with 25,000 entries, opens each build in a hidden window, checks the list length and closes that window. It discards one warm-up per build and alternates the order for ten measured runs. If automatic updates are enabled, the test uses a short timeout to finish before an update check. Use `-Files 1000` if the list takes too long to load.
+
+## Performance during the Rust conversion
+
+These tests compared the C and Rust builds before the 1.1.0 version change. Both reported 1.0.7. Tests ran on Windows x64 with a Ryzen 9 9950X3D, 128 GiB of RAM and an RTX 5090. The C baseline is commit `7caebdf` built with MSVC. The Rust build used Rust 1.99.1 with MSVC and clang-cl for native libraries. Each pair shows the C result first and the Rust result second. Lower is better.
+
+| Mode or format | Pack (ms) | Verify (ms) | Extract (ms) | Peak RAM during pack (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Fast | 170.8 to 151.5 | 60.9 to 55.6 | 334.0 to 322.3 | 108.7 to 94.5 |
+| Balanced | 512.3 to 468.5 | 99.9 to 79.2 | 357.0 to 335.9 | 395.2 to 370.8 |
+| Max | 714.7 to 658.0 | 99.3 to 80.7 | 377.4 to 348.1 | 442.4 to 402.4 |
+| ZIP | 240.5 to 237.6 | 43.9 to 35.3 | 478.7 to 317.3 | 63.8 to 62.4 |
+| ARJ | 188.7 to 161.1 | 50.4 to 38.8 | 511.0 to 322.4 | 60.6 to 57.3 |
+| RAR | 416.8 to 410.2 | 63.7 to 53.8 | 549.9 to 342.5 | 140.6 to 122.4 |
+| Neural | 8143.3 to 6071.7 | 4253.4 to 3430.5 | 4144.8 to 3319.9 | 525.2 to 513.3 |
+
+The first six rows use the same 556 files (56,777,968 bytes) from the C benchmark corpus. Fast, Balanced and Max used 20 timed runs per build. ZIP, ARJ and RAR each used 16 in Balanced mode. Neural used four runs with a 1.08 MB English text file and Qwen2.5-0.5B in FP8 mode. Each time covers the entire command, including model loading for Neural. The table reports median times and the median peak working set.
+
+The C and Rust archives in these seven cases matched byte for byte. Two additional GPU measurements sampled dedicated video memory about every 33 ms while packing. Both recorded 4,315.7 MiB for C and 4,251.7 MiB for Rust, plus 74 MiB shared in both builds.
+
+We also tested large files and folders, duplicates, format edge cases and each of the six corpus subsets. Across all 41 input and mode combinations, both versions produced identical archives and restored files with matching SHA-256 hashes. Rust had a lower median time in 74 of 75 operation comparisons. Fast mode took 139.4 ms versus 137.5 ms in C on 293 small GZIP, PDF and ZIP test files. Two subsets used slightly more peak RAM in Balanced mode, up 0.15 MiB for Office documents and 1.32 MiB for text and code. Office documents in Fast mode used 0.92 MiB more peak private committed memory. These four cases include 20 runs per build. Small differences can vary from run to run.
+
+Across ten timed launches per build, the time to load a ZIP with 24,749 rows at the top level fell from 353.14 to 42.29 ms. Peak working memory fell from 43.47 to 22.44 MiB. A second set of ten launches using the included PowerShell test measured 394.92 ms for C and 52.19 ms for Rust, with 43.46 MiB and 22.43 MiB respectively. Both tests timed startup through list layout in a hidden window, before drawing it on screen.
+
+The Windows CLI shrank from 1,337,856 to 1,326,080 bytes, the desktop app from 2,066,944 to 1,637,888 bytes and the Explorer DLL from 163,840 to 35,328 bytes. These sizes exclude the optional NVIDIA libraries and models. The stripped Linux CLI went from 429,600 to 424,544 bytes. Linux compatibility was tested in a virtual machine. All timings above are from Windows.
+
+## Build the Linux CLI
+
+Use stable Rust and a C toolchain on x86-64 Linux with glibc. On Debian install `build-essential`, `liblzma-dev`, `libzstd-dev`, `zlib1g-dev` and `dpkg-dev`. The desktop app and the Explorer extension are Windows components.
+
+```sh
 make
 make test
-bash packaging/deb/build_deb.sh
+make deb
 ```
-Produces `kram` and **`dist/kram_1.0.7_amd64.deb`**.
 
----
+The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.1.0_amd64.deb`.
 
-## Architecture
+## Source layout
 
-- **Core (`csrc/`)**: `util.c`, `format.c`, `dedup.c` (Gear-hash FastCDC + BLAKE3), `detector.c`, `backend.c` (`zstd`, `liblzma`, 4-way interleaved Order-0/Order-1 rANS, GPU neural dispatch), `archive.c`, `bench.c`, `main.c`, `rans.c`
-- **Multi-Format Archive Engines (`csrc/formats/`)**: `fmt_common.c`, `fmt_zip.c`, `fmt_rar.c`, `fmt_arj.c`
-- **Reversible Domain Transforms (`csrc/transforms/`)**: `tx_deflate.c`, `tx_jpeg.c`, `tx_png_bmp.c`, `tx_wav_float.c`, `tx_tabular.c`, `tx_xml.c`, `tx_pe_x64.c`, `tx_delta.c`
-- **Direct CUDA Neural Engine (`csrc/neural/`)**: `bpe.c`, `safetensors.c`, `cuda_neural.c`
-- **Windows Desktop GUI, Auto-Updater & Explorer Integration (`csrc/gui/`)**: `gui_main.c`, `gui_dialogs.c`, `gui_theme.c`, `gui_icons.c`, `gui_shell.c`, `gui_updater.c`, `shell_ext.c`, `shell_pkg/AppxManifest.xml`
-- **Packaging (`packaging/`, `debian/`, `Makefile`)**: Inno Setup 6 Windows x64 installer (`packaging/windows/kram.iss`), native Debian `.deb` builder (`packaging/deb/build_deb.sh`, `debian/`), and GitHub Actions CI/Release pipeline (`.github/workflows/build-packages.yml`)
+The Rust modules are in `src`. The [previous C source](https://github.com/bommerts/KRAM-Archiver/tree/7caebdf7e18adedf722164b373908095db761174) remains available for comparison. The Windows build links the existing native BLAKE3, zlib, Zstandard and XZ Utils (liblzma) codec sources from vendor. Linux builds BLAKE3 and links the system compression libraries. The optional CUDA kernels are in src/neural/kernels.cu and are compiled by NVRTC when requested. The project keeps native data layouts and uses unsafe Rust at system and codec boundaries, in the application buffers and in several performance-sensitive loops.

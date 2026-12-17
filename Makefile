@@ -1,76 +1,22 @@
-CC      ?= gcc
-.DEFAULT_GOAL := all
-PREFIX  ?= /usr
+# Linux x86-64. Let Cargo track both Rust and native library changes.
+PREFIX ?= /usr
 DESTDIR ?=
-
-CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
-ALL_CFLAGS := $(CFLAGS) -std=c17 -pthread -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 \
-              -Iinclude -Ivendor/blake3 -DBLAKE3_USE_NEON=0
-LDFLAGS ?=
-LDLIBS  := -lz -lzstd -llzma -lm -ldl -lpthread
-
-CORE_SRCS := \
-	csrc/archive.c \
-	csrc/backend.c \
-	csrc/bench.c \
-	csrc/dedup.c \
-	csrc/detector.c \
-	csrc/format.c \
-	csrc/main.c \
-	csrc/rans.c \
-	csrc/util.c \
-	csrc/formats/fmt_arj.c \
-	csrc/formats/fmt_common.c \
-	csrc/formats/fmt_rar.c \
-	csrc/formats/fmt_zip.c \
-	csrc/transforms/transforms.c \
-	csrc/transforms/tx_deflate.c \
-	csrc/transforms/tx_delta.c \
-	csrc/transforms/tx_jpeg.c \
-	csrc/transforms/tx_pe_x64.c \
-	csrc/transforms/tx_png_bmp.c \
-	csrc/transforms/tx_tabular.c \
-	csrc/transforms/tx_wav_float.c \
-	csrc/transforms/tx_xml.c \
-	csrc/neural/bpe.c \
-	csrc/neural/cuda_neural.c \
-	csrc/neural/safetensors.c \
-	vendor/blake3/blake3.c \
-	vendor/blake3/blake3_dispatch.c \
-	vendor/blake3/blake3_portable.c
-
-OBJDIR := obj/linux
-
-# BLAKE3 selects a supported implementation at runtime. Keep the compiler's
-# target features local to each implementation, including for cross builds.
-ifneq (,$(filter x86_64% amd64% i386% i486% i586% i686%,$(shell $(CC) -dumpmachine)))
-CORE_SRCS += vendor/blake3/blake3_sse2.c vendor/blake3/blake3_sse41.c \
-             vendor/blake3/blake3_avx2.c vendor/blake3/blake3_avx512.c
-$(OBJDIR)/vendor/blake3/blake3_sse2.o:   ALL_CFLAGS += -msse2
-$(OBJDIR)/vendor/blake3/blake3_sse41.o:  ALL_CFLAGS += -msse4.1
-$(OBJDIR)/vendor/blake3/blake3_avx2.o:   ALL_CFLAGS += -mavx2
-$(OBJDIR)/vendor/blake3/blake3_avx512.o: ALL_CFLAGS += -mavx512f -mavx512vl
-endif
-OBJS   := $(patsubst %.c,$(OBJDIR)/%.o,$(CORE_SRCS))
-
-.PHONY: all clean install test deb
-
+TARGET_DIR := target
+.PHONY: all kram clean install test deb
 all: kram
 
-kram: $(OBJS)
-	$(CC) $(CFLAGS) -pthread $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
-
-$(OBJDIR)/%.o: %.c Makefile
-	@mkdir -p $(dir $@)
-	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+kram:
+	cargo build --profile linux-release --bin kram --locked --target-dir "$(TARGET_DIR)"
+	install -m755 "$(TARGET_DIR)/linux-release/kram" kram
 
 install: kram
-	install -Dm755 kram $(DESTDIR)$(PREFIX)/bin/kram
-	install -Dm644 packaging/deb/kram.1 $(DESTDIR)$(PREFIX)/share/man/man1/kram.1
-	install -Dm644 packaging/deb/kram-archiver.xml $(DESTDIR)$(PREFIX)/share/mime/packages/kram-archiver.xml
-	install -Dm644 README.md $(DESTDIR)$(PREFIX)/share/doc/kram-archiver/README.md
+	install -Dm755 kram "$(DESTDIR)$(PREFIX)/bin/kram"
+	install -Dm644 packaging/deb/kram.1 "$(DESTDIR)$(PREFIX)/share/man/man1/kram.1"
+	install -Dm644 packaging/deb/kram-archiver.xml "$(DESTDIR)$(PREFIX)/share/mime/packages/kram-archiver.xml"
+	install -Dm644 README.md "$(DESTDIR)$(PREFIX)/share/doc/kram-archiver/README.md"
 
 test: kram
+	cargo test --locked --bin kram
 	@set -e; \
 	TMP=$$(mktemp -d); \
 	trap 'rm -rf "$$TMP"' EXIT; \
@@ -94,4 +40,5 @@ deb:
 	bash packaging/deb/build_deb.sh
 
 clean:
-	rm -rf $(OBJDIR) kram
+	cargo clean --target-dir "$(TARGET_DIR)"
+	rm -f kram

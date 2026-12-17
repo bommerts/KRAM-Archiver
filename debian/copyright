@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: kram-archiver
-Upstream-Contact: https://github.com/bommerts/KRAM
-Source: https://github.com/bommerts/KRAM
+Upstream-Contact: https://github.com/bommerts/KRAM-Archiver
+Source: https://github.com/bommerts/KRAM-Archiver
 
 Files: *
 Copyright: 2026 KRAM Contributors

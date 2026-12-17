@@ -1,20 +1,26 @@
 ; ============================================================================
 ; KRAM Archiver - Windows x64 Installer Script (Inno Setup 6)
-; Builds: dist\KRAM-Setup-1.0.7-x64.exe
+; Run build.ps1 -Installer at the repository root.
 ; Supports per-user zero-UAC install, Windows 11 + Classic Explorer menus,
 ; .kram/.krm file associations, PATH registration, and silent auto-updates.
 ; ============================================================================
 
 #define MyAppName      "KRAM Archiver"
-#define MyAppVersion   "1.0.7"
+#ifndef MyAppVersion
+  #error Use build.ps1 -Installer to supply the Cargo version.
+#endif
 #define MyAppPublisher "KRAM"
-#define MyAppURL       "https://github.com/bommerts/KRAM"
+#define MyAppURL       "https://github.com/bommerts/KRAM-Archiver"
 #define MyAppExeName   "kramgui.exe"
 
 [Setup]
 AppId={{B7D54E1A-9F3C-4B28-8C6E-2D9F4A1E6B72}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}.0
+VersionInfoTextVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersion}.0
+VersionInfoProductTextVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
@@ -28,7 +34,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\dist
 OutputBaseFilename=KRAM-Setup-{#MyAppVersion}-x64
-SetupIconFile=..\..\csrc\gui\kram.ico
+SetupIconFile=..\..\resources\kram.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
 Compression=lzma2/ultra64

@@ -1,0 +1,48 @@
+[package]
+name = "kram"
+version = "1.1.0"
+edition = "2021"
+autobins = false
+publish = false
+
+[[bin]]
+name = "kram"
+path = "src/main.rs"
+test = true
+bench = false
+
+[[bin]]
+name = "kramgui"
+path = "src/desktop.rs"
+test = false
+bench = false
+
+[lib]
+name = "KramShellExt"
+path = "src/explorer.rs"
+crate-type = ["cdylib"]
+test = false
+bench = false
+doctest = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", default-features = false }
+
+[build-dependencies]
+cc = { version = "1.13.0", features = ["parallel"] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+strip = true
+
+# The Linux CLI links system codecs. Size tuning keeps the remaining
+# application code within the size of the corresponding C executable.
+[profile.linux-release]
+inherits = "release"
+opt-level = "z"
+
+[profile.dev]
+panic = "abort"

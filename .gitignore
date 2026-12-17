@@ -1,23 +1,18 @@
-# Build artifacts
-*.exe
-!dist/KRAM-Setup-*.exe
-*.dll
-*.exp
-*.obj
-*.lib
+/target/
+/kram
+/kram.exe
+/kramgui.exe
+/KramShellExt.dll
+/cuda_rt/
 *.pdb
 *.ilk
-/kram
-obj/
-vendor/obj/
-vendor/lib/
+*.exp
+*.dll.lib
 
-# Runtime CUDA DLLs (exceed GitHub 100 MB limit; place CUDA 12 DLLs in cuda_rt/ locally)
-cuda_rt/
-
-# Generated benchmark corpus & scratch archives
-bench/corpus/
-bench/out*/
+# Local benchmark inputs and scratch output
+/bench/corpus/
+/bench/out*/
+/bench/results_rust.json
 *.kram
 *.krm
 *.cram
