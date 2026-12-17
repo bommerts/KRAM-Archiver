@@ -6,7 +6,8 @@ TARGET_DIR := target
 all: kram
 
 kram:
-	cargo build --profile linux-release --bin kram --locked --target-dir "$(TARGET_DIR)"
+	# Release panics abort. Omit Rust stack unwinding tables only on the packaged CLI.
+	cargo rustc --profile linux-release --bin kram --locked --target-dir "$(TARGET_DIR)" -- -Cforce-unwind-tables=no
 	install -m755 "$(TARGET_DIR)/linux-release/kram" kram
 
 install: kram
