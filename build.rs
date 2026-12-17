@@ -33,40 +33,42 @@ fn sources(dir: &str) -> Vec<PathBuf> {
 
 fn blake3(windows: bool) {
     let mut b = build();
-    b.files([
-        "vendor/blake3/blake3.c",
-        "vendor/blake3/blake3_dispatch.c",
-        "vendor/blake3/blake3_portable.c",
-    ]);
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    if arch != "x86_64" && arch != "x86" {
-        b.define("BLAKE3_USE_NEON", "0");
-    }
-    // The Windows program already requires AVX2. Its SSE4.1 and AVX2
-    // paths cover every supported CPU. Keep SSE2 on generic Linux x86-64.
-    if windows {
+    b.files(["vendor/blake3/blake3.c", "vendor/blake3/blake3_dispatch.c"]);
+    // Both supported targets have a SIMD baseline. Use it for the final
+    // fallback so the linker can omit three unreachable scalar routines.
+    // The dispatcher still checks the CPU before using newer instructions.
+    let baseline = if windows {
+        // The Windows build targets AVX2, including SSE4.1.
         b.define("BLAKE3_NO_SSE2", None);
+        "sse41"
+    } else {
+        // SSE2 is part of the Linux x86-64 baseline.
+        "sse2"
+    };
+    for func in ["compress_in_place", "compress_xof", "hash_many"] {
+        b.define(
+            &format!("blake3_{func}_portable"),
+            format!("blake3_{func}_{baseline}").as_str(),
+        );
     }
     b.define("KRAM_SHORT_DIGESTS", None).compile("blake3");
-    if arch == "x86_64" || arch == "x86" {
-        // Only an implementation selected after the runtime CPU check
-        // may use its optional instruction set.
-        for (name, msvc, gcc) in [
-            ("sse2", "", "-msse2"),
-            ("sse41", "", "-msse4.1"),
-            ("avx2", "/arch:AVX2", "-mavx2"),
-            ("avx512", "/arch:AVX512", "-mavx512f -mavx512vl"),
-        ] {
-            if windows && name == "sse2" {
-                continue;
-            }
-            let mut b = build();
-            for flag in (if windows { msvc } else { gcc }).split_whitespace() {
-                b.flag(flag);
-            }
-            b.file(format!("vendor/blake3/blake3_{name}.c"))
-                .compile(&format!("blake3_{name}"));
+    // Only an implementation selected after the runtime CPU check
+    // may use its optional instruction set.
+    for (name, msvc, gcc) in [
+        ("sse2", "", "-msse2"),
+        ("sse41", "", "-msse4.1"),
+        ("avx2", "/arch:AVX2", "-mavx2"),
+        ("avx512", "/arch:AVX512", "-mavx512f -mavx512vl"),
+    ] {
+        if windows && name == "sse2" {
+            continue;
         }
+        let mut b = build();
+        for flag in (if windows { msvc } else { gcc }).split_whitespace() {
+            b.flag(flag);
+        }
+        b.file(format!("vendor/blake3/blake3_{name}.c"))
+            .compile(&format!("blake3_{name}"));
     }
 }
 
@@ -252,15 +254,10 @@ fn main() {
     blake3(win);
     println!("cargo:rustc-link-search=native={}", out.display());
     let mut hashes = vec!["blake3"];
-    if matches!(
-        env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str(),
-        "x86_64" | "x86"
-    ) {
-        if !win {
-            hashes.push("blake3_sse2");
-        }
-        hashes.extend(["blake3_sse41", "blake3_avx2", "blake3_avx512"]);
+    if !win {
+        hashes.push("blake3_sse2");
     }
+    hashes.extend(["blake3_sse41", "blake3_avx2", "blake3_avx512"]);
     if win {
         windows_codecs();
         resources(&out);
