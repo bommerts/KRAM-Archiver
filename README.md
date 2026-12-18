@@ -1,23 +1,23 @@
-# KRAM Archiver 1.2.0
+# KRAM Archiver 1.3.0
 
-KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.2.0 speeds up packing and extraction and uses less memory on large folders. You can open existing KRAM v3 archives without converting them.
+KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.3.0 uses less memory when verifying and extracting large tables, XML and PCM audio. On Windows it also speeds up verification of Fast archives containing text and code. You can open existing KRAM v3 archives without converting them.
 
 ## Downloads
 
 | Platform | Release file |
 | --- | --- |
-| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.2.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.2.0/KRAM-Setup-1.2.0-x64.exe) |
-| Debian or Ubuntu, amd64 | [kram_1.2.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.2.0/kram_1.2.0_amd64.deb) |
-| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.2.0/SHA256SUMS.txt) |
+| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.3.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.0/KRAM-Setup-1.3.0-x64.exe) |
+| Debian or Ubuntu, amd64 | [kram_1.3.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.0/kram_1.3.0_amd64.deb) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.0/SHA256SUMS.txt) |
 
 **Windows** users can run the installer over the previous release. It keeps the same installation folder, Explorer integration and settings. Launch **KRAM Archiver** from Start or run `kramgui.exe`. Use `kram.exe` in a terminal. The installer offers Explorer commands, file associations, a PATH entry and a desktop shortcut.
 
-This release is unsigned. To upgrade from an unsigned version, download the installer from [GitHub Releases](https://github.com/bommerts/KRAM-Archiver/releases/latest) and run it manually. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.2.0-x64.exe` with the published SHA-256 checksum.
+This release is unsigned. To upgrade from an unsigned version, download the installer from [GitHub Releases](https://github.com/bommerts/KRAM-Archiver/releases/latest) and run it manually. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.3.0-x64.exe` with the published SHA-256 checksum.
 
 **Debian and Ubuntu** users can install the command line with the package manager.
 
 ```sh
-sudo apt install ./kram_1.2.0_amd64.deb
+sudo apt install ./kram_1.3.0_amd64.deb
 kram --version
 ```
 
@@ -72,7 +72,7 @@ The CLI links its C runtime statically. The desktop app and Explorer library use
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and the Zstandard optimal parser. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
-To produce `dist/KRAM-Setup-1.2.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+To produce `dist/KRAM-Setup-1.3.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
 The build puts the desktop app, CLI and Explorer library in the project root. The target directory is Cargo's build cache. The script does not register Explorer commands, install a package or change your default archive handler. The shell package assets are in shell_pkg.
 
@@ -81,7 +81,7 @@ The build puts the desktop app, CLI and Explorer library in the project root. Th
 The comparison examples assume a second checkout containing the older C binaries and a sample corpus. You can substitute your own paths. The regular tests exercise all four formats, damaged input, Unicode names, duplicate files, parallel work, conversion and refusal to replace existing files. The optional large test writes a file over 4 GiB. Allow at least 12 GiB free. The GPU test checks for actual neural output and exact recovery, including the error shown without the model.
 
 ```powershell
-cargo test --locked --bin kram
+cargo test --release --locked --bin kram
 pwsh -NoProfile -File .\tests\regression.ps1
 pwsh -NoProfile -File .\tests\regression.ps1 -Large -Neural
 .\tests\compare.ps1 -Baseline '..\Kram Archiver\kram.exe' -InputPath '..\Kram Archiver\bench\corpus' -Mode balanced -Runs 6
@@ -94,27 +94,47 @@ Use `-Mode fast`, `-Mode max` or `-Mode neural` to change compression. For neura
 
 The desktop test needs 64-bit PowerShell 7.4 or newer. It generates a temporary ZIP with 25,000 entries, opens each build in a hidden window, checks the list length and closes that window. It discards one warm-up per build and alternates the order for ten measured runs. If automatic updates are enabled, the test uses a short timeout to finish before an update check. Use `-Files 1000` if the list takes too long to load.
 
-## Windows performance in 1.2.0
+## Windows performance in 1.3.0
 
-We compared the [optimized Rust build](https://github.com/bommerts/KRAM-Archiver/commit/92ea045bfca79722d30bd1d99e38c92f8d34e7d7) before its version changed to 1.2.0 with the [previous C implementation](https://github.com/bommerts/KRAM-Archiver/tree/7caebdf7e18adedf722164b373908095db761174). Each pair shows **C / Rust**. Lower is better. The medians include program startup and the verification that runs during KRAM packing.
+We tested the Windows x64 binaries packaged in 1.3.0 against the [previous C implementation](https://github.com/bommerts/KRAM-Archiver/tree/7caebdf7e18adedf722164b373908095db761174). The tests ran on a Ryzen 9 9950X3D with 128 GiB of RAM and an RTX 5090. We built with Rust 1.99.1, MSVC and clang-cl.
+
+Each pair shows **C / Rust**. Lower is better. Times are medians from process startup through exit. KRAM packing includes its built-in verification. The first six rows use 556 files totaling 56,777,968 bytes, with ten runs per build. ZIP, ARJ and RAR use Balanced mode.
 
 | Mode or format | Pack (ms) | Verify (ms) | Extract (ms) | Peak RAM during pack (MiB) |
 | --- | ---: | ---: | ---: | ---: |
-| Fast | 171.3 / 153.3 | 58.7 / 53.7 | 327.1 / 275.1 | 108.2 / 85.3 |
-| Balanced | 518.6 / 474.3 | 97.8 / 75.7 | 363.6 / 294.3 | 391.6 / 347.4 |
-| Max | 689.6 / 659.6 | 96.4 / 76.7 | 362.2 / 301.8 | 443.3 / 378.9 |
-| ZIP | 236.2 / 217.2 | 38.4 / 31.2 | 419.1 / 284.2 | 63.3 / 60.9 |
-| ARJ | 177.2 / 152.3 | 44.0 / 34.3 | 433.2 / 292.5 | 59.9 / 56.6 |
-| RAR | 395.0 / 357.5 | 57.3 / 48.4 | 445.1 / 295.8 | 136.0 / 116.2 |
-| NeuralGPU | 7442.4 / 5763.1 | 4171.3 / 3346.5 | 4409.2 / 3497.3 | 522.5 / 511.1 |
+| Fast | 181.3 / 171.5 | 62.1 / 56.7 | 330.9 / 274.5 | 108.8 / 85.6 |
+| Balanced | 601.2 / 513.2 | 104.5 / 84.8 | 366.9 / 297.3 | 385.3 / 348.6 |
+| Max | 727.7 / 668.1 | 104.2 / 84.2 | 366.1 / 308.2 | 443.0 / 373.2 |
+| ZIP | 265.2 / 249.6 | 44.7 / 34.5 | 474.6 / 305.1 | 62.8 / 61.0 |
+| ARJ | 199.7 / 175.5 | 50.2 / 38.1 | 442.0 / 300.2 | 60.8 / 56.3 |
+| RAR | 361.0 / 331.6 | 67.3 / 54.6 | 416.0 / 275.2 | 145.0 / 118.4 |
+| NeuralGPU | 7881.7 / 5802.6 | 4259.4 / 3360.0 | 4131.0 / 3252.0 | 522.6 / 511.0 |
 
-The first six rows use 556 files (56,777,968 bytes) and ten runs per build. ZIP, ARJ and RAR use Balanced mode. We ran the Windows x64 tests on a Ryzen 9 9950X3D with 128 GiB of RAM and an RTX 5090, using Rust 1.99.1, MSVC and clang-cl.
+### Fast text verification
 
-The NeuralGPU row uses four runs per build on 1,080,781 bytes of English text with Qwen2.5-0.5B. Times include loading the model. Two additional packing runs per build sampled GPU memory about every 33 ms. Median peak dedicated GPU memory fell from 4,315.7 to 4,251.7 MiB. Shared GPU memory was 74 MiB in both builds.
+On 340 text and code files, three independent 50-pair series took 22.29 / 20.89 ms, 25.47 / 23.59 ms and 29.93 / 28.34 ms. Both programs read the same archive in each series. C wrote the first two archives and Rust wrote the third. In two more tests we rotated C, 1.2.0 and 1.3.0 through all six launch orders for 180 rounds each. The 1.3.0 medians were 1.68 and 1.10 ms faster than C, and 0.67 and 0.65 ms faster than 1.2.0. Startup alone still favored C.
 
-Across 36 combinations of input, mode and format, the two programs produced byte-identical archives. Each restored the other's archives with matching paths, sizes and SHA-256 hashes. Rust had lower medians for 89 of 92 command timings, 88 of 92 peak working sets and all 92 peak private memory measurements. The three slower commands were faster on repeat. Fast text verification was 0.76 ms faster in one series and 0.34 ms slower in another. Three peak working sets remained up to 0.38 MiB higher on repeat.
+The 50-pair test on the Rust archive was noisy enough that its estimated 95% interval included a tie. We ran 300 more pairs per archive writer. Verification took 21.72 / 20.12 ms on the C archive and 21.48 / 19.82 ms on the Rust archive. The 95% intervals for the Rust lead were 1.42 to 1.82 ms and 1.44 to 1.90 ms. We calculated them by resampling complete two-pair cycles of alternating launch order 5,000 times. These results describe this machine and these inputs.
 
-For a ZIP with 24,749 top-level rows, median desktop startup through list layout fell from 374.90 to 43.43 ms over ten runs per build. Peak RAM fell from 41.66 to 20.84 MiB. This test uses a hidden window and excludes the first screen paint.
+### Peak working set
+
+These medians come from separate 20-pair repeats. The structured folder contains CSV, JSON lines, an access log and XML.
+
+| Operation | C (MiB) | Rust (MiB) |
+| --- | ---: | ---: |
+| Structured files, Balanced verify | 22.98 | 11.09 |
+| Structured files, Max verify | 22.64 | 11.05 |
+| All 556 files, Fast extract | 58.17 | 54.20 |
+
+### Other results
+
+The main sweep covered 36 combinations of input, mode and format. Rust had lower medians for 91 of 92 timings, all 92 peak working sets and all 92 peak private memory measurements. Fast backup verification took 18.81 / 18.99 ms in the first series and 18.79 / 18.51 ms on repeat. In a further 300 pairs, backup verification took 18.15 / 17.83 ms. Balanced packing of 293 Deflate test files was faster in the main sweep, slower by 6.31 ms on a 20-pair repeat and faster by 19.39 ms in another 32 pairs.
+
+All 36 main comparisons produced byte-identical archives. Both readers restored matching relative paths, lengths and SHA-256 hashes. The same checks passed between 1.2.0 and 1.3.0 in all three KRAM CPU modes, ZIP, ARJ, RAR and NeuralGPU.
+
+For **NeuralGPU**, we ran four pairs on 1,080,781 bytes of English text using Qwen2.5-0.5B. Times include model loading. Two additional packing runs per build sampled GPU memory about every 33 ms. Median peak dedicated GPU memory was 4,315.7 / 4,251.7 MiB. Shared GPU memory was 74 MiB in both programs.
+
+The **desktop app** opened a ZIP with 24,749 top-level rows and laid out the list in 446.42 / 49.68 ms with a peak working set of 41.71 / 20.84 MiB. These medians cover ten pairs with a hidden window and exclude the first screen paint.
 
 ## Build the Linux CLI
 
@@ -126,7 +146,7 @@ make test
 make deb
 ```
 
-The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.2.0_amd64.deb`.
+The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.3.0_amd64.deb`.
 
 ## Source layout
 

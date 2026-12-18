@@ -1,3 +1,11 @@
+kram-archiver (1.3.0) unstable; urgency=medium
+
+  * Verify and extract large tables, XML and PCM audio in bounded blocks.
+  * Reduce the size of the embedded GPU source without changing the kernels.
+  * Preserve the KRAM v3 archive format and integrity checks.
+
+ -- KRAM Contributors <noreply@github.com>  Fri, 18 Dec 2026 16:31:04 -0500
+
 kram-archiver (1.2.0) unstable; urgency=medium
 
   * Reduce peak memory while packing and restoring archives.
