@@ -92,6 +92,44 @@ try {
         }
     }
 
+    # This solid frame is big enough to start checking files during decode.
+    # An error in its last block must still fail the entire operation.
+    $solid = Join-Path $root 'solid'
+    [void][IO.Directory]::CreateDirectory($solid)
+    $block = [byte[]]::new(98304)
+    foreach ($i in 0..15) {
+        $random.NextBytes($block)
+        [IO.File]::WriteAllText("$solid/$i.txt", [Convert]::ToBase64String($block))
+    }
+    Invoke-KramTest @('pack', $solid, "$root/solid.krm", '--mode', 'fast')
+    $info = Invoke-KramTest @('info', "$root/solid.krm")
+    if ($info -notmatch 'Zstd') { throw "Expected a solid Zstd frame. $info" }
+    Invoke-KramTest @('verify', "$root/solid.krm")
+    Push-Location -LiteralPath $root
+    try {
+        Invoke-KramTest @('unpack', 'solid.krm', 'relative')
+        foreach ($i in 0..15) { Assert-SameFile "$solid/$i.txt" "$root/relative/$i.txt" }
+        $null = Invoke-KramTest @('unpack', 'solid.krm', 'relative') 1
+    } finally { Pop-Location }
+    $damaged = [IO.File]::ReadAllBytes("$root/solid.krm")
+    $damaged[-1] = $damaged[-1] -bxor 128
+    [IO.File]::WriteAllBytes("$root/solid-damaged.krm", $damaged)
+    $null = Invoke-KramTest @('verify', "$root/solid-damaged.krm") 1
+
+    # A valid XZ end marker followed by extra bytes inside the declared
+    # manifest must fail, even if the payload starts at the right offset.
+    $mixedData = [IO.File]::ReadAllBytes("$root/mixed-balanced.krm")
+    if ($mixedData[6] -ne 2) { throw 'Expected a compressed XZ manifest' }
+    $size = [BitConverter]::ToUInt32($mixedData, 7)
+    [BitConverter]::GetBytes([uint32]($size + 1)).CopyTo($mixedData, 7)
+    $file = [IO.File]::Create("$root/extra.krm")
+    try {
+        $file.Write($mixedData, 0, 11 + $size)
+        $file.WriteByte(0)
+        $file.Write($mixedData, 11 + $size, $mixedData.Length - 11 - $size)
+    } finally { $file.Dispose() }
+    $null = Invoke-KramTest @('info', "$root/extra.krm") 1
+
     # A flat 256 x 256 grayscale JPEG. Change only the DC code counts.
     # A damaged table must bypass the transform and preserve the input.
     $jpegHead = @(255,216,255,219,0,67,0) + (@(1) * 64) +
@@ -206,6 +244,28 @@ try {
     }
     Invoke-KramTest @('unpack', "$root/embedded.krm", "$root/embedded-out")
     Assert-SameFile "$root/embedded.zip" "$root/embedded-out/embedded.zip"
+
+    # The original GZIP trailer must survive even if its length is wrong.
+    # Use the local ZIP encoder to get a reproducible raw Deflate stream.
+    $csv = "$root/rows.csv"
+    [IO.File]::WriteAllLines($csv, [string[]](1..4096 | ForEach-Object { "$_,$($_ * 2),group$($_ % 7)" }))
+    Invoke-KramTest @('pack', $csv, "$root/rows.zip", '--mode', 'fast')
+    $entry = [IO.File]::ReadAllBytes("$root/rows.zip")
+    $start = 30 + [BitConverter]::ToUInt16($entry, 26) + [BitConverter]::ToUInt16($entry, 28)
+    $compressed = [BitConverter]::ToUInt32($entry, 18)
+    [byte[]]$wrapped = @(31,139,8,0,0,0,0,0,0,3) + $entry[$start..($start + $compressed - 1)] + $entry[14..17]
+    foreach ($hint in 4096, 200000, 4294967295) {
+        $gzPath = "$root/rows.csv.gz"
+        [IO.File]::WriteAllBytes($gzPath, $wrapped + [BitConverter]::GetBytes([uint32]$hint))
+        $archive = "$root/rows-$hint.krm"
+        Invoke-KramTest @('pack', $gzPath, $archive, '--mode', 'fast')
+        $info = Invoke-KramTest @('info', $archive)
+        if ($info -notmatch 'PreflateCorr' -or $info -notmatch 'ColumnNumeric') {
+            throw "Missing nested table for GZIP size hint $hint"
+        }
+        Invoke-KramTest @('unpack', $archive, "$root/rows-$hint")
+        Assert-SameFile $gzPath "$root/rows-$hint/rows.csv.gz"
+    }
 
     # A document with multiple large compressed members exercises the
     # parallel recipe search and reconstruction. A false size hint must

@@ -6,6 +6,14 @@ use std::{
 };
 
 fn build() -> cc::Build {
+    let mut b = codec_build();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        b.flag("/Os");
+    }
+    b
+}
+
+fn codec_build() -> cc::Build {
     let mut b = cc::Build::new();
     b.cargo_metadata(false)
         .warnings(false)
@@ -14,7 +22,6 @@ fn build() -> cc::Build {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         b.static_crt(true)
             .define("_CRT_SECURE_NO_WARNINGS", None)
-            .flag("/Os")
             .flag("/Gy")
             .flag("/Gw");
     }
@@ -91,32 +98,47 @@ fn local_clang() -> Option<PathBuf> {
 
 fn windows_codecs() {
     let mut b = build();
-    // MSVC x64 supports zlib's unaligned 16-bit match comparisons.
+    // Use the faster optimizer for Deflate's match search on x64.
     b.define("UNALIGNED_OK", None);
+    let clang = local_clang();
+    let mut deflate = b.clone();
+    if let Some(cc) = &clang {
+        deflate.compiler(cc).flag("/clang:-O2");
+    }
+    deflate.file("vendor/zlib/deflate.c");
+    b.objects(deflate.compile_intermediates());
     for name in [
-        "adler32", "compress", "crc32", "deflate", "infback", "inffast", "inflate", "inftrees",
-        "trees", "uncompr", "zutil",
+        "adler32", "compress", "crc32", "infback", "inffast", "inflate", "inftrees", "trees",
+        "uncompr", "zutil",
     ] {
         b.file(format!("vendor/zlib/{name}.c"));
     }
     b.compile("zlib");
 
-    let mut b = build();
+    let mut b = codec_build();
     b.define("ZSTD_MULTITHREAD", None)
         .define("XXH_NAMESPACE", "ZSTD_")
         .include("vendor/zstd")
         .include("vendor/zstd/common");
+    // The decoder runs for pack verification as well as extraction.
+    // Favor throughput here using the existing Windows AVX2 baseline.
+    let mut decoder = b.clone();
+    decoder
+        .define("HUF_FORCE_DECOMPRESS_X2", None)
+        .flag("/arch:AVX2")
+        .files(sources("vendor/zstd/decompress"));
+    b.objects(decoder.compile_intermediates());
+    b.flag("/Os");
     // Max mode spends most of its Zstd time in the optimal parser.
     // Give this one file the faster optimizer without growing the rest
     // of Zstd. Both compilers use the exact same definitions and ABI.
-    let clang = local_clang();
     let mut parser = b.clone();
     if let Some(cc) = &clang {
         parser.compiler(cc).flag("/clang:-O2");
     }
     parser.file("vendor/zstd/compress/zstd_opt.c");
     b.objects(parser.compile_intermediates());
-    for dir in ["common", "compress", "decompress"] {
+    for dir in ["common", "compress"] {
         let files = sources(&format!("vendor/zstd/{dir}"));
         b.files(files.into_iter().filter(|p| !p.ends_with("zstd_opt.c")));
     }
@@ -127,6 +149,7 @@ fn windows_codecs() {
         b.compiler(cc).flag("/clang:-O3");
     }
     b.define("NDEBUG", None)
+        .define("KRAM_LZMA_WINDOW", None)
         .define("TUKLIB_FAST_UNALIGNED_ACCESS", "1")
         // liblzma provides both the portable and CPU-dispatched CRC paths.
         .define("HAVE_USABLE_CLMUL", "1")

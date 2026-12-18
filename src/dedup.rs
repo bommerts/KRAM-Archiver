@@ -86,6 +86,39 @@ fn word(data: &[u8]) -> u64 {
     u64::from_le_bytes(data.first_chunk().copied().unwrap_or_default())
 }
 
+// MIX is odd, so the low five bits of the hash are zero exactly when
+// the first bytes of the two little-endian words agree in those bits.
+// Check sixteen starting positions together, preserving sample order.
+fn text_samples(bytes: &[u8], mut sample: impl FnMut(usize, usize)) {
+    use core::arch::x86_64::*;
+    let mut emit = |i: usize| {
+        let h = (word(&bytes[i..]) ^ word(&bytes[i + 8..])).wrapping_mul(MIX);
+        sample(i, (h >> 46) as usize);
+    };
+    let end = bytes.len().saturating_sub(31);
+    let mut i = 0;
+    while i + 16 <= end {
+        // SSE2 is part of x86-64. Both loads fit in the first 32-byte window.
+        let mut mask = unsafe {
+            let p = bytes.as_ptr().add(i);
+            let a = _mm_loadu_si128(p.cast());
+            let b = _mm_loadu_si128(p.add(8).cast());
+            let bits = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(31));
+            _mm_movemask_epi8(_mm_cmpeq_epi8(bits, _mm_setzero_si128())) as u32
+        };
+        while mask != 0 {
+            emit(i + mask.trailing_zeros() as usize);
+            mask &= mask - 1;
+        }
+        i += 16;
+    }
+    for pos in i..end {
+        if (bytes[pos] ^ bytes[pos + 8]) & 31 == 0 {
+            emit(pos);
+        }
+    }
+}
+
 // A collision only replaces a hint. Sharing a range requires comparing
 // all its bytes. Keep the full digest table for solid archives separate.
 fn identify_spans(scans: &mut [Scan], data: &[&[u8]], mut next: u32) -> Option<(usize, usize)> {
@@ -472,21 +505,20 @@ impl ChunkPool {
             let bytes = &text[start..][..c.len as usize];
             let mut group = 2 * (start >> 19);
             let (mut hits, mut positions) = (0usize, 0u64);
-            for (pos, window) in bytes.windows(32).enumerate() {
-                let h = (word(window) ^ word(&window[8..])).wrapping_mul(MIX);
-                if h & 31 != 0 {
-                    continue;
-                }
+            text_samples(bytes, |pos, slot| {
                 let j = start + pos;
-                let prev = core::mem::replace(&mut seen[(h >> 46) as usize], j as u32) as usize;
-                if prev != 0 && prev + LOCAL < start && text[prev..prev + 32] == *window {
+                let prev = core::mem::replace(&mut seen[slot], j as u32) as usize;
+                if prev != 0
+                    && prev + LOCAL < start
+                    && text[prev..prev + 32] == bytes[pos..pos + 32]
+                {
                     hits += 1;
                     positions += prev as u64;
                     if j - prev > EXTENDED {
                         distant += 1;
                     }
                 }
-            }
+            });
             if hits >= 2 && hits * 32 * 20 > bytes.len() {
                 group = 2 * ((positions / hits as u64) >> 19) as usize + 1;
                 moved += bytes.len();
@@ -559,6 +591,32 @@ unsafe extern "C" fn compare_keys(a: *mut c_void, b: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_byte_checks_preserve_text_samples_and_order() {
+        let mut data = [0u8; 257];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = if i < 80 {
+                (i * 32) as u8
+            } else {
+                (i * i / 11) as u8
+            };
+        }
+        for len in 0..=data.len() {
+            let bytes = &data[..len];
+            let mut actual = Vec::new();
+            text_samples(bytes, |i, slot| actual.push((i, slot)));
+            let expected: Vec<_> = bytes
+                .windows(32)
+                .enumerate()
+                .filter_map(|(i, window)| {
+                    let h = (word(window) ^ word(&window[8..])).wrapping_mul(MIX);
+                    (h & 31 == 0).then_some((i, (h >> 46) as usize))
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn pool_resizes_without_merging_distinct_classes() {

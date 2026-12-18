@@ -2561,6 +2561,12 @@ extern "C" {
     pub(crate) fn LocalFree(arg0: *mut c_void) -> *mut c_void;
     pub(crate) fn MessageBoxW(arg0: *mut HWND__, arg1: *mut u16, arg2: *mut u16, arg3: u32) -> i32;
     pub(crate) fn MoveFileExW(arg0: *mut u16, arg1: *mut u16, arg2: u32) -> i32;
+    pub(crate) fn SetFileInformationByHandle(
+        file: *mut c_void,
+        class: i32,
+        info: *mut c_void,
+        size: u32,
+    ) -> i32;
     pub(crate) fn MoveToEx(arg0: *mut HDC__, arg1: i32, arg2: i32, arg3: *mut tagPOINT) -> i32;
     pub(crate) fn MoveWindow(
         arg0: *mut HWND__,
@@ -3135,3 +3141,14 @@ native_layout!(
     lpszClassName = 64
 );
 native_layout!(tagWNDCLASSW, 72, 8);
+
+#[link(name = "synchronization")]
+extern "system" {
+    pub(crate) fn WaitOnAddress(
+        address: *mut usize,
+        previous: *const usize,
+        size: usize,
+        timeout: u32,
+    ) -> i32;
+    pub(crate) fn WakeByAddressAll(address: *mut usize);
+}

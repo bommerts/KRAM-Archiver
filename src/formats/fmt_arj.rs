@@ -1070,14 +1070,8 @@ unsafe extern "C" fn pipe_arj_compress(
     let ctx: *mut ArjPackCtx = arg.cast::<ArjPackCtx>();
     let w: *mut ArjPackWork = slot.cast::<ArjPackWork>();
     buf_init(&raw mut (*w).comp);
-    let mut raw: KramBuf = unsafe { core::mem::zeroed() };
-    buf_init(&raw mut raw);
-    if !kram_read_file(
-        (*(*(*ctx).list).items.wrapping_add(i)).full_path,
-        &raw mut raw,
-    ) || raw.len != (*(*(*ctx).list).items.wrapping_add(i)).size as usize
-        || raw.len > u32::MAX as usize
-    {
+    let mut raw = KramBuf::EMPTY;
+    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) || raw.len > u32::MAX as usize {
         fprintf!(
             error_stream(),
             cstr!("Error compressing file for ARJ: %s\n"),

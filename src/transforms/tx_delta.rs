@@ -7,8 +7,61 @@ const MAX_BYTES: usize = 512 << 20;
 const MAX_MATCHES: usize = 16;
 const STRIDE: usize = 128;
 
+#[cfg(target_feature = "avx2")]
+const WIDTH: usize = 32;
+#[cfg(not(target_feature = "avx2"))]
+const WIDTH: usize = 16;
+
+fn newline_mask(bytes: &[u8; WIDTH]) -> u32 {
+    use core::arch::x86_64::*;
+    // WIDTH covers exactly one unaligned load on either baseline.
+    #[cfg(target_feature = "avx2")]
+    unsafe {
+        let block = _mm256_loadu_si256(bytes.as_ptr().cast());
+        _mm256_movemask_epi8(_mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'\n' as i8))) as u32
+    }
+    #[cfg(not(target_feature = "avx2"))]
+    unsafe {
+        let block = _mm_loadu_si128(bytes.as_ptr().cast());
+        _mm_movemask_epi8(_mm_cmpeq_epi8(block, _mm_set1_epi8(b'\n' as i8))) as u32
+    }
+}
+
 fn breaks(bytes: &[u8]) -> usize {
-    bytes.iter().map(|&b| usize::from(b == b'\n')).sum()
+    let (blocks, tail) = bytes.as_chunks::<WIDTH>();
+    let count: usize = blocks
+        .iter()
+        .map(|b| newline_mask(b).count_ones() as usize)
+        .sum();
+    count + tail.iter().filter(|&&b| b == b'\n').count()
+}
+
+// A final nonempty line without a newline also consumes one line.
+fn skip_lines(bytes: &[u8], mut left: usize) -> Option<usize> {
+    if left == 0 {
+        return Some(0);
+    }
+    let (blocks, tail) = bytes.as_chunks::<WIDTH>();
+    for (i, block) in blocks.iter().enumerate() {
+        let mut mask = newline_mask(block);
+        let n = mask.count_ones() as usize;
+        if n >= left {
+            for _ in 1..left {
+                mask &= mask - 1;
+            }
+            return Some(WIDTH * i + mask.trailing_zeros() as usize + 1);
+        }
+        left -= n;
+    }
+    for (i, &b) in tail.iter().enumerate() {
+        if b == b'\n' {
+            left -= 1;
+            if left == 0 {
+                return Some(WIDTH * blocks.len() + i + 1);
+            }
+        }
+    }
+    (left == 1 && !bytes.is_empty() && !bytes.ends_with(b"\n")).then_some(bytes.len())
 }
 
 fn enough_lines(bytes: &[u8]) -> bool {
@@ -267,28 +320,22 @@ pub(crate) unsafe fn tx_delta_base_idx(meta: *const u8, len: usize, id: *mut u32
 
 // A cumulative count every 128 bytes uses at most 1/32 of the base size
 // plus one counter, even when every byte is a newline.
-fn line_offset(base: &[u8], counts: &[u32], line: usize) -> usize {
+fn line_offset(base: &[u8], counts: &[u32], line: usize) -> Option<usize> {
     if line == 0 {
-        return 0;
+        return Some(0);
     }
     let block = counts.partition_point(|&n| (n as usize) < line);
     if block == counts.len() {
-        return base.len();
+        return (line == *counts.last()? as usize + 1 && !base.ends_with(b"\n"))
+            .then_some(base.len());
     }
     let previous = if block == 0 {
         0
     } else {
         counts[block - 1] as usize
     };
-    let mut left = line - previous;
-    let mut pos = block * STRIDE;
-    while left > 0 && pos < base.len() {
-        if base[pos] == b'\n' {
-            left -= 1;
-        }
-        pos += 1;
-    }
-    pos
+    let pos = block * STRIDE;
+    Some(pos + skip_lines(&base[pos..], line - previous)?)
 }
 
 fn decode(
@@ -302,19 +349,10 @@ fn decode(
         return None;
     }
     let mut counts = Vec::new();
-    counts.try_reserve_exact(base.len().div_ceil(STRIDE)).ok()?;
-    let mut lines = 0;
-    for block in base.chunks(STRIDE) {
-        lines += breaks(block);
-        counts.push(lines as u32);
-    }
-    if !base.is_empty() && !base.ends_with(b"\n") {
-        lines += 1;
-    }
     let mut ops = Decoder::new(operations);
     let mut literals = Decoder::new(data);
     output.try_reserve_exact(expected - output.len()).ok()?;
-    let mut cursor = 0usize;
+    let (mut cursor, mut base_pos) = (0usize, 0usize);
     while ops.remaining() != 0 {
         let bytes = match ops.byte()? {
             0 => {
@@ -322,10 +360,29 @@ fn decode(
                 let first = cursor.checked_add_signed(isize::try_from(delta).ok()?)?;
                 let run = usize::try_from(ops.varint()?).ok()?;
                 cursor = first.checked_add(run)?;
-                if cursor > lines {
-                    return None;
-                }
-                &base[line_offset(base, &counts, first)..line_offset(base, &counts, cursor)]
+                // Forward copies visit each base byte at most once, even
+                // across deleted lines. Only a backward seek needs the index.
+                let start = if delta == 0 {
+                    base_pos
+                } else if delta > 0 && counts.is_empty() {
+                    base_pos + skip_lines(&base[base_pos..], delta as usize)?
+                } else {
+                    if counts.is_empty() {
+                        counts.try_reserve_exact(base.len().div_ceil(STRIDE)).ok()?;
+                        let mut lines = 0;
+                        for block in base.chunks(STRIDE) {
+                            lines += breaks(block);
+                            counts.push(lines as u32);
+                        }
+                    }
+                    line_offset(base, &counts, first)?
+                };
+                base_pos = if counts.is_empty() {
+                    start + skip_lines(&base[start..], run)?
+                } else {
+                    line_offset(base, &counts, cursor)?
+                };
+                &base[start..base_pos]
             }
             1 => literals.read(usize::try_from(ops.varint()?).ok()?)?,
             _ => return None,
@@ -377,6 +434,53 @@ pub(crate) unsafe fn tx_delta_inverse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_boundaries_match_scalar_scan() {
+        for spacing in [1, 3, 16, 29, 128, 257, 1024] {
+            let mut bytes = [b'x'; 387];
+            for i in (spacing - 1..bytes.len()).step_by(spacing) {
+                bytes[i] = b'\n';
+            }
+            for len in [0, 1, 15, 16, 17, 127, 128, 129, 256, 387] {
+                let base = &bytes[..len];
+                let mut offsets = vec![0];
+                for (i, &byte) in base.iter().enumerate() {
+                    if byte == b'\n' {
+                        offsets.push(i + 1);
+                    }
+                }
+                assert_eq!(breaks(base), offsets.len() - 1);
+                if offsets.last() != Some(&len) {
+                    offsets.push(len);
+                }
+                let counts: Vec<_> = base
+                    .chunks(STRIDE)
+                    .scan(0u32, |count, block| {
+                        *count += breaks(block) as u32;
+                        Some(*count)
+                    })
+                    .collect();
+                for line in 0..=offsets.len() {
+                    let expected = offsets.get(line).copied();
+                    assert_eq!(skip_lines(base, line), expected);
+                    assert_eq!(line_offset(base, &counts, line), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_copies_can_switch_to_indexed_seeks() {
+        let mut restored = Vec::new();
+        let expected = b"a\n!b\ndb\nc\nd";
+        let ops = [0, 0, 1, 1, 1, 0, 0, 1, 0, 2, 1, 0, 5, 2, 0, 0, 1];
+        decode(b"a\nb\nc\nd", expected.len(), &ops, b"!", &mut restored).unwrap();
+        assert_eq!(restored, expected);
+        for ops in [&[0, 0, 5][..], &[0, 8, 1], &[0, 10, 0], &[0, 0, 4, 0, 0, 1]] {
+            assert!(decode(b"a\nb\nc\nd", 7, ops, b"", &mut Vec::new()).is_none());
+        }
+    }
 
     #[test]
     fn moves_whole_lines_and_keeps_unterminated_edits() {

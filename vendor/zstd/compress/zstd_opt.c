@@ -296,9 +296,37 @@ static U32 ZSTD_rawLiteralsCost(const BYTE* const literals, U32 const litLength,
     }
 }
 
+/* KRAM: During the forward search a symbol's extra bits and frequency
+ * are constant. Cache their contribution once per code and refresh only
+ * the three codes changed by each selected sequence. Keep the common
+ * sum prices separate since they change for all codes at once. */
+typedef struct {
+    int ll[MaxLL+1];
+    int ml[MaxML+1];
+    int off[MaxOff+1];
+} ZSTD_symbolPrices;
+
+MEM_STATIC int ZSTD_symbolPrice(U32 extraBits, U32 freq, int optLevel)
+{
+    return (int)(extraBits * BITCOST_MULTIPLIER) - (int)WEIGHT(freq, optLevel);
+}
+
+static void ZSTD_initSymbolPrices(ZSTD_symbolPrices* prices,
+                                  const optState_t* optPtr, int optLevel)
+{
+    U32 i;
+    for (i = 0; i <= MaxLL; ++i)
+        prices->ll[i] = ZSTD_symbolPrice(LL_bits[i], optPtr->litLengthFreq[i], optLevel);
+    for (i = 0; i <= MaxML; ++i)
+        prices->ml[i] = ZSTD_symbolPrice(ML_bits[i], optPtr->matchLengthFreq[i], optLevel);
+    for (i = 0; i <= MaxOff; ++i)
+        prices->off[i] = ZSTD_symbolPrice(i, optPtr->offCodeFreq[i], optLevel);
+}
+
 /* ZSTD_litLengthPrice() :
  * cost of literalLength symbol */
-static U32 ZSTD_litLengthPrice(U32 const litLength, const optState_t* const optPtr, int optLevel)
+static U32 ZSTD_litLengthPrice(U32 const litLength, const optState_t* const optPtr,
+                                const ZSTD_symbolPrices* prices, int optLevel)
 {
     assert(litLength <= ZSTD_BLOCKSIZE_MAX);
     if (optPtr->priceType == zop_predef)
@@ -310,13 +338,11 @@ static U32 ZSTD_litLengthPrice(U32 const litLength, const optState_t* const optP
      * In such a case, the block would be all literals.
      */
     if (litLength == ZSTD_BLOCKSIZE_MAX)
-        return BITCOST_MULTIPLIER + ZSTD_litLengthPrice(ZSTD_BLOCKSIZE_MAX - 1, optPtr, optLevel);
+        return BITCOST_MULTIPLIER + ZSTD_litLengthPrice(ZSTD_BLOCKSIZE_MAX - 1, optPtr, prices, optLevel);
 
     /* dynamic statistics */
     {   U32 const llCode = ZSTD_LLcode(litLength);
-        return (LL_bits[llCode] * BITCOST_MULTIPLIER)
-             + optPtr->litLengthSumBasePrice
-             - WEIGHT(optPtr->litLengthFreq[llCode], optLevel);
+        return (U32)((int)optPtr->litLengthSumBasePrice + prices->ll[llCode]);
     }
 }
 
@@ -330,6 +356,7 @@ FORCE_INLINE_TEMPLATE U32
 ZSTD_getMatchPrice(U32 const offBase,
                    U32 const matchLength,
              const optState_t* const optPtr,
+             const ZSTD_symbolPrices* prices,
                    int const optLevel)
 {
     U32 price;
@@ -342,13 +369,13 @@ ZSTD_getMatchPrice(U32 const offBase,
              + ((16 + offCode) * BITCOST_MULTIPLIER); /* emulated offset cost */
 
     /* dynamic statistics */
-    price = (offCode * BITCOST_MULTIPLIER) + (optPtr->offCodeSumBasePrice - WEIGHT(optPtr->offCodeFreq[offCode], optLevel));
+    price = (U32)((int)optPtr->offCodeSumBasePrice + prices->off[offCode]);
     if ((optLevel<2) /*static*/ && offCode >= 20)
         price += (offCode-19)*2 * BITCOST_MULTIPLIER; /* handicap for long distance offsets, favor decompression speed */
 
     /* match Length */
     {   U32 const mlCode = ZSTD_MLcode(mlBase);
-        price += (ML_bits[mlCode] * BITCOST_MULTIPLIER) + (optPtr->matchLengthSumBasePrice - WEIGHT(optPtr->matchLengthFreq[mlCode], optLevel));
+        price += (U32)((int)optPtr->matchLengthSumBasePrice + prices->ml[mlCode]);
     }
 
     price += BITCOST_MULTIPLIER / 5;   /* heuristic : make matches a bit more costly to favor less sequences -> faster decompression speed */
@@ -360,6 +387,7 @@ ZSTD_getMatchPrice(U32 const offBase,
 /* ZSTD_updateStats() :
  * assumption : literals + litLength <= iend */
 static void ZSTD_updateStats(optState_t* const optPtr,
+                             ZSTD_symbolPrices* prices, int optLevel,
                              U32 litLength, const BYTE* literals,
                              U32 offBase, U32 matchLength)
 {
@@ -374,6 +402,7 @@ static void ZSTD_updateStats(optState_t* const optPtr,
     /* literal Length */
     {   U32 const llCode = ZSTD_LLcode(litLength);
         optPtr->litLengthFreq[llCode]++;
+        prices->ll[llCode] = ZSTD_symbolPrice(LL_bits[llCode], optPtr->litLengthFreq[llCode], optLevel);
         optPtr->litLengthSum++;
     }
 
@@ -381,6 +410,7 @@ static void ZSTD_updateStats(optState_t* const optPtr,
     {   U32 const offCode = ZSTD_highbit32(offBase);
         assert(offCode <= MaxOff);
         optPtr->offCodeFreq[offCode]++;
+        prices->off[offCode] = ZSTD_symbolPrice(offCode, optPtr->offCodeFreq[offCode], optLevel);
         optPtr->offCodeSum++;
     }
 
@@ -388,6 +418,7 @@ static void ZSTD_updateStats(optState_t* const optPtr,
     {   U32 const mlBase = matchLength - MINMATCH;
         U32 const mlCode = ZSTD_MLcode(mlBase);
         optPtr->matchLengthFreq[mlCode]++;
+        prices->ml[mlCode] = ZSTD_symbolPrice(ML_bits[mlCode], optPtr->matchLengthFreq[mlCode], optLevel);
         optPtr->matchLengthSum++;
     }
 }
@@ -1074,7 +1105,7 @@ listStats(const U32* table, int lastEltID)
 #endif
 
 #define LIT_PRICE(_p) (int)ZSTD_rawLiteralsCost(_p, 1, optStatePtr, optLevel)
-#define LL_PRICE(_l) (int)ZSTD_litLengthPrice(_l, optStatePtr, optLevel)
+#define LL_PRICE(_l) (int)ZSTD_litLengthPrice(_l, optStatePtr, &prices, optLevel)
 #define LL_INCPRICE(_l) (LL_PRICE(_l) - LL_PRICE(_l-1))
 
 FORCE_INLINE_TEMPLATE
@@ -1107,6 +1138,7 @@ ZSTD_compressBlock_opt_generic(ZSTD_MatchState_t* ms,
     ZSTD_match_t* const matches = optStatePtr->matchTable;
     ZSTD_optimal_t lastStretch;
     ZSTD_optLdm_t optLdm;
+    ZSTD_symbolPrices prices;
 
     ZSTD_memset(&lastStretch, 0, sizeof(ZSTD_optimal_t));
 
@@ -1119,6 +1151,7 @@ ZSTD_compressBlock_opt_generic(ZSTD_MatchState_t* ms,
                 (U32)(ip - base), ms->window.dictLimit, ms->nextToUpdate);
     assert(optLevel <= 2);
     ZSTD_rescaleFreqs(optStatePtr, (const BYTE*)src, srcSize, optLevel);
+    ZSTD_initSymbolPrices(&prices, optStatePtr, optLevel);
     ip += (ip==prefixStart);
 
     /* Match Loop */
@@ -1187,7 +1220,7 @@ ZSTD_compressBlock_opt_generic(ZSTD_MatchState_t* ms,
                     U32 const offBase = matches[matchNb].off;
                     U32 const end = matches[matchNb].len;
                     for ( ; pos <= end ; pos++ ) {
-                        int const matchPrice = (int)ZSTD_getMatchPrice(offBase, pos, optStatePtr, optLevel);
+                        int const matchPrice = (int)ZSTD_getMatchPrice(offBase, pos, optStatePtr, &prices, optLevel);
                         int const sequencePrice = opt[0].price + matchPrice;
                         DEBUGLOG(7, "rPos:%u => set initial price : %.2f",
                                     pos, ZSTD_fCost(sequencePrice));
@@ -1319,7 +1352,7 @@ ZSTD_compressBlock_opt_generic(ZSTD_MatchState_t* ms,
 
                     for (mlen = lastML; mlen >= startML; mlen--) {  /* scan downward */
                         U32 const pos = cur + mlen;
-                        int const price = basePrice + (int)ZSTD_getMatchPrice(offset, mlen, optStatePtr, optLevel);
+                        int const price = basePrice + (int)ZSTD_getMatchPrice(offset, mlen, optStatePtr, &prices, optLevel);
 
                         if ((pos > last_pos) || (price < opt[pos].price)) {
                             DEBUGLOG(7, "rPos:%u (ml=%2u) => new better price (%.2f<%.2f)",
@@ -1423,7 +1456,7 @@ _shortestPath:   /* cur, last_pos, best_mlen, best_off have to be set */
                     }
 
                     assert(anchor + llen <= iend);
-                    ZSTD_updateStats(optStatePtr, llen, anchor, offBase, mlen);
+                    ZSTD_updateStats(optStatePtr, &prices, optLevel, llen, anchor, offBase, mlen);
                     ZSTD_storeSeq(seqStore, llen, anchor, iend, offBase, mlen);
                     anchor += advance;
                     ip = anchor;

@@ -461,6 +461,51 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 }
 
 
+#ifdef KRAM_LZMA_WINDOW
+// A complete piece and its history are already contiguous in the immutable
+// bucket. Give the match finder that window directly. The normal streaming
+// path is still required at the end of a bucket without readable padding.
+extern lzma_ret
+kram_lz_encode_window(lzma_lz_encoder *lz, lzma_lz_options *options,
+		const uint8_t *input, size_t size, size_t available,
+		uint8_t *out, size_t *out_pos, size_t out_size)
+{
+	const uint32_t history = options->preset_dict_size;
+	if (size > available || available - size < LZMA_MEMCMPLEN_EXTRA
+			|| history > options->dict_size
+			|| size > options->dict_size - history
+			|| (history && (options->preset_dict == NULL
+				|| options->preset_dict + history != input)))
+		return LZMA_OPTIONS_ERROR;
+
+	lzma_mf mf = { 0 };
+	if (lz_encoder_prepare(&mf, NULL, options))
+		return LZMA_OPTIONS_ERROR;
+
+	// Skip the ordinary preset copy. With all lookahead present, even
+	// the final bytes of history can be indexed in the first pass.
+	options->preset_dict = NULL;
+	options->preset_dict_size = 0;
+	mf.buffer = (uint8_t *)(input - history);
+	if (lz_encoder_init(&mf, NULL, options))
+		return LZMA_MEM_ERROR;
+
+	mf.action = LZMA_FINISH;
+	mf.write_pos = mf.read_limit = history + (uint32_t)size;
+	if (history)
+		mf.skip(&mf, history);
+	size_t pos = 0;
+	const lzma_ret ret = lz->code(lz->coder, &mf, out, &pos, out_size);
+	lzma_free(mf.son, NULL);
+	lzma_free(mf.hash, NULL);
+	if (ret != LZMA_STREAM_END)
+		return ret == LZMA_OK ? LZMA_BUF_ERROR : ret;
+	*out_pos = pos;
+	return LZMA_OK;
+}
+#endif
+
+
 extern uint64_t
 lzma_lz_encoder_memusage(const lzma_lz_options *lz_options)
 {

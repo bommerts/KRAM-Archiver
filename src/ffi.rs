@@ -247,6 +247,20 @@ extern "C" {
     ) -> usize;
     pub(crate) fn ZSTD_createCCtx() -> *mut c_void;
     pub(crate) fn ZSTD_createDCtx() -> *mut c_void;
+    #[cfg(windows)]
+    pub(crate) fn ZSTD_decompressBegin(ctx: *mut c_void) -> usize;
+    #[cfg(windows)]
+    pub(crate) fn ZSTD_nextSrcSizeToDecompress(ctx: *mut c_void) -> usize;
+    #[cfg(windows)]
+    pub(crate) fn ZSTD_decompressContinue(
+        ctx: *mut c_void,
+        dst: *mut u8,
+        capacity: usize,
+        src: *const u8,
+        len: usize,
+    ) -> usize;
+    #[cfg(windows)]
+    pub(crate) fn ZSTD_findFrameCompressedSize(src: *const u8, len: usize) -> usize;
     pub(crate) fn ZSTD_decompress(
         arg0: *mut c_void,
         arg1: usize,
@@ -267,6 +281,7 @@ extern "C" {
     pub(crate) fn atoi(arg0: *mut i8) -> i32;
     // Internal calls into the bundled BLAKE3 implementation. On x64 its
     // widest dispatch returns at most 16 chaining values, 32 bytes each.
+    pub(crate) fn kram_blake3_whole(input: *const u8, len: usize, out: *mut u8);
     pub(crate) fn blake3_compress_subtree_wide(
         input: *const u8,
         len: usize,
@@ -354,6 +369,16 @@ extern "C" {
     pub(crate) fn lzma_index_end(arg0: *mut c_void, arg1: *mut lzma_allocator);
     pub(crate) fn lzma_index_init(arg0: *mut lzma_allocator) -> *mut c_void;
     pub(crate) fn lzma_lzma_preset(arg0: *mut lzma_options_lzma, arg1: u32) -> u8;
+    #[cfg(windows)]
+    pub(crate) fn kram_lzma2_piece(
+        options: *const lzma_options_lzma,
+        input: *const u8,
+        size: usize,
+        available: usize,
+        out: *mut u8,
+        written: *mut usize,
+        capacity: usize,
+    ) -> i32;
     pub(crate) fn lzma_raw_buffer_encode(
         arg0: *mut lzma_filter,
         arg1: *mut lzma_allocator,

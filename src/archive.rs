@@ -32,7 +32,6 @@ struct ReadCtx {
     files: *const KramInFile,
     work: *mut PackFileWork,
     span: *mut KramProgSpan,
-    first: usize,
     jobs: *const u16,
 }
 
@@ -253,10 +252,10 @@ unsafe fn find_delta_bases(files: &[KramInFile], work: &mut [PackFileWork]) {
 
 unsafe extern "C" fn par_read_hash(index: usize, arg: *mut c_void) {
     let ctx = &*arg.cast::<ReadCtx>();
-    let i = ctx.first + index;
+    let i = usize::from(*ctx.jobs.add(index));
     let file = &*ctx.files.add(i);
     let w = &mut *ctx.work.add(i);
-    w.ok = kram_read_file(file.full_path, &mut w.raw) && w.raw.len == file.size as usize;
+    w.ok = read_input(file, &mut w.raw);
     if w.ok {
         kram_blake3(w.raw.data, w.raw.len, w.hash.as_mut_ptr());
     }
@@ -1983,12 +1982,17 @@ pub(crate) unsafe fn kram_pack_list(
             bytes_in_batch += files[end].size;
             end += 1;
         }
+        // Reading and hashing the largest files first lets small files fill
+        // gaps between workers without changing the order in the manifest.
+        let mut reads: Vec<_> = (first..end).map(|id| id as u16).collect();
+        heavy_first(&mut reads, prep_workers as usize, |&id| {
+            files[usize::from(id)].size as usize
+        });
         let mut ctx = ReadCtx {
             files: files.as_ptr(),
             work: work.as_mut_ptr(),
             span: &mut prep,
-            first,
-            jobs: ptr::null(),
+            jobs: reads.as_ptr(),
         };
         kram_parallel_for(
             end - first,
@@ -1996,6 +2000,7 @@ pub(crate) unsafe fn kram_pack_list(
             Some(par_read_hash),
             (&raw mut ctx).cast(),
         );
+        drop(reads);
         if let Some(i) = (first..end).find(|&i| !work[i].ok) {
             fprintf!(
                 error_stream(),
@@ -2007,13 +2012,19 @@ pub(crate) unsafe fn kram_pack_list(
         let mut jobs = transform_jobs(&files, &mut work, first, end, &mut prep);
         // Nested archives and images may expand many times over.
         let mut workers = prep_workers;
+        let mut compressed = 0;
         for &id in &jobs {
             let data = work[usize::from(id)].raw.bytes();
             if data.starts_with(&[0xff, 0xd8]) {
                 workers = workers.min(image_workers);
             } else if data.starts_with(b"PK\x03\x04") || data.starts_with(&[31, 139]) {
                 workers = workers.min(nested_workers);
+                compressed += 1;
             }
+        }
+        // Byte counts alone understate the cost of many small Deflate jobs.
+        if compressed >= 64 {
+            workers = workers.max((8 + compressed / 64).min(nested_workers).min(image_workers));
         }
         // A large ZIP, GZIP or PDF may require several Deflate trials.
         // Dispatch those early, keeping manifest and delta order intact.
@@ -2023,9 +2034,9 @@ pub(crate) unsafe fn kram_pack_list(
                 || bytes.starts_with(&[31, 139])
                 || bytes.starts_with(b"%PDF")
             {
-                bytes.len()
+                bytes.len() * 8
             } else {
-                0
+                bytes.len()
             }
         });
         ctx.work = work.as_mut_ptr();
@@ -2472,10 +2483,8 @@ unsafe fn valid_layout(r: *mut Reader, payload_size: u64) -> bool {
 
     let mut remaining = manifest.total_raw_bytes;
     for (i, file) in manifest.files.iter().enumerate() {
-        let mut check = [0; 4096];
-        if file.raw_size > remaining
-            || !kram_safe_out_path(cstr!("."), file.path_ptr(), check.as_mut_ptr(), check.len())
-        {
+        let name = file.path.as_bytes();
+        if file.raw_size > remaining || name.len() + 2 >= 4096 || !valid_entry_name(name) {
             return false;
         }
         remaining -= file.raw_size;
@@ -2520,7 +2529,6 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
     }
     let mut hdr: [u8; 11] = [0; 11];
     let mut decoded: KramBuf = unsafe { core::mem::zeroed() };
-    let mut meta: *mut u8 = ptr::null_mut::<u8>();
     let size: i64 = if _fseeki64((*r).fp, 0i64, 2) != 0 {
         -1i64
     } else {
@@ -2554,16 +2562,30 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
         }
         (*r).size = size as u64;
         (*r).payload = (size_of::<[u8; 11]>() + n as usize) as u64;
-        meta = malloc(n as usize).cast::<u8>();
-        if meta.is_null()
-            || fread(meta.cast::<c_void>(), 1usize, n as usize, (*r).fp) != n as usize
-            || !backend_decompress_cpu(
-                codec,
-                meta,
-                n as usize,
-                &raw mut decoded,
-                (64u32 * 1024u32 * 1024u32) as usize,
-            )
+        let n = n as usize;
+        let ok = if codec == CODEC_LZMA2 {
+            lzma2_decode_manifest(fp, n, &mut decoded)
+        } else {
+            let meta = malloc(n);
+            if meta.is_null() {
+                break 'fail;
+            }
+            let read = fread(meta, 1, n, fp) == n;
+            if codec == CODEC_STORE {
+                decoded = KramBuf {
+                    data: meta.cast(),
+                    len: n,
+                    cap: n,
+                };
+                read
+            } else {
+                let ok =
+                    read && backend_decompress_cpu(codec, meta.cast(), n, &mut decoded, 64 << 20);
+                free(meta);
+                ok
+            }
+        };
+        if !ok
             || !manifest_decode(decoded.data, decoded.len, &raw mut (*r).man)
             || !valid_layout(r, (*r).size - (*r).payload)
         {
@@ -2575,11 +2597,9 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
                 break 'fail;
             }
         }
-        free(meta.cast::<c_void>());
         buf_free(&raw mut decoded);
         return true;
     }
-    free(meta.cast::<c_void>());
     buf_free(&raw mut decoded);
     reader_close(r);
     false
@@ -2803,7 +2823,16 @@ unsafe fn load_buckets(r: *mut Reader, first: usize, count: usize) -> bool {
             *(*r).cache.add(i) = frame;
         }
     }
-    let workers: i32 = if reuse && !batch.parallel_read {
+    // Tiny side streams finish sooner than workers can start.
+    let workers: i32 = if !batch.parallel_read
+        && (reuse
+            || (*r).man.buckets.as_slice()[first..first + count]
+                .iter()
+                .filter(|b| b.raw_size >= 65536)
+                .take(2)
+                .count()
+                < 2)
+    {
         1
     } else {
         (*r).decode_workers
@@ -3077,6 +3106,25 @@ unsafe fn reconstruct_node(r: *mut Reader, node: &KramTxNode, out: &mut KramBuf)
     let Some(mut children) = StreamBuffers::new(node.children.len()) else {
         return false;
     };
+    // GZIP stores the uncompressed length in its trailer. For nested text
+    // builders use it only as a bounded allocation hint. Raw children can
+    // borrow the bucket directly and must start with an empty descriptor.
+    if node.kind == TX_GZIP_DEFLATE && node.children.len() == 1 && streams.0.len() == 2 {
+        let inner = &node.children[0];
+        if matches!(
+            inner.kind,
+            TX_JSON_COL | TX_CSV_COL | TX_LOG_TEMPLATE | TX_XML_SPLIT
+        ) {
+            let skeleton = streams.0[0].bytes();
+            if let Some(tail) = skeleton.last_chunk::<4>() {
+                let hint = u32::from_le_bytes(*tail) as usize;
+                let mut bytes = Vec::new();
+                if (4096..=2 << 20).contains(&hint) && bytes.try_reserve_exact(hint).is_ok() {
+                    children.0[0] = KramBuf::from_vec(bytes);
+                }
+            }
+        }
+    }
     for (i, child) in children.0.iter_mut().enumerate() {
         if !reconstruct_node(r, &node.children[i], child) {
             return false;
@@ -3085,12 +3133,108 @@ unsafe fn reconstruct_node(r: *mut Reader, node: &KramTxNode, out: &mut KramBuf)
     tx_inverse(node, &mut streams.0, &mut children.0, out)
 }
 
+// A file can start or end in the middle of a shared archive block.
+// Split at BLAKE3 subtree boundaries, hashing contiguous runs directly.
+// Only a 1 KiB leaf that straddles a block needs a scratch copy.
+fn hash_ranges(
+    key: ChainingValue,
+    mut spans: &[&[u8]],
+    mut skip: usize,
+    at: usize,
+    len: usize,
+) -> ChainingValue {
+    while skip >= spans[0].len() {
+        skip -= spans[0].len();
+        spans = &spans[1..];
+    }
+    if let Some(bytes) = spans[0][skip..].get(..len) {
+        return hash_part(key, bytes, at as u64);
+    }
+    if len <= BLAKE3_CHUNK {
+        let mut leaf = [0; BLAKE3_CHUNK];
+        let mut used = 0;
+        for span in spans {
+            let n = (len - used).min(span.len() - skip);
+            leaf[used..used + n].copy_from_slice(&span[skip..skip + n]);
+            used += n;
+            if used == len {
+                break;
+            }
+            skip = 0;
+        }
+        return hash_part(key, &leaf[..len], at as u64);
+    }
+    let half = len.next_power_of_two() / 2;
+    let left = hash_ranges(key, spans, skip, at, half);
+    let right = hash_ranges(key, spans, skip + half, at + half, len - half);
+    merge_hashes(key, &mut [left, right], false)
+}
+
+fn hash_spans(key: ChainingValue, spans: &[&[u8]], len: usize, workers: i32) -> [u8; 32] {
+    struct Batch<'a> {
+        key: ChainingValue,
+        spans: &'a [&'a [u8]],
+        len: usize,
+        width: usize,
+        results: *mut ChainingValue,
+    }
+    unsafe extern "C" fn hash_block(i: usize, arg: *mut c_void) {
+        let batch = &*arg.cast::<Batch>();
+        let at = i * batch.width;
+        let n = batch.width.min(batch.len - at);
+        *batch.results.add(i) = hash_ranges(batch.key, batch.spans, at, at, n);
+    }
+    let width = len.div_ceil(8).next_power_of_two();
+    let n = len.div_ceil(width);
+    let mut results = [[0; 8]; 8];
+    let mut batch = Batch {
+        key,
+        spans,
+        len,
+        width,
+        results: results.as_mut_ptr(),
+    };
+    // Each worker writes one distinct chaining value. Join before merging.
+    unsafe { kram_parallel_for(n, workers, Some(hash_block), (&raw mut batch).cast()) };
+    digest_bytes(merge_hashes(key, &mut results[..n], true))
+}
+
+// A pinned reader has immutable slots. Otherwise this is the sole caller
+// and no refill can happen until we have joined every hashing worker.
+unsafe fn hash_cached_blocks(
+    r: *mut Reader,
+    stream: &KramStreamRecipe,
+    key: ChainingValue,
+) -> Option<[u8; 32]> {
+    let ids = &stream.chunk_ids;
+    let workers = (*r).decode_workers.min(3);
+    if workers < 2 || ids.len() > MAX_READ_PARTS || stream.raw_len > 128 << 20 {
+        return None;
+    }
+    let mut spans: [&[u8]; MAX_READ_PARTS] = [&[]; MAX_READ_PARTS];
+    let mut len = 0;
+    for (i, &id) in ids.iter().enumerate() {
+        let chunk = &(&(*r).man.chunks)[id as usize];
+        let slot = &*(*r).cache.add(chunk.bucket_id as usize);
+        if slot.data.is_null() {
+            return None;
+        }
+        let start = chunk.offset_in_bucket as usize;
+        spans[i] = slot.bytes().get(start..start + chunk.len as usize)?;
+        len += spans[i].len();
+    }
+    if len < 32 << 20 || len as u64 != stream.raw_len {
+        return None;
+    }
+    Some(hash_spans(key, &spans[..ids.len()], len, workers))
+}
+
 // A raw root can be larger than memory. Hash and write adjacent chunks in
 // one pass, without constructing a second buffer for the entire file.
 unsafe fn read_raw(
     r: *mut Reader,
     stream: &KramStreamRecipe,
-    hash: &mut blake3_hasher,
+    mut hash: Option<&mut blake3_hasher>,
     fp: *mut _iobuf,
     preview: *mut KramBuf,
 ) -> bool {
@@ -3121,7 +3265,9 @@ unsafe fn read_raw(
         if !fp.is_null() && fwrite(data.cast(), 1, n, fp) != n {
             return false;
         }
-        blake3_hasher_update(hash, data.cast(), n);
+        if let Some(state) = hash.as_deref_mut() {
+            blake3_hasher_update(state, data.cast(), n);
+        }
         if !preview.is_null() {
             buf_append(preview, data.cast(), n);
         }
@@ -3170,6 +3316,24 @@ unsafe fn stream_transform(
     ok.is_some() && out.flush().is_some() && remaining == 0
 }
 
+#[cfg(windows)]
+unsafe fn check_small_entry(entry: &KramFileEntry, dir: *mut i8, bytes: &[u8]) -> bool {
+    if bytes.len() as u64 != entry.raw_size {
+        return false;
+    }
+    let mut digest = [0; 32];
+    kram_blake3(bytes.as_ptr().cast_mut(), bytes.len(), digest.as_mut_ptr());
+    if digest != entry.blake3 {
+        return false;
+    }
+    if dir.is_null() {
+        return true;
+    }
+    let mut dest = [0; 4096];
+    kram_safe_out_path(dir, entry.path_ptr(), dest.as_mut_ptr(), dest.len())
+        && write_verified(dest.as_mut_ptr(), bytes)
+}
+
 unsafe fn read_entry_with_data(
     r: *mut Reader,
     entry: &KramFileEntry,
@@ -3179,6 +3343,35 @@ unsafe fn read_entry_with_data(
 ) -> bool {
     if !preview.is_null() && entry.raw_size > 512 << 20 {
         return false;
+    }
+    // Pinned raw data can be borrowed directly. Small deltas are already
+    // reconstructed into a single buffer, so they need no stdio stream either.
+    #[cfg(windows)]
+    if (*r).pinned
+        && preview.is_null()
+        && entry.raw_size <= 2 << 20
+        && (decoded.is_some()
+            || entry.root.kind == TX_DELTA_REF
+            || entry.root.kind == TX_RAW && entry.root.streams[0].chunk_ids.len() <= 1)
+    {
+        let mut data = KramBuf::EMPTY;
+        let ok = if let Some(bytes) = decoded {
+            check_small_entry(entry, dir, bytes)
+        } else {
+            reconstruct_node(r, &entry.root, &mut data)
+                && check_small_entry(entry, dir, data.bytes())
+        };
+        if data.cap != 0 {
+            buf_free(&mut data);
+        }
+        if !ok {
+            fprintf!(
+                error_stream(),
+                cstr!("Failed to restore or verify: %s\n"),
+                entry.path_ptr()
+            );
+        }
+        return ok;
     }
     let mut dest = [0; 4096];
     let mut file: KramOutput = core::mem::zeroed();
@@ -3190,6 +3383,7 @@ unsafe fn read_entry_with_data(
     }
     let mut hash: blake3_hasher = core::mem::zeroed();
     blake3_hasher_init(&mut hash);
+    let mut cached = None;
     let ok = if let Some(bytes) = decoded {
         // A repeated recipe saves a reconstruction, never a digest or
         // destination check. Each output is still committed independently.
@@ -3199,7 +3393,17 @@ unsafe fn read_entry_with_data(
                 || bytes.is_empty()
                 || fwrite(bytes.as_ptr().cast(), 1, bytes.len(), file.fp) == bytes.len())
     } else if entry.root.kind == TX_RAW {
-        read_raw(r, &entry.root.streams[0], &mut hash, file.fp, preview)
+        let stream = &entry.root.streams[0];
+        if entry.raw_size >= 32 << 20 {
+            cached = hash_cached_blocks(r, stream, hash.key);
+        }
+        read_raw(
+            r,
+            stream,
+            cached.is_none().then_some(&mut hash),
+            file.fp,
+            preview,
+        )
     } else if preview.is_null()
         && entry.raw_size >= Restored::BLOCK as u64
         && matches!(entry.root.kind, TX_FLOAT_SHUF | TX_PE_X64)
@@ -3229,8 +3433,11 @@ unsafe fn read_entry_with_data(
         ok
     };
 
-    let mut digest = [0; 32];
-    blake3_hasher_finalize(&mut hash, digest.as_mut_ptr(), digest.len());
+    let digest = cached.unwrap_or_else(|| {
+        let mut digest = [0; 32];
+        blake3_hasher_finalize(&mut hash, digest.as_mut_ptr(), digest.len());
+        digest
+    });
     if !ok || digest != entry.blake3 {
         if !dir.is_null() {
             kram_output_abort(&mut file);
@@ -3253,11 +3460,12 @@ unsafe extern "C" fn unpack_file(i: usize, arg: *mut c_void) {
     if _InterlockedCompareExchange(&raw mut (*jobs).failed, 0, 0) != 0 {
         return;
     }
-    let mut index = if (*jobs).indices.is_null() {
+    let head_index = if (*jobs).indices.is_null() {
         (*jobs).first + i
     } else {
         *(*jobs).indices.add(i)
     };
+    let mut index = head_index;
     let reader = (*jobs).reader;
     let mut retained = KramBuf::EMPTY;
     let mut first = true;
@@ -3267,14 +3475,24 @@ unsafe extern "C" fn unpack_file(i: usize, arg: *mut c_void) {
         } else {
             *(*jobs).next_copy.add(index - (*jobs).first)
         };
-        let capture = if first && next != usize::MAX {
+        let checking = (*jobs).dir.is_null();
+        let capture = if !checking && first && next != usize::MAX {
             &raw mut retained
         } else {
             ptr::null_mut()
         };
         let bytes = if first { None } else { Some(retained.bytes()) };
         let entry = &(&(*reader).man.files)[index];
-        if !read_entry_with_data(reader, entry, (*jobs).dir, capture, bytes) {
+        let ok = if checking && !first {
+            // grouped_files proved the entire recipe, including the source
+            // chunks and delta base, identical. Compare each expected digest
+            // against the one already verified for these immutable bytes.
+            let head = &(&(*reader).man.files)[head_index];
+            entry.raw_size == head.raw_size && entry.blake3 == head.blake3
+        } else {
+            read_entry_with_data(reader, entry, (*jobs).dir, capture, bytes)
+        };
+        if !ok {
             _InterlockedExchange(&raw mut (*jobs).failed, 1);
             break;
         }
@@ -3539,14 +3757,15 @@ unsafe fn bucket_mask(m: &KramManifest, node: &KramTxNode) -> u32 {
 fn grouped_files(
     files: &[KramFileEntry],
     first: usize,
-    max_group: u8,
+    verify: bool,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
+    let max_group = if verify { 8 } else { 4 };
     let mut heads = Vec::with_capacity(files.len());
     let mut next = alloc::vec![usize::MAX; files.len()];
     let nslots = (2 * files.len()).next_power_of_two();
     let mut table = alloc::vec![(0u16, 0u8); nslots];
     for (i, file) in files.iter().enumerate() {
-        if file.root.kind != TX_RAW {
+        if file.root.kind != TX_RAW || verify {
             let hash = u16::from_ne_bytes([file.blake3[0], file.blake3[1]]);
             let slot = &mut table[usize::from(hash) & (nslots - 1)];
             if slot.1 > 0 && slot.1 < max_group {
@@ -3579,22 +3798,43 @@ unsafe fn unpack_batch(
 ) -> bool {
     let first = *count;
     let manifest = &(*r).man;
-    let grouped = if (*r).pinned
+    let mut grouped = if (*r).pinned
+        && (*r).largest_transform != 0
         && indices.is_null()
         && workers > 1
         && (2..=4096).contains(&n)
         && manifest.total_dedup_saved != 0
         && manifest.total_raw_bytes <= 64 << 20
     {
-        grouped_files(
-            &manifest.files[first..first + n],
-            first,
-            if dir.is_null() { 8 } else { 4 },
-        )
+        grouped_files(&manifest.files[first..first + n], first, dir.is_null())
     } else {
         None
     };
-    let (items, ids, next) = if let Some((heads, links)) = &grouped {
+    // Files are grouped by extension. Large containers at the end of a
+    // group can otherwise leave one worker finishing the entire check.
+    let mut ordered;
+    let (items, ids, next) = if dir.is_null()
+        && indices.is_null()
+        && (*r).pinned
+        && workers > 1
+        && (64..=4096).contains(&n)
+    {
+        let (heads, links) = if let Some((heads, links)) = &mut grouped {
+            (heads, links.as_ptr())
+        } else {
+            ordered = (first..first + n).collect::<Vec<_>>();
+            (&mut ordered, ptr::null())
+        };
+        heavy_first(heads, workers as usize, |&id| {
+            let file = &manifest.files[id];
+            if (*r).largest_transform < 256 << 10 {
+                file.raw_size as usize
+            } else {
+                file.root.children.len()
+            }
+        });
+        (heads.len(), heads.as_mut_ptr(), links)
+    } else if let Some((heads, links)) = &grouped {
         (heads.len(), heads.as_ptr().cast_mut(), links.as_ptr())
     } else {
         (n, indices, ptr::null())
@@ -3808,6 +4048,242 @@ unsafe fn unpack_blocks(r: *mut Reader, dir: *mut i8, count: *mut usize, workers
     true
 }
 
+// Only complete blocks are released to the hash workers. Keep the final
+// block private until Zstd has accepted the optional frame checksum.
+#[cfg(windows)]
+unsafe fn decode_prefixes(
+    slot: &KramBuf,
+    bucket: &KramBucketRec,
+    ctx: *mut c_void,
+    mut publish: impl FnMut(usize),
+) -> bool {
+    let mut pos = slot.cap - bucket.compressed_size as usize;
+    let mut written = 0;
+    let mut announced = 0;
+    // Batch ready notifications on larger frames so that the decoder
+    // spends less time waking readers that are keeping up with it.
+    let interval = (bucket.raw_size as usize / 12).clamp(128 << 10, 512 << 10);
+    if ZSTD_isError(ZSTD_decompressBegin(ctx)) != 0 {
+        return false;
+    }
+    loop {
+        let n = ZSTD_nextSrcSizeToDecompress(ctx);
+        if n == 0 {
+            return pos == slot.cap && written == bucket.raw_size as usize;
+        }
+        if n > slot.cap - pos {
+            return false;
+        }
+        // Even the decoder's scratch writes must stop before unread input.
+        let room = pos.min(bucket.raw_size as usize) - written;
+        let bytes =
+            ZSTD_decompressContinue(ctx, slot.data.add(written), room, slot.data.add(pos), n);
+        if bytes > room {
+            return false;
+        }
+        written += bytes;
+        pos += n;
+        if written - announced >= interval && written < bucket.raw_size as usize {
+            announced = written;
+            publish(written);
+        }
+    }
+}
+
+// One solid frame cannot be decoded by independent workers. While the
+// decoder advances, workers can check files wholly in its prefix.
+#[cfg(windows)]
+unsafe fn verify_solid_frame(r: *mut Reader, count: *mut usize, workers: i32) -> Option<bool> {
+    use core::sync::atomic::{
+        AtomicUsize,
+        Ordering::{Acquire, Release},
+    };
+    struct Check<'a> {
+        reader: *mut Reader,
+        order: &'a [(u32, u32)],
+        ready: AtomicUsize,
+        next: AtomicUsize,
+        links: &'a [usize],
+        completed: AtomicUsize,
+    }
+    unsafe extern "C" fn run(lane: usize, arg: *mut c_void) {
+        let job = &*arg.cast::<Check>();
+        if lane == 0 {
+            let ctx = ZSTD_createDCtx();
+            let slot = &*(*job.reader).cache;
+            let bucket = &(*job.reader).man.buckets.as_slice()[0];
+            let ok = !ctx.is_null()
+                && decode_prefixes(slot, bucket, ctx, |written| {
+                    job.ready.store(written, Release);
+                    WakeByAddressAll(job.ready.as_ptr());
+                });
+            ZSTD_freeDCtx(ctx);
+            // Publish failure even for an invalid checksum after the last block.
+            job.ready
+                .store(if ok { usize::MAX - 1 } else { usize::MAX }, Release);
+            WakeByAddressAll(job.ready.as_ptr());
+        }
+        // The decoder joins the remaining checks once it publishes the last block.
+        let mut scratch = KramBuf::EMPTY;
+        let mut completed = 0;
+        let files = &(*job.reader).man.files;
+        'checking: loop {
+            let i = job.next.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let Some(&(end, id)) = job.order.get(i) else {
+                break;
+            };
+            loop {
+                let ready = job.ready.load(Acquire);
+                if ready == usize::MAX {
+                    break 'checking;
+                }
+                if ready >= end as usize {
+                    break;
+                }
+                if WaitOnAddress(job.ready.as_ptr(), &ready, size_of::<usize>(), u32::MAX) == 0 {
+                    break 'checking;
+                }
+            }
+            let mut index = id as usize;
+            let file = &files[index];
+            let ok = if file.root.kind == TX_DELTA_REF {
+                // Only deltas write into this worker's private buffer. Raw
+                // entries may borrow their bytes directly from the decoder.
+                scratch.len = 0;
+                reconstruct_node(job.reader, &file.root, &mut scratch)
+                    && check_small_entry(file, ptr::null_mut(), scratch.bytes())
+            } else {
+                read_entry(job.reader, file, ptr::null_mut(), ptr::null_mut())
+            };
+            if !ok {
+                break;
+            }
+            completed += 1;
+            // Only identical recipes over the same immutable input can
+            // share this digest. Check each member's metadata separately.
+            while let Some(&next) = job.links.get(index) {
+                if next == usize::MAX {
+                    break;
+                }
+                let other = &files[next];
+                if other.raw_size != file.raw_size || other.blake3 != file.blake3 {
+                    break 'checking;
+                }
+                completed += 1;
+                index = next;
+            }
+        }
+        buf_free(&mut scratch);
+        job.completed
+            .fetch_add(completed, core::sync::atomic::Ordering::Relaxed);
+    }
+    let m = &(*r).man;
+    let b = m.buckets.first()?;
+    if b.codec != CODEC_ZSTD
+        || b.compressed_size <= FRAME_GAP as u64
+        || b.compressed_size > b.raw_size
+        || b.raw_size < 512 << 10
+        || !(8..=4096).contains(&m.files.len())
+        || (*r).largest_transform > 256 << 10
+        || m.buckets[1..]
+            .iter()
+            .any(|side| side.raw_size > 64 << 10 || side.codec > CODEC_ZSTD)
+    {
+        return None;
+    }
+    let mut order = Vec::with_capacity(m.files.len());
+    for (id, file) in m.files.iter().enumerate() {
+        if file.raw_size > 8 << 20 || !file.root.children.is_empty() {
+            return None;
+        }
+        let mut end = 0;
+        if file.root.kind == TX_DELTA_REF {
+            // valid_node requires the base to precede this entry and forbids
+            // delta chains. Its streams may reference a later part of the frame.
+            let base = u32::from_le_bytes(file.root.meta[..4].try_into().ok()?);
+            let &(base_end, _) = order.get(base as usize)?;
+            end = base_end;
+        } else if file.root.kind != TX_RAW {
+            return None;
+        }
+        for stream in &file.root.streams {
+            for &chunk in &stream.chunk_ids {
+                let rec = &m.chunks[chunk as usize];
+                if rec.bucket_id == 0 {
+                    end = end.max((rec.offset_in_bucket + rec.len) as u32);
+                }
+            }
+        }
+        order.push((end, id as u32));
+    }
+    let grouped = if m.total_dedup_saved != 0 {
+        grouped_files(&m.files, 0, true)
+    } else {
+        None
+    };
+    let mut links: &[usize] = &[];
+    if let Some((heads, next)) = &grouped {
+        links = next;
+        // Heads are in ascending order and never precede their output slot.
+        for (i, &head) in heads.iter().enumerate() {
+            order[i] = order[head];
+        }
+        order.truncate(heads.len());
+    }
+    unsafe extern "C" fn by_end(a: *mut c_void, b: *mut c_void) -> i32 {
+        (*a.cast::<(u32, u32)>())
+            .0
+            .cmp(&(*b.cast::<(u32, u32)>()).0) as i32
+    }
+    qsort(
+        order.as_mut_ptr().cast(),
+        order.len(),
+        size_of::<(u32, u32)>(),
+        Some(by_end),
+    );
+    if _fseeki64((*r).fp, (*r).payload as i64, 0) != 0 {
+        return Some(false);
+    }
+    let mut slot = read_frame(b, |buf, n| fread(buf.cast(), 1, n, (*r).fp) == n)?;
+    let n = b.compressed_size as usize;
+    let input = slot.data.add(slot.cap - n);
+    if slot.len != 0
+        || ZSTD_getFrameContentSize(input.cast(), n) != b.raw_size
+        || ZSTD_findFrameCompressedSize(input, n) != n
+        || ZSTD_decompressionMargin(input.cast(), n) > FRAME_GAP
+    {
+        buf_free(&mut slot);
+        return None;
+    }
+    *(*r).cache = slot;
+    // All small side streams must be available before a worker sees the frame.
+    if !load_buckets(r, 1, m.buckets.len() - 1) {
+        return Some(false);
+    }
+    (*r).pinned = true;
+    let job = Check {
+        reader: r,
+        order: &order,
+        ready: AtomicUsize::new(0),
+        links,
+        completed: AtomicUsize::new(0),
+        next: AtomicUsize::new(0),
+    };
+    // The first task always decodes, even if thread creation fails.
+    // One worker can hash raw data as fast as it is decoded. Use an
+    // additional worker when the files need delta reconstruction.
+    let lanes = if (*r).largest_transform == 0 { 2 } else { 3 };
+    kram_parallel_for(
+        lanes,
+        workers,
+        Some(run),
+        (&raw const job).cast_mut().cast(),
+    );
+
+    *count = job.completed.load(Acquire);
+    Some(job.ready.load(Acquire) == usize::MAX - 1 && *count == m.files.len())
+}
+
 unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> bool {
     *count = 0usize;
     let m: *mut KramManifest = &raw mut (*r).man;
@@ -3874,9 +4350,17 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
         // Limit simultaneous buffers on small jobs. Large extractions can also
         // overlap disk writes, so keep the full allowance there.
         let io_limit = if !dir.is_null() && n >= 64 {
-            24
+            // Avoid crowding the same directory with many small writes.
+            if (*m).total_raw_bytes < 16 << 20 {
+                12
+            } else {
+                24
+            }
+        } else if (*r).largest_transform >= 256 << 10 {
+            8 + ((*m).total_raw_bytes >> 22).max(n as u64 / 64).min(8) as i32
         } else {
-            8 + ((*m).total_raw_bytes >> 22).min(8) as i32
+            // Pinned raw entries need only a BLAKE3 pass for verification.
+            2 + ((*m).total_raw_bytes >> 22).min(14) as i32
         };
         let workers = if independent && (!dir.is_null() || (*m).total_raw_bytes >= 262144) {
             worker_limit(work_mib, scratch_mib.max(16), io_limit)
@@ -3890,6 +4374,12 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
             limit = (64u32 * 1024u32 * 1024u32) as u64;
         }
         if total <= limit && (*r).size - (*r).payload <= limit {
+            #[cfg(windows)]
+            if dir.is_null() && workers > 1 {
+                if let Some(ok) = verify_solid_frame(r, count, workers) {
+                    return ok;
+                }
+            }
             if !load_buckets(r, 0usize, (*m).buckets.len()) {
                 return false;
             }
@@ -3993,9 +4483,27 @@ pub(crate) unsafe fn kram_unpack(
     stats: *mut KramUnpackStats,
     quiet: bool,
 ) -> bool {
-    let start: f64 = kram_now_sec();
+    let start = kram_now_sec();
+    kram_unpack_file(
+        archive_path,
+        kram_open_read(archive_path),
+        dir,
+        stats,
+        quiet,
+        start,
+    )
+}
+
+pub(crate) unsafe fn kram_unpack_file(
+    archive_path: *mut i8,
+    fp: *mut _iobuf,
+    dir: *mut i8,
+    stats: *mut KramUnpackStats,
+    quiet: bool,
+    start: f64,
+) -> bool {
     let mut r = Reader::default();
-    if !reader_open(&raw mut r, archive_path) {
+    if !reader_open_file(&raw mut r, fp) {
         fprintf!(
             error_stream(),
             cstr!("Invalid or unsupported KRAM archive: %s\n"),
@@ -4394,6 +4902,25 @@ mod tests {
     }
 
     #[test]
+    fn scattered_subtrees_match_sequential_blake3() {
+        let mut bytes: Vec<u8> = (0..=2 * 1024 * 1024u32)
+            .map(|n| n.wrapping_mul(2654435761).rotate_left(n & 31) as u8)
+            .collect();
+        let mut hash: blake3_hasher = unsafe { core::mem::zeroed() };
+        unsafe { blake3_hasher_init(&mut hash) };
+        for len in [8192, 8193, 65535, 131072, 131089, bytes.len()] {
+            let mut reference = [0; 32];
+            unsafe { kram_blake3(bytes.as_mut_ptr(), len, reference.as_mut_ptr()) };
+            for offset in [1, 1023, 1024, 1025, 4095] {
+                let (head, tail) = bytes[..len].split_at(offset);
+                let mut spans = vec![head, &[][..], &tail[..1], &tail[1..4]];
+                spans.extend(tail[4..].chunks(len / 32 + 1));
+                assert_eq!(hash_spans(hash.key, &spans, len, 3), reference);
+            }
+        }
+    }
+
+    #[test]
     fn joined_read_hashes_match_sequential_blake3() {
         let mut bytes = Vec::<u8>::with_capacity(1 << 20);
         let mut bits = 0x3fc3384au32;
@@ -4467,6 +4994,11 @@ mod tests {
             for known_size in [true, false] {
                 let ctx = ZSTD_createCCtx();
                 assert!(!ctx.is_null());
+                const CHECKSUM_FLAG: i32 = 201;
+                assert_eq!(
+                    ZSTD_isError(ZSTD_CCtx_setParameter(ctx, CHECKSUM_FLAG, 1)),
+                    0
+                );
                 const CONTENT_SIZE_FLAG: i32 = 200;
                 assert_eq!(
                     ZSTD_isError(ZSTD_CCtx_setParameter(
@@ -4496,6 +5028,31 @@ mod tests {
                     compressed_size: n as u64,
                     ..Default::default()
                 };
+                #[cfg(windows)]
+                if known_size {
+                    for damaged in [false, true] {
+                        let mut slot = read_frame(&b, |dst, n| {
+                            ptr::copy_nonoverlapping(packed.as_ptr(), dst, n);
+                            if damaged {
+                                *dst.add(n - 1) ^= 1;
+                            }
+                            true
+                        })
+                        .unwrap();
+                        let ctx = ZSTD_createDCtx();
+                        assert!(!ctx.is_null());
+                        let mut last = 0;
+                        let ok = decode_prefixes(&slot, &b, ctx, |end| {
+                            assert!(end > last && end < bytes.len());
+                            assert_eq!(core::slice::from_raw_parts(slot.data, end), &bytes[..end]);
+                            last = end;
+                        });
+                        assert!(last > 0);
+                        assert_eq!(ok, !damaged);
+                        ZSTD_freeDCtx(ctx);
+                        buf_free(&mut slot);
+                    }
+                }
                 assert!(read_frame(&b, |_, _| false).is_none());
                 for damaged in [false, true] {
                     let mut frame = read_frame(&b, |dest, len| {
@@ -4567,28 +5124,38 @@ mod tests {
     #[test]
     fn shared_decodes_require_identical_trees() {
         let mut values = [sample_entry(), sample_entry()];
-        assert!(grouped_files(&values, 0, 4).is_some());
+        assert!(grouped_files(&values, 0, false).is_some());
         values[1].root.children[0].kind = TX_XML_SPLIT;
-        assert!(grouped_files(&values, 0, 4).is_none());
+        for verify in [false, true] {
+            assert!(grouped_files(&values, 0, verify).is_none());
+        }
         values[1] = sample_entry();
         values[1].root.streams[0].chunk_ids[1] = 5;
-        assert!(grouped_files(&values, 0, 4).is_none());
+        for verify in [false, true] {
+            assert!(grouped_files(&values, 0, verify).is_none());
+        }
         values[1] = sample_entry();
         values[1].root.meta[0] ^= 1;
-        assert!(grouped_files(&values, 0, 4).is_none());
+        for verify in [false, true] {
+            assert!(grouped_files(&values, 0, verify).is_none());
+        }
         values[1] = sample_entry();
         values[1].blake3[31] ^= 1;
-        assert!(grouped_files(&values, 0, 4).is_none());
+        for verify in [false, true] {
+            assert!(grouped_files(&values, 0, verify).is_none());
+        }
         values[1] = sample_entry();
         values[1].raw_size += 1;
-        assert!(grouped_files(&values, 0, 4).is_none());
+        for verify in [false, true] {
+            assert!(grouped_files(&values, 0, verify).is_none());
+        }
     }
 
     #[test]
     fn copy_groups_cover_each_file_once() {
         let values: Vec<_> = (0..1025).map(|_| sample_entry()).collect();
         let first = 27;
-        let (heads, links) = grouped_files(&values, first, 8).unwrap();
+        let (heads, links) = grouped_files(&values, first, true).unwrap();
         assert_eq!(heads.len(), 129);
         let mut visited = [false; 1025];
         for mut next in heads {

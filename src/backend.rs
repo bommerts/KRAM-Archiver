@@ -629,15 +629,34 @@ unsafe fn compress_piece(i: usize, jobs: *mut LzmaJobs) {
             if (*part).data.is_null() {
                 break 'cycle1;
             }
-            let ret: i32 = lzma_raw_buffer_encode(
-                &raw mut filters as *mut lzma_filter,
-                ptr::null_mut::<lzma_allocator>(),
-                (*jobs).src.wrapping_add(offset),
-                n,
-                (*part).data,
-                &raw mut (*part).len,
-                cap,
-            );
+            // The bundled encoder can borrow a complete window, including
+            // its history. Leave the last piece to the padded stream API.
+            let input = (*jobs).src.add(offset);
+            let mut ret = LZMA_BUF_ERROR;
+            #[cfg(windows)]
+            if (*jobs).len - offset - n >= 8 {
+                ret = kram_lzma2_piece(
+                    &opt,
+                    input,
+                    n,
+                    (*jobs).len - offset,
+                    (*part).data,
+                    &raw mut (*part).len,
+                    cap,
+                );
+            }
+            if ret != LZMA_OK {
+                (*part).len = 0;
+                ret = lzma_raw_buffer_encode(
+                    filters.as_mut_ptr(),
+                    ptr::null_mut(),
+                    input,
+                    n,
+                    (*part).data,
+                    &raw mut (*part).len,
+                    cap,
+                );
+            }
             if ret == LZMA_OK
                 && (*part).len != 0
                 && *(*part).data.wrapping_add((*part).len - 1usize) == 0
@@ -985,6 +1004,13 @@ pub(crate) unsafe fn lzma2_decode_file(
     expected: usize,
 ) -> bool {
     lzma_decode(fp, ptr::null_mut::<u8>(), len, dst, expected) && (*dst).len == expected
+}
+
+pub(crate) unsafe fn lzma2_decode_manifest(fp: *mut _iobuf, len: usize, dst: &mut KramBuf) -> bool {
+    // Stream compressed metadata from disk instead of retaining a second
+    // manifest. Start near the usual decoded size, keeping the hard limit.
+    dst.reserve((len * 2).clamp(4096, 65536));
+    lzma_decode(fp, ptr::null_mut(), len, dst, 64 << 20)
 }
 
 unsafe fn wants_rans_compete(sc: i32) -> bool {
@@ -1360,6 +1386,18 @@ unsafe extern "C" fn run_task(i: usize, arg: *mut c_void) {
     }
 }
 
+// When two large dictionaries dominate a batch, start those two searches
+// first. Whichever finishes first releases its match table before both
+// workers for the smaller trials start. The third callback owns that tail.
+unsafe extern "C" fn run_leading_tasks(i: usize, arg: *mut c_void) {
+    let &(tasks, count) = &*arg.cast::<(*mut CpuTask, usize)>();
+    if i < 2 {
+        run_task(i, tasks.cast());
+    } else {
+        kram_parallel_for(count - 2, 2, Some(run_task), tasks.add(2).cast());
+    }
+}
+
 // Use one queue for the whole batch. Each worker either compresses a
 // piece or tries a competing codec. The most expensive jobs start first.
 pub(crate) unsafe fn backend_compress_batch(
@@ -1466,16 +1504,19 @@ pub(crate) unsafe fn backend_compress_batch(
                     }
                 }
             } else if queued {
-                let divisor = match c.codec {
-                    CODEC_ZSTD => 16,
-                    CODEC_RANS_O0 | CODEC_RANS_O1 => 32,
-                    _ => 1,
+                let len = (*ctx).len;
+                let cost = match c.codec {
+                    // The full optimal parser can outlast an LZMA search.
+                    CODEC_ZSTD if mode == MODE_MAX && longest_split == 0 => len * 2,
+                    CODEC_ZSTD => len / 16,
+                    CODEC_RANS_O0 | CODEC_RANS_O1 => len / 32,
+                    _ => len,
                 };
                 tasks.push(CpuTask {
                     ctx,
                     parts: ptr::null_mut(),
                     index: k,
-                    cost: (*ctx).len / divisor,
+                    cost,
                 });
             } else {
                 compress_candidate(k, ctx.cast());
@@ -1491,12 +1532,36 @@ pub(crate) unsafe fn backend_compress_batch(
         );
         // Each task owns one piece or one codec's output. This call joins
         // all workers before their inputs, tables or results are reused.
-        kram_parallel_for(
-            tasks.len(),
-            workers,
-            Some(run_task),
-            tasks.as_mut_ptr().cast(),
-        );
+        if mode == MODE_BALANCED
+            && longest_split == 0
+            && workers >= 3
+            && kram_cpu_count() >= 3
+            && tasks.len() > 2
+            && tasks[1].cost >= 1 << 20
+            && tasks[0].cost + tasks[1].cost >= input_bytes as usize * 2 / 3
+        {
+            let mut batch = (tasks.as_mut_ptr(), tasks.len());
+            kram_parallel_for(3, 2, Some(run_leading_tasks), (&raw mut batch).cast());
+        } else {
+            // If two optimal searches dominate, reuse one more worker for
+            // the smaller trials instead of allocating all dictionaries at once.
+            let workers = if mode == MODE_MAX
+                && longest_split == 0
+                && tasks.len() > 3
+                && tasks[1].cost >= 2 << 20
+                && tasks[0].cost + tasks[1].cost >= input_bytes as usize * 4 / 3
+            {
+                workers.min(3)
+            } else {
+                workers
+            };
+            kram_parallel_for(
+                tasks.len(),
+                workers,
+                Some(run_task),
+                tasks.as_mut_ptr().cast(),
+            );
+        }
     }
     drop(tasks);
     for (i, b) in buckets.iter().enumerate() {
@@ -1588,5 +1653,82 @@ pub(crate) unsafe fn backend_decompress_cpu(
             rans_decode(comp, len, out_raw, codec == CODEC_RANS_O1, limit)
         }
         _ => false,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn borrowed_windows_match_raw_lzma2() {
+    // Mix incompressible chunks, long matches spanning the history boundary
+    // and a nonzero tail that the match finder must ignore.
+    let mut seed = 12345u32;
+    let mut bytes = vec![0u8; 320 * 1024 + 8];
+    for i in 0..bytes.len() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        bytes[i] = if (65536..166000).contains(&i) {
+            bytes[i - 8192]
+        } else {
+            seed as u8
+        };
+    }
+    let original = bytes.clone();
+    for history in [0, 1, 71, 72, 65536, 98303] {
+        let n = bytes.len() - history - 8;
+        let mut expected = vec![0; n + 1024];
+        let mut result = expected.clone();
+        unsafe {
+            let mut opt = core::mem::zeroed();
+            assert_eq!(lzma_lzma_preset(&mut opt, 6), 0);
+            opt.dict_size = (n + history) as u32;
+            opt.nice_len = 72;
+            if history > 0 {
+                opt.preset_dict = bytes.as_mut_ptr();
+                opt.preset_dict_size = history as u32;
+            }
+            let mut filters = [
+                lzma_filter {
+                    id: 33,
+                    options: (&raw mut opt).cast(),
+                },
+                lzma_filter {
+                    id: u64::MAX,
+                    options: ptr::null_mut(),
+                },
+            ];
+            let input = bytes.as_mut_ptr().add(history);
+            let mut len = 0;
+            assert_eq!(
+                lzma_raw_buffer_encode(
+                    filters.as_mut_ptr(),
+                    ptr::null_mut(),
+                    input,
+                    n,
+                    expected.as_mut_ptr(),
+                    &mut len,
+                    expected.len()
+                ),
+                LZMA_OK
+            );
+            let mut written = 0;
+            let mut encode = |available, cap| {
+                kram_lzma2_piece(
+                    &opt,
+                    input,
+                    n,
+                    available,
+                    result.as_mut_ptr(),
+                    &mut written,
+                    cap,
+                )
+            };
+            assert_ne!(encode(n, n + 1024), LZMA_OK);
+            assert_eq!(encode(n + 8, 32), LZMA_BUF_ERROR);
+            assert_eq!(encode(n + 8, n + 1024), LZMA_OK);
+            assert_eq!(written, len);
+            assert_eq!(&result[..written], &expected[..len]);
+            assert_eq!(bytes, original);
+        }
     }
 }

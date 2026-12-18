@@ -352,6 +352,26 @@ lzma2_encoder_init(lzma_lz_encoder *lz, const lzma_allocator *allocator,
 }
 
 
+#ifdef KRAM_LZMA_WINDOW
+extern lzma_ret
+kram_lzma2_piece(const lzma_options_lzma *opt,
+		const uint8_t *input, size_t size, size_t available,
+		uint8_t *out, size_t *out_pos, size_t out_size)
+{
+	lzma_lz_encoder lz = { 0 };
+	lzma_lz_options options;
+	lzma_ret ret = lzma2_encoder_init(&lz, NULL, LZMA_FILTER_LZMA2,
+			opt, &options);
+	if (ret == LZMA_OK)
+		ret = kram_lz_encode_window(&lz, &options, input, size,
+				available, out, out_pos, out_size);
+	if (lz.end != NULL)
+		lz.end(lz.coder, NULL);
+	return ret;
+}
+#endif
+
+
 extern lzma_ret
 lzma_lzma2_encoder_init(lzma_next_coder *next, const lzma_allocator *allocator,
 		const lzma_filter_info *filters)

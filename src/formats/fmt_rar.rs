@@ -207,16 +207,7 @@ unsafe fn rar5_len_to_slot(len: u32, out_bits: *mut i32, out_extra: *mut u32) ->
         return (len - 2u32) as i32;
     }
     let v: u32 = len - 2u32;
-    let mut msb: i32 = 0;
-    let mut tmp: u32 = v;
-    while ({
-        tmp >>= 1;
-        tmp
-    }) != 0
-    {
-        msb += 1;
-    }
-    let lbits: i32 = msb - 2;
+    let lbits = v.ilog2() as i32 - 2;
     let top2: i32 = (v >> lbits & 3u32) as i32;
     let slot: i32 = (lbits + 1) << 2 | top2;
     *out_bits = lbits;
@@ -231,16 +222,7 @@ unsafe fn rar5_dist_to_slot(dist: u32, out_bits: *mut i32, out_extra: *mut u32) 
         *out_extra = 0u32;
         return d as i32;
     }
-    let mut msb: i32 = 0;
-    let mut tmp: u32 = d;
-    while ({
-        tmp >>= 1;
-        tmp
-    }) != 0
-    {
-        msb += 1;
-    }
-    let dbits: i32 = msb - 1;
+    let dbits = d.ilog2() as i32 - 1;
     let slot: i32 = (dbits + 1) << 1 | (d >> dbits & 1u32) as i32;
     *out_bits = dbits;
     *out_extra = d & ((1u32 << dbits) - 1u32);
@@ -1069,8 +1051,7 @@ unsafe fn rar5_compress(
                 }
                 let a: *mut u8 = src.wrapping_add(pos).wrapping_sub(d as usize);
                 let b: *mut u8 = src.wrapping_add(pos);
-                if *a as i32 == *b as i32 && *a.wrapping_add(1) as i32 == *b.wrapping_add(1) as i32
-                {
+                if rd_u16le(a) == rd_u16le(b) {
                     let ml: usize = kram_match_len(a, b, 2usize, max_l);
                     if ml > best_len {
                         best_len = ml;
@@ -1111,31 +1092,21 @@ unsafe fn rar5_compress(
                     }
                     let a: *mut u8 = src.wrapping_offset(cur as isize);
                     let b: *mut u8 = src.wrapping_add(pos);
-                    let min_req: usize = (3u32
-                        + (if dist > 256usize { 1u32 } else { 0u32 })
-                        + (if dist > 8192usize { 1u32 } else { 0u32 })
-                        + (if dist > 262144usize { 1u32 } else { 0u32 }))
-                        as usize;
-                    if min_req <= max_l
-                        && *a as i32 == *b as i32
-                        && *a.wrapping_add(1) as i32 == *b.wrapping_add(1) as i32
-                        && *a.wrapping_add(2) as i32 == *b.wrapping_add(2) as i32
-                        && (best_len == 0usize
-                            || *a.wrapping_add(if best_len < max_l {
-                                best_len
-                            } else {
-                                max_l - 1usize
-                            }) as i32
-                                == *b.wrapping_add(if best_len < max_l {
-                                    best_len
-                                } else {
-                                    max_l - 1usize
-                                }) as i32)
-                    {
-                        let ml: usize = kram_match_len(a, b, 3usize, max_l);
-                        if ml >= min_req
-                            && ml > best_len + (if best_old >= 0 { 1u32 } else { 0u32 }) as usize
-                        {
+                    // A new distance must beat a recent one by two bytes.
+                    // Reject candidates at the end of the required prefix
+                    // before scanning long strings with a common start.
+                    let minimum = 3
+                        + usize::from(dist > 256)
+                        + usize::from(dist > 8192)
+                        + usize::from(dist > 262144);
+                    let need = minimum.max(best_len + 1 + usize::from(best_old >= 0));
+                    if need > max_l {
+                        // Older candidates can only increase the distance.
+                        break 'cycle4;
+                    }
+                    if need == 3 || rd_u32le(a.add(need - 4)) == rd_u32le(b.add(need - 4)) {
+                        let ml = kram_match_len(a, b, 0, max_l);
+                        if ml >= need {
                             best_len = ml;
                             best_dist = dist;
                             best_old = -1;
@@ -1299,13 +1270,8 @@ unsafe extern "C" fn pipe_rar5_compress(
     let ctx: *mut RarPackCtx = arg.cast::<RarPackCtx>();
     let w: *mut RarPackWork = slot.cast::<RarPackWork>();
     buf_init(&raw mut (*w).comp);
-    let mut raw: KramBuf = unsafe { core::mem::zeroed() };
-    buf_init(&raw mut raw);
-    if !kram_read_file(
-        (*(*(*ctx).list).items.wrapping_add(i)).full_path,
-        &raw mut raw,
-    ) || raw.len != (*(*(*ctx).list).items.wrapping_add(i)).size as usize
-    {
+    let mut raw = KramBuf::EMPTY;
+    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) {
         fprintf!(
             error_stream(),
             cstr!("Error compressing file for RAR5: %s\n"),

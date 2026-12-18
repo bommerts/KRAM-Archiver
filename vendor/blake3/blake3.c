@@ -380,6 +380,22 @@ compress_subtree_to_parent_node(const uint8_t *input, size_t input_len,
   memcpy(out, cv_array, 2 * BLAKE3_OUT_LEN);
 }
 
+#ifdef KRAM_SHORT_DIGESTS
+// A complete multi-chunk input needs no streaming stack. Include the
+// partial final chunk in the same SIMD tree as the complete chunks.
+void kram_blake3_whole(const uint8_t *input, size_t len, uint8_t out[32]) {
+#if defined(BLAKE3_TESTING)
+  assert(len > BLAKE3_CHUNK_LEN);
+#endif
+  uint8_t block[BLAKE3_BLOCK_LEN];
+  uint32_t root[8];
+  compress_subtree_to_parent_node(input, len, IV, 0, 0, block, false);
+  memcpy(root, IV, sizeof(root));
+  blake3_compress_in_place(root, block, BLAKE3_BLOCK_LEN, 0, PARENT | ROOT);
+  store_cv_words(out, root);
+}
+#endif
+
 INLINE void hasher_init_base(blake3_hasher *self, const uint32_t key[8],
                              uint8_t flags) {
   memcpy(self->key, key, BLAKE3_KEY_LEN);

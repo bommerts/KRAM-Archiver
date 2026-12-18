@@ -187,7 +187,15 @@ pub(crate) unsafe fn arc_fmt_from_ext(path: *mut i8) -> i32 {
 }
 
 pub(crate) unsafe fn arc_fmt_from_file(path: *mut i8) -> i32 {
-    let fp: *mut _iobuf = kram_open_read(path);
+    let fp = kram_open_read(path);
+    let fmt = detect_format(path, fp);
+    if !fp.is_null() {
+        fclose(fp);
+    }
+    fmt
+}
+
+unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
     if fp.is_null() {
         return ARC_FMT_AUTO;
     }
@@ -198,7 +206,6 @@ pub(crate) unsafe fn arc_fmt_from_file(path: *mut i8) -> i32 {
         size_of::<[u8; 64]>(),
         fp,
     );
-    fclose(fp);
     if n >= 6usize
         && memcmp(
             hdr.as_mut_ptr() as *mut c_void,
@@ -647,47 +654,66 @@ pub(crate) unsafe fn kram_in_list_free(list: *mut KramInList) {
     memset(list.cast::<c_void>(), 0, size_of::<KramInList>());
 }
 
+// Check each component without building a destination during verification.
+pub(crate) fn valid_entry_name(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    // An optional final separator is allowed for a directory entry.
+    let mut path = name;
+    while !path.is_empty() {
+        let end = path
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'\\'))
+            .unwrap_or(path.len());
+        let part = &path[..end];
+        if part.is_empty() || part == b".." || part.contains(&b':') {
+            return false;
+        }
+        #[cfg(windows)]
+        if part != b"." && matches!(part.last(), Some(b'.' | b' ')) {
+            return false;
+        }
+        path = path.get(end + 1..).unwrap_or_default();
+    }
+    true
+}
+
+#[test]
+fn entry_name_components() {
+    for name in ["", "/file", "\\file", "../x", "a\\..\\x", "x:y", "a//b"] {
+        assert!(!valid_entry_name(name.as_bytes()), "{name}");
+    }
+    #[cfg(windows)]
+    for name in ["a./b", "a /b", "a\\b..", "x\\.. "] {
+        assert!(!valid_entry_name(name.as_bytes()), "{name}");
+    }
+    for name in ["./file", "dir/", "x\\y/z", ".config", "file..txt"] {
+        assert!(valid_entry_name(name.as_bytes()), "{name}");
+    }
+}
+
 pub(crate) unsafe fn kram_safe_out_path(
     out_dir: *mut i8,
     entry_name: *mut i8,
     dst: *mut i8,
     dst_cap: usize,
 ) -> bool {
-    if out_dir.is_null() || *out_dir == 0 || entry_name.is_null() || *entry_name == 0 {
+    if out_dir.is_null() || *out_dir == 0 || entry_name.is_null() {
         return false;
     }
-    let mut p: *mut i8 = entry_name;
-    while *p != 0 {
-        let n: usize = strcspn(p, cstr!("/\\"));
-        if n == 0
-            || n == 2usize && memcmp(p.cast::<c_void>(), cstr!("..") as *mut c_void, 2usize) == 0
-            || !memchr(p.cast::<c_void>(), b':' as i32, n).is_null()
-        {
-            return false;
-        }
-        #[cfg(windows)]
-        if (*p.wrapping_add(n - 1usize) as i32 == b'.' as i32
-            || *p.wrapping_add(n - 1usize) as i32 == b' ' as i32)
-            && !(n == 1usize && *p as i32 == b'.' as i32)
-        {
-            return false;
-        }
-        p = p.wrapping_add(n);
-        if *p != 0 {
-            p = p.wrapping_add(1);
-        }
-    }
-    let n: i32 = snprintf!(dst, dst_cap, cstr!("%s/%s"), out_dir, entry_name);
-    if n <= 0 || n as usize >= dst_cap {
+    let name = core::ffi::CStr::from_ptr(entry_name).to_bytes();
+    let prefix = strlen(out_dir);
+    let n = prefix + 1 + name.len();
+    if n >= dst_cap || !valid_entry_name(name) {
         return false;
     }
-    {
-        let mut s: *mut i8 = dst;
-        while *s != 0 {
-            if *s as i32 == b'\\' as i32 {
-                *s = b'/' as i32 as i8;
-            }
-            s = s.wrapping_add(1);
+    ptr::copy_nonoverlapping(out_dir, dst, prefix);
+    *dst.add(prefix) = b'/' as i8;
+    ptr::copy_nonoverlapping(entry_name, dst.add(prefix + 1), name.len() + 1);
+    for c in core::slice::from_raw_parts_mut(dst, n) {
+        if *c == b'\\' as i8 {
+            *c = b'/' as i8;
         }
     }
     true
@@ -1099,9 +1125,17 @@ pub(crate) unsafe fn kram_arc_unpack(
     if !stats.is_null() {
         memset(stats.cast::<c_void>(), 0, size_of::<KramUnpackStats>());
     }
-    let fmt: i32 = arc_fmt_from_file(archive_path);
+    let start = kram_now_sec();
+    let fp = kram_open_read(archive_path);
+    let fmt = detect_format(archive_path, fp);
+    if fmt == ARC_FMT_KRM {
+        // The KRAM reader takes ownership, rewinds and validates the header.
+        return kram_unpack_file(archive_path, fp, output_dir_or_null, stats, quiet, start);
+    }
+    if !fp.is_null() {
+        fclose(fp);
+    }
     match fmt {
-        ARC_FMT_KRM => kram_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_ZIP => zip_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_RAR => rar_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_ARJ => arj_arc_unpack(archive_path, output_dir_or_null, stats, quiet),

@@ -512,12 +512,39 @@ pub(crate) unsafe fn kram_now_sec() -> f64 {
 }
 
 pub(crate) unsafe fn kram_blake3(data: *mut u8, len: usize, out: *mut u8) {
+    if len > 1024 {
+        return kram_blake3_whole(data, len, out);
+    }
     let mut h: blake3_hasher = unsafe { core::mem::zeroed() };
     blake3_hasher_init(&raw mut h);
     if len > 0usize {
         blake3_hasher_update(&raw mut h, data.cast::<c_void>(), len);
     }
     blake3_hasher_finalize(&raw mut h, out, 32usize);
+}
+
+#[test]
+fn whole_hash_matches_streaming() {
+    let mut input: alloc::vec::Vec<u8> = (0..=1_048_577u32)
+        .map(|n| n.wrapping_mul(0x9e3779b9).rotate_left(n & 31) as u8)
+        .collect();
+    for len in [
+        0, 1, 1023, 1024, 1025, 2047, 2048, 4097, 16383, 16384, 16385, 32769, 93017, 524289,
+        1048577,
+    ] {
+        let mut expected = [0; 32];
+        let mut digest = [0; 32];
+        unsafe {
+            let mut stream = core::mem::zeroed();
+            blake3_hasher_init(&mut stream);
+            for piece in input[..len].chunks(997) {
+                blake3_hasher_update(&mut stream, piece.as_ptr().cast(), piece.len());
+            }
+            blake3_hasher_finalize(&mut stream, expected.as_mut_ptr(), 32);
+            kram_blake3(input.as_mut_ptr(), len, digest.as_mut_ptr());
+        }
+        assert_eq!(digest, expected, "len={len}");
+    }
 }
 
 #[cfg(windows)]
@@ -538,6 +565,52 @@ pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
     fopen(path, cstr!("rb"))
+}
+
+// The directory walk already supplied the expected length. A single
+// synchronous read with one byte of headroom detects growth as well as
+// truncation without a second size query or a per-file stdio buffer.
+pub(crate) unsafe fn read_input(file: &KramInFile, out: &mut KramBuf) -> bool {
+    #[cfg(windows)]
+    if file.size <= 64 << 20 {
+        const READ: u32 = 0x8000_0000;
+        const SHARE_READ_WRITE: u32 = 3;
+        const OPEN_EXISTING: u32 = 3;
+        let mut path = [0; 4096];
+        if !kram_wpath(file.full_path, path.as_mut_ptr(), path.len()) {
+            return false;
+        }
+        let handle = CreateFileW(
+            path.as_mut_ptr(),
+            READ,
+            SHARE_READ_WRITE,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            ptr::null_mut(),
+        );
+        if handle == -1isize as *mut c_void {
+            return false;
+        }
+        let cap = file.size as usize + 1;
+        let data = malloc(cap);
+        let mut got = 0;
+        let ok = !data.is_null()
+            && ReadFile(handle, data, cap as u32, &mut got, ptr::null_mut()) != 0
+            && u64::from(got) == file.size;
+        CloseHandle(handle);
+        if ok {
+            *out = KramBuf {
+                data: data.cast(),
+                len: got as usize,
+                cap,
+            };
+        } else {
+            free(data);
+        }
+        return ok;
+    }
+    kram_read_file(file.full_path, out) && out.len as u64 == file.size
 }
 
 pub(crate) unsafe fn kram_read_file(path: *mut i8, out: *mut KramBuf) -> bool {
@@ -587,15 +660,20 @@ pub(crate) unsafe fn kram_mkdir(path: *mut i8) -> bool {
     if !kram_wpath(path, wide.as_mut_ptr(), KRAM_PATH_CAP as usize) {
         return false;
     }
-    let mut attr: u32 = GetFileAttributesW(wide.as_mut_ptr());
+    mkdir_wide(wide.as_mut_ptr())
+}
+
+#[cfg(windows)]
+unsafe fn mkdir_wide(path: *mut u16) -> bool {
+    let mut attr = GetFileAttributesW(path);
     if attr == u32::MAX {
-        if CreateDirectoryW(wide.as_mut_ptr(), ptr::null_mut::<_SECURITY_ATTRIBUTES>()) != 0 {
+        if CreateDirectoryW(path, ptr::null_mut()) != 0 {
             return true;
         }
         if GetLastError() != 183u32 {
             return false;
         }
-        attr = GetFileAttributesW(wide.as_mut_ptr());
+        attr = GetFileAttributesW(path);
     }
     attr != u32::MAX && attr & 16u32 != 0 && attr & 1024u32 == 0
 }
@@ -618,6 +696,53 @@ pub(crate) unsafe fn kram_mkdir(path: *mut i8) -> bool {
     *__errno_location() == 17 && lstat(path, &raw mut st) == 0 && st.st_mode & 61440u32 == 16384u32
 }
 
+#[cfg(windows)]
+pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
+    prepare_path(filepath, &mut [0; KRAM_PATH_CAP as usize])
+}
+
+// Convert only once per destination. Still check each directory on every
+// open, including any reparse points created since the previous file.
+#[cfg(windows)]
+unsafe fn prepare_path(filepath: *mut i8, wide: &mut [u16]) -> bool {
+    const SEP: u16 = b'\\' as u16;
+    if *filepath == 0 || strlen(filepath) >= KRAM_PATH_CAP as usize {
+        return false;
+    }
+    let n = MultiByteToWideChar(65001, 8, filepath, -1, wide.as_mut_ptr(), wide.len() as i32);
+    if n <= 1 {
+        return false;
+    }
+    let path = &mut wide[..n as usize - 1];
+    for c in &mut *path {
+        if *c == b'/' as u16 {
+            *c = SEP;
+        }
+    }
+    let start = if path.starts_with(&[SEP, SEP]) {
+        // Do not try to create the UNC server component.
+        let Some(separator) = path[2..].iter().position(|&c| c == SEP) else {
+            return false;
+        };
+        separator + 3
+    } else if path.get(1) == Some(&(b':' as u16)) {
+        3
+    } else {
+        1
+    };
+    for i in start..path.len() {
+        if path[i] == SEP && path[i - 1] != SEP {
+            path[i] = 0;
+            if !mkdir_wide(path.as_mut_ptr()) {
+                return false;
+            }
+            path[i] = SEP;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
     let path = core::ffi::CStr::from_ptr(filepath).to_bytes();
     let mut tmp = [0u8; KRAM_PATH_CAP as usize];
@@ -627,28 +752,7 @@ pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
     let n = path.len();
     tmp[..n].copy_from_slice(path);
 
-    #[cfg(windows)]
-    let start = {
-        for b in &mut tmp[..n] {
-            if *b == b'\\' {
-                *b = b'/';
-            }
-        }
-        if tmp.starts_with(b"//") {
-            // Do not try to create the UNC server component.
-            let Some(separator) = tmp[2..n].iter().position(|&b| b == b'/') else {
-                return false;
-            };
-            separator + 3
-        } else if tmp[1] == b':' {
-            3
-        } else {
-            1
-        }
-    };
-    #[cfg(target_os = "linux")]
-    let start = 1;
-    for i in start..n {
+    for i in 1..n {
         if tmp[i] == b'/' && tmp[i - 1] != b'/' {
             tmp[i] = 0;
             if !kram_mkdir(tmp.as_mut_ptr().cast()) {
@@ -661,34 +765,114 @@ pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
 }
 
 #[cfg(windows)]
+unsafe fn temporary_name(path: *mut i8, temp: &mut [i8; 4096]) -> bool {
+    static mut SEQ: i32 = 0;
+    let prefix = kram_get_basename(path).offset_from(path);
+    let n = snprintf!(
+        temp.as_mut_ptr(),
+        temp.len(),
+        cstr!("%.*s.kram-%lx-%lx.tmp"),
+        prefix as i32,
+        path,
+        GetCurrentProcessId(),
+        _InterlockedIncrement(&raw mut SEQ) as u32
+    );
+    n > 0 && (n as usize) < temp.len()
+}
+
+// Small decoded entries are already contiguous and verified. Write once,
+// then rename the open sibling without a second open by name. The regular
+// streaming path handles directories without delete access on creation.
+#[cfg(windows)]
+pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
+    #[repr(C)]
+    struct RenameInfo {
+        replace: u32,
+        reserved: u32,
+        root: *mut c_void,
+        length: u32,
+        name: [u16; 4096],
+    }
+    const FILE_RENAME_INFO: i32 = 3;
+    const WRITE_DELETE: u32 = 0x4001_0000;
+    const CREATE_NEW: u32 = 1;
+    let mut dest: RenameInfo = core::mem::zeroed();
+    if !prepare_path(path, &mut dest.name) {
+        return false;
+    }
+    if GetFileAttributesW(dest.name.as_mut_ptr()) != u32::MAX {
+        fprintf!(
+            error_stream(),
+            cstr!("Destination already exists, choose another path: %s\n"),
+            path
+        );
+        return false;
+    }
+    let mut temp = [0; 4096];
+    let mut wide = [0; 4096];
+    if !temporary_name(path, &mut temp)
+        || !kram_wpath(temp.as_mut_ptr(), wide.as_mut_ptr(), wide.len())
+    {
+        return false;
+    }
+    let file = CreateFileW(
+        wide.as_mut_ptr(),
+        WRITE_DELETE,
+        0,
+        ptr::null_mut(),
+        CREATE_NEW,
+        0,
+        ptr::null_mut(),
+    );
+    if file == -1isize as *mut c_void {
+        return kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len());
+    }
+    let mut written = 0;
+    let ok = bytes.is_empty()
+        || (WriteFile(
+            file,
+            bytes.as_ptr().cast_mut().cast(),
+            bytes.len() as u32,
+            &mut written,
+            ptr::null_mut(),
+        ) != 0
+            && written as usize == bytes.len());
+    // FileRenameInfo with a null root requires an absolute target. Keep
+    // MoveFileExW for relative paths and unsupported file systems.
+    if ok && dest.name[1] == b':' as u16 && dest.name[2] == b'\\' as u16 {
+        dest.length = (2 * dest.name.iter().position(|&v| v == 0).unwrap()) as u32;
+        if SetFileInformationByHandle(
+            file,
+            FILE_RENAME_INFO,
+            (&raw mut dest).cast(),
+            size_of::<RenameInfo>() as u32,
+        ) != 0
+        {
+            return CloseHandle(file) != 0;
+        }
+    }
+    let closed = CloseHandle(file) != 0;
+    if ok && closed && MoveFileExW(wide.as_mut_ptr(), dest.name.as_mut_ptr(), 8) != 0 {
+        return true;
+    }
+    DeleteFileW(wide.as_mut_ptr());
+    false
+}
+
+#[cfg(windows)]
 pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bool {
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
-    if !kram_mkdirs_for_file(path) {
+    let mut wide = [0; KRAM_PATH_CAP as usize];
+    if !prepare_path(path, &mut wide) {
         return false;
     }
     (*out).path = path;
-    let prefix: usize = kram_get_basename(path).offset_from(path) as usize;
-    let mut wide: [u16; 4096] = [0; 4096];
-    if !kram_wpath(path, wide.as_mut_ptr(), KRAM_PATH_CAP as usize) {
-        return false;
-    }
     'exists: {
         if GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX {
             break 'exists;
         }
-        static mut seq: i32 = 0;
         'cycle1: for _ in 0..64 {
-            let n: i32 = snprintf!(
-                &raw mut (*out).temp as *mut i8,
-                size_of::<[i8; 4096]>(),
-                cstr!("%.*s.kram-%lx-%lx.tmp"),
-                prefix as i32,
-                path,
-                GetCurrentProcessId(),
-                _InterlockedIncrement(&raw mut seq) as u32
-            );
-            if n < 0
-                || n as usize >= size_of::<[i8; 4096]>()
+            if !temporary_name(path, &mut (*out).temp)
                 || !kram_wpath(
                     &raw mut (*out).temp as *mut i8,
                     wide.as_mut_ptr(),
@@ -1096,6 +1280,29 @@ pub(crate) unsafe fn read_at(fd: ReadHandle, mut at: u64, mut data: *mut u8, mut
         n -= got as usize;
     }
     true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn input_read_rejects_growth_and_truncation() {
+    let bytes = include_bytes!("../Cargo.toml");
+    let mut file = KramInFile {
+        full_path: cstr!("Cargo.toml"),
+        ..unsafe { core::mem::zeroed() }
+    };
+    for len in [0, bytes.len() - 1, bytes.len(), bytes.len() + 1] {
+        file.size = len as u64;
+        let mut out = KramBuf::EMPTY;
+        unsafe {
+            assert_eq!(read_input(&file, &mut out), len == bytes.len());
+            if len == bytes.len() {
+                assert_eq!(out.bytes(), bytes);
+            } else {
+                assert!(out.data.is_null());
+            }
+            buf_free(&mut out);
+        }
+    }
 }
 
 #[cfg(test)]

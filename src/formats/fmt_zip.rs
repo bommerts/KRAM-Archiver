@@ -81,13 +81,8 @@ unsafe extern "C" fn pipe_zip_compress(
     let ctx: *mut ZipPackCtx = arg.cast::<ZipPackCtx>();
     let w: *mut ZipPackWork = slot.cast::<ZipPackWork>();
     buf_init(&raw mut (*w).comp);
-    let mut raw: KramBuf = unsafe { core::mem::zeroed() };
-    buf_init(&raw mut raw);
-    if !kram_read_file(
-        (*(*(*ctx).list).items.wrapping_add(i)).full_path,
-        &raw mut raw,
-    ) || raw.len != (*(*(*ctx).list).items.wrapping_add(i)).size as usize
-    {
+    let mut raw = KramBuf::EMPTY;
+    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) {
         fprintf!(
             error_stream(),
             cstr!("Error compressing file for ZIP: %s\n"),

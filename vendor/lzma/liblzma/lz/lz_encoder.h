@@ -329,6 +329,12 @@ extern lzma_ret lzma_lz_encoder_init(
 
 extern uint64_t lzma_lz_encoder_memusage(const lzma_lz_options *lz_options);
 
+#ifdef KRAM_LZMA_WINDOW
+extern lzma_ret kram_lz_encode_window(lzma_lz_encoder *lz,
+		lzma_lz_options *options, const uint8_t *input, size_t size,
+		size_t available, uint8_t *out, size_t *out_pos, size_t out_size);
+#endif
+
 
 // These are only for LZ encoder's internal use.
 extern uint32_t lzma_mf_find(
