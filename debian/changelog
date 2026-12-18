@@ -1,3 +1,11 @@
+kram-archiver (1.2.0) unstable; urgency=medium
+
+  * Reduce peak memory while packing and restoring archives.
+  * Speed up verification and reconstruction of versioned backups.
+  * Keep the existing KRAM v3 format and cross-version compatibility.
+
+ -- KRAM Contributors <noreply@github.com>  Fri, 18 Dec 2026 12:01:00 -0500
+
 kram-archiver (1.1.0) unstable; urgency=medium
 
   * Release the Rust CLI with KRAM v3 compatibility.
