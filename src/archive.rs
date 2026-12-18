@@ -3304,16 +3304,11 @@ unsafe fn stream_transform(
         fp.is_null() || fwrite(part.as_ptr().cast(), 1, part.len(), fp) == part.len()
     };
     let mut scratch = Vec::new();
+    if scratch.try_reserve_exact(Restored::BLOCK).is_err() {
+        return false;
+    }
     let mut out = Restored::stream(&mut scratch, &mut send);
-    let ok = match (node.kind, streams.0.as_slice()) {
-        (TX_FLOAT_SHUF, [plane]) => restore_float(&node.meta, plane.bytes(), &mut out),
-        (TX_PE_X64, bufs) if bufs.len() == 6 => {
-            let inputs = core::array::from_fn(|i| bufs[i].bytes());
-            restore_executable(&node.meta, inputs, &mut out)
-        }
-        _ => return false,
-    };
-    ok.is_some() && out.flush().is_some() && remaining == 0
+    restore_streams(node, &streams.0, &mut out).is_some() && out.flush().is_some() && remaining == 0
 }
 
 #[cfg(windows)]
@@ -3406,7 +3401,7 @@ unsafe fn read_entry_with_data(
         )
     } else if preview.is_null()
         && entry.raw_size >= Restored::BLOCK as u64
-        && matches!(entry.root.kind, TX_FLOAT_SHUF | TX_PE_X64)
+        && can_stream(entry.root.kind)
         && entry.root.children.is_empty()
     {
         stream_transform(r, entry, &mut hash, file.fp)
@@ -4048,6 +4043,49 @@ unsafe fn unpack_blocks(r: *mut Reader, dir: *mut i8, count: *mut usize, workers
     true
 }
 
+// The hash worker has no input yet when a solid frame starts. Use that
+// time to fault in the unused pages between the first blocks and the
+// compressed input. Only this worker or the decoder can own that range.
+#[cfg(windows)]
+struct FramePages {
+    start: usize,
+    end: core::cell::UnsafeCell<usize>,
+    lock: core::cell::UnsafeCell<_RTL_SRWLOCK>,
+}
+
+#[cfg(windows)]
+impl FramePages {
+    fn new(slot: &KramBuf, bucket: &KramBucketRec) -> Self {
+        let raw = bucket.raw_size as usize;
+        let input = slot.cap - bucket.compressed_size as usize;
+        let start = (raw / 4).max(512 << 10);
+        Self {
+            start: if input >= start + (1 << 20) {
+                start
+            } else {
+                raw
+            },
+            end: core::cell::UnsafeCell::new(input),
+            lock: core::cell::UnsafeCell::new(_RTL_SRWLOCK {
+                Ptr: ptr::null_mut(),
+            }),
+        }
+    }
+
+    // The decoder can claim the pages first, including when no worker
+    // was started. Once it does, a late worker sees an empty range.
+    unsafe fn claim(&self, prepare: Option<*mut u8>) {
+        AcquireSRWLockExclusive(self.lock.get());
+        let end = self.end.get().replace(0);
+        if let Some(data) = prepare {
+            for i in (self.start..end).step_by(4096) {
+                data.add(i).write(0);
+            }
+        }
+        ReleaseSRWLockExclusive(self.lock.get());
+    }
+}
+
 // Only complete blocks are released to the hash workers. Keep the final
 // block private until Zstd has accepted the optional frame checksum.
 #[cfg(windows)]
@@ -4055,9 +4093,11 @@ unsafe fn decode_prefixes(
     slot: &KramBuf,
     bucket: &KramBucketRec,
     ctx: *mut c_void,
+    pages: &FramePages,
     mut publish: impl FnMut(usize),
 ) -> bool {
     let mut pos = slot.cap - bucket.compressed_size as usize;
+    let mut limit = pages.start;
     let mut written = 0;
     let mut announced = 0;
     // Batch ready notifications on larger frames so that the decoder
@@ -4074,8 +4114,13 @@ unsafe fn decode_prefixes(
         if n > slot.cap - pos {
             return false;
         }
-        // Even the decoder's scratch writes must stop before unread input.
-        let room = pos.min(bucket.raw_size as usize) - written;
+        // A Zstd block produces at most 128 KiB. Even its scratch
+        // writes must stay clear of both the worker and unread input.
+        if limit < bucket.raw_size as usize && limit - written < 128 << 10 {
+            pages.claim(None);
+            limit = bucket.raw_size as usize;
+        }
+        let room = pos.min(limit) - written;
         let bytes =
             ZSTD_decompressContinue(ctx, slot.data.add(written), room, slot.data.add(pos), n);
         if bytes > room {
@@ -4101,6 +4146,7 @@ unsafe fn verify_solid_frame(r: *mut Reader, count: *mut usize, workers: i32) ->
     struct Check<'a> {
         reader: *mut Reader,
         order: &'a [(u32, u32)],
+        pages: FramePages,
         ready: AtomicUsize,
         next: AtomicUsize,
         links: &'a [usize],
@@ -4108,12 +4154,15 @@ unsafe fn verify_solid_frame(r: *mut Reader, count: *mut usize, workers: i32) ->
     }
     unsafe extern "C" fn run(lane: usize, arg: *mut c_void) {
         let job = &*arg.cast::<Check>();
+        let slot = &*(*job.reader).cache;
+        let bucket = &(*job.reader).man.buckets.as_slice()[0];
+        if lane == 1 && job.pages.start < bucket.raw_size as usize {
+            job.pages.claim(Some(slot.data));
+        }
         if lane == 0 {
             let ctx = ZSTD_createDCtx();
-            let slot = &*(*job.reader).cache;
-            let bucket = &(*job.reader).man.buckets.as_slice()[0];
             let ok = !ctx.is_null()
-                && decode_prefixes(slot, bucket, ctx, |written| {
+                && decode_prefixes(slot, bucket, ctx, &job.pages, |written| {
                     job.ready.store(written, Release);
                     WakeByAddressAll(job.ready.as_ptr());
                 });
@@ -4264,6 +4313,7 @@ unsafe fn verify_solid_frame(r: *mut Reader, count: *mut usize, workers: i32) ->
     let job = Check {
         reader: r,
         order: &order,
+        pages: FramePages::new(&slot, b),
         ready: AtomicUsize::new(0),
         links,
         completed: AtomicUsize::new(0),
@@ -4989,6 +5039,15 @@ mod tests {
             bytes.extend_from_slice(&seed.to_le_bytes());
             bytes.extend_from_slice(&seed.to_le_bytes());
         }
+        // Leave several MiB of untouched output ahead of the input. End at
+        // an unaligned byte to exercise both the handoff and the last block.
+        let mut large = bytes.repeat(8);
+        large.push(0x73);
+        check_overlapping_frame(bytes, false);
+        check_overlapping_frame(large, true);
+    }
+
+    fn check_overlapping_frame(mut bytes: Vec<u8>, _expect_page_worker: bool) {
         unsafe {
             let mut packed = alloc::vec![0u8; ZSTD_compressBound(bytes.len())];
             for known_size in [true, false] {
@@ -5030,7 +5089,7 @@ mod tests {
                 };
                 #[cfg(windows)]
                 if known_size {
-                    for damaged in [false, true] {
+                    for (damaged, early) in [(false, false), (false, true), (true, true)] {
                         let mut slot = read_frame(&b, |dst, n| {
                             ptr::copy_nonoverlapping(packed.as_ptr(), dst, n);
                             if damaged {
@@ -5042,13 +5101,24 @@ mod tests {
                         let ctx = ZSTD_createDCtx();
                         assert!(!ctx.is_null());
                         let mut last = 0;
-                        let ok = decode_prefixes(&slot, &b, ctx, |end| {
+                        let pages = FramePages::new(&slot, &b);
+                        assert_eq!(pages.start < bytes.len(), _expect_page_worker);
+                        if early {
+                            pages.claim(Some(slot.data));
+                        }
+                        let ok = decode_prefixes(&slot, &b, ctx, &pages, |end| {
                             assert!(end > last && end < bytes.len());
                             assert_eq!(core::slice::from_raw_parts(slot.data, end), &bytes[..end]);
                             last = end;
                         });
                         assert!(last > 0);
                         assert_eq!(ok, !damaged);
+                        // An unscheduled worker must not overwrite the decoder's
+                        // output if it starts after the decoder claimed it.
+                        pages.claim(Some(slot.data));
+                        if ok {
+                            assert_eq!(core::slice::from_raw_parts(slot.data, bytes.len()), bytes);
+                        }
                         ZSTD_freeDCtx(ctx);
                         buf_free(&mut slot);
                     }

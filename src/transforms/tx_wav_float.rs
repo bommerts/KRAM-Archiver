@@ -395,7 +395,12 @@ pub(crate) unsafe fn tx_wav_forward(data: *mut u8, len: usize, out: *mut KramTxO
     true
 }
 
-fn restore_wave(header: &[u8], skeleton: &[u8], residuals: &[u8], out: &mut Vec<u8>) -> Option<()> {
+pub(crate) fn restore_wave(
+    header: &[u8],
+    skeleton: &[u8],
+    residuals: &[u8],
+    out: &mut Restored,
+) -> Option<()> {
     let mut h = Decoder::new(header);
     let channels = h.byte()? as usize;
     let offset = usize::try_from(h.varint()?).ok()?;
@@ -422,11 +427,12 @@ fn restore_wave(header: &[u8], skeleton: &[u8], residuals: &[u8], out: &mut Vec<
     let mut mid = [0; BLOCK];
     let mut diff = [0; BLOCK];
     let size = skeleton.len().checked_add(frames * channels * 2)?;
-    out.try_reserve_exact(size).ok()?;
-    out.extend_from_slice(&skeleton[..offset]);
+    out.reserve(size)?;
+    out.append(&skeleton[..offset])?;
     while frames != 0 {
         let n = frames.min(BLOCK);
         decode_block(&mut left, &mut mid[..n])?;
+        let out = out.block(n * channels * 2)?;
         if channels == 1 {
             for &v in &mid[..n] {
                 out.extend_from_slice(&i16::try_from(v).ok()?.to_le_bytes());
@@ -446,40 +452,36 @@ fn restore_wave(header: &[u8], skeleton: &[u8], residuals: &[u8], out: &mut Vec<
     if !left.finished() || !side.finished() {
         return None;
     }
-    out.extend_from_slice(&skeleton[offset..]);
-    Some(())
-}
-
-pub(crate) unsafe fn tx_wav_inverse(
-    meta: *mut u8,
-    mlen: usize,
-    streams: *mut KramBuf,
-    ns: usize,
-    out: *mut KramBuf,
-) -> bool {
-    if ns != 2 || mlen < 4 {
-        return false;
-    }
-    let header = core::slice::from_raw_parts(meta, mlen);
-    let mut result = (*out).take_vec();
-    let previous = result.len();
-    let ok = restore_wave(
-        header,
-        (*streams).bytes(),
-        (*streams.add(1)).bytes(),
-        &mut result,
-    )
-    .is_some();
-    if !ok {
-        result.truncate(previous);
-    }
-    out.write(KramBuf::from_vec(result));
-    ok
+    out.append(&skeleton[offset..])
 }
 
 #[cfg(test)]
 mod audio_tests {
     use super::*;
+
+    #[test]
+    fn pcm_streaming_keeps_both_channels_and_trailing_data() {
+        for channels in [1, 2] {
+            let frames = 3 * Restored::BLOCK / (channels * 2) + 19;
+            let pcm: Vec<u8> = (0..frames * channels)
+                .flat_map(|i| (i as i16).wrapping_mul(23).to_le_bytes())
+                .collect();
+            let mut coded = Vec::new();
+            encode_channel(&pcm, channels, 0, &mut coded).unwrap();
+            let split = coded.len();
+            if channels == 2 {
+                encode_channel(&pcm, channels, 1, &mut coded).unwrap();
+            }
+            let mut header = alloc::vec![channels as u8];
+            for n in [4, frames, split, coded.len() - split] {
+                header.put_size(n);
+            }
+            let expected = [b"head", pcm.as_slice(), b"tail"].concat();
+            check_streaming(&expected, |out| {
+                restore_wave(&header, b"headtail", &coded, out)
+            });
+        }
+    }
 
     #[test]
     fn pcm_block_boundaries_and_padding() {
@@ -502,12 +504,18 @@ mod audio_tests {
                     h.put_size(v);
                 }
                 let mut output = Vec::new();
-                restore_wave(&h, &[], &coded, &mut output).unwrap();
+                restore_wave(&h, &[], &coded, &mut Restored::buffer(&mut output)).unwrap();
                 assert_eq!(output, pcm);
-                assert!(restore_wave(&h, &[], &coded[1..], &mut Vec::new()).is_none());
+                assert!(
+                    restore_wave(&h, &[], &coded[1..], &mut Restored::buffer(&mut Vec::new()))
+                        .is_none()
+                );
                 if frames == 1 {
                     coded[split - 1] |= 1;
-                    assert!(restore_wave(&h, &[], &coded, &mut Vec::new()).is_none());
+                    assert!(
+                        restore_wave(&h, &[], &coded, &mut Restored::buffer(&mut Vec::new()))
+                            .is_none()
+                    );
                 }
             }
         }
@@ -785,26 +793,6 @@ pub(crate) fn restore_float(header: &[u8], input: &[u8], output: &mut Restored) 
     } else {
         Float64::restore(input, header[1], output)
     }
-}
-
-pub(crate) unsafe fn tx_float_inverse(
-    meta: *mut u8,
-    mlen: usize,
-    streams: *mut KramBuf,
-    ns: usize,
-    out: *mut KramBuf,
-) -> bool {
-    if ns != 1 || mlen < 4 {
-        return false;
-    }
-    let mut bytes = (*out).take_vec();
-    let ok = restore_float(
-        core::slice::from_raw_parts(meta, mlen),
-        (*streams).bytes(),
-        &mut Restored::buffer(&mut bytes),
-    );
-    out.write(KramBuf::from_vec(bytes));
-    ok.is_some()
 }
 
 #[cfg(test)]

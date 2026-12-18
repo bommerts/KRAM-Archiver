@@ -1001,34 +1001,46 @@ fn restore(values: &mut [i64], method: u8, base: Option<&Column>) -> Option<()> 
 }
 
 impl Column<'_> {
-    fn write(&self, row: usize, rows: usize, out: &mut Vec<u8>) -> Option<()> {
+    fn write(&self, row: usize, rows: usize, out: &mut Restored) -> Option<()> {
         match self {
-            Self::Constant(bytes) => out.extend_from_slice(bytes),
-            Self::Dictionary { words, ids } => out.extend_from_slice(words[ids[row] as usize]),
-            Self::Integer(format, values) => format.write(values[row], out),
-            Self::Timestamp(values) => write_timestamp(values[row], out)?,
-            Self::Ipv4(planes) => write_ipv4(planes, rows, row, out),
+            Self::Constant(bytes) => out.append(bytes)?,
+            Self::Dictionary { words, ids } => out.append(words[ids[row] as usize])?,
+            // Up to 24 numeric characters and an eight-byte suffix.
+            Self::Integer(format, values) => format.write(values[row], out.block(32)?),
+            Self::Timestamp(values) => write_timestamp(values[row], out.block(20)?)?,
+            Self::Ipv4(planes) => write_ipv4(planes, rows, row, out.block(15)?),
             Self::Hex {
                 bytes,
                 width,
                 alphabet,
             } => {
-                out.reserve(2 * width);
-                for &b in &bytes[row * width..(row + 1) * width] {
-                    out.push(alphabet[(b >> 4) as usize]);
-                    out.push(alphabet[(b & 15) as usize]);
+                for part in bytes[row * width..(row + 1) * width].chunks(Restored::BLOCK / 2) {
+                    let buf = out.block(2 * part.len())?;
+                    buf.reserve(2 * part.len());
+                    for &b in part {
+                        buf.push(alphabet[(b >> 4) as usize]);
+                        buf.push(alphabet[(b & 15) as usize]);
+                    }
                 }
             }
             Self::Raw { text, ends } => {
                 let start = if row == 0 { 0 } else { ends[row - 1] as usize };
-                out.extend_from_slice(&text[start..ends[row] as usize]);
+                out.append(&text[start..ends[row] as usize])?;
             }
         }
         Some(())
     }
 }
 
-fn expand_table(kind: i32, meta: &[u8], streams: [&[u8]; 5], out: &mut Vec<u8>) -> Option<()> {
+pub(crate) fn expand_table(
+    kind: i32,
+    meta: &[u8],
+    streams: [&[u8]; 5],
+    out: &mut Restored,
+) -> Option<()> {
+    if meta.is_empty() || meta.len() > u32::MAX as usize {
+        return None;
+    }
     let [skeleton, ids, numbers, binary, strings] = streams.map(Decoder::new);
     let mut sk = skeleton;
     let mut input = Sources {
@@ -1061,13 +1073,13 @@ fn expand_table(kind: i32, meta: &[u8], streams: [&[u8]; 5], out: &mut Vec<u8>) 
         let last = sk.field()?;
         for row in 0..rows {
             for (column, &(prefix, quoted)) in columns.iter().zip(&schema) {
-                out.extend_from_slice(prefix);
+                out.append(prefix)?;
                 column.write(row, rows, out)?;
                 if quoted {
-                    out.push(b'"');
+                    out.block(1)?.push(b'"');
                 }
             }
-            out.extend_from_slice(if row + 1 < rows { tail } else { last });
+            out.append(if row + 1 < rows { tail } else { last })?;
         }
     } else {
         let delimiter = if kind == TX_CSV_COL {
@@ -1077,41 +1089,22 @@ fn expand_table(kind: i32, meta: &[u8], streams: [&[u8]; 5], out: &mut Vec<u8>) 
         };
         let flags = sk.byte()?;
         if kind == TX_CSV_COL {
-            out.extend_from_slice(sk.field()?);
+            out.append(sk.field()?)?;
         }
         let newline: &[u8] = if flags & 1 != 0 { b"\r\n" } else { b"\n" };
         for row in 0..rows {
             for (col, column) in columns.iter().enumerate() {
                 if col != 0 {
-                    out.push(delimiter);
+                    out.block(1)?.push(delimiter);
                 }
                 column.write(row, rows, out)?;
             }
             if row + 1 < rows || flags & 2 != 0 {
-                out.extend_from_slice(newline);
+                out.append(newline)?;
             }
         }
     }
     Some(())
-}
-
-pub(crate) unsafe fn decode_table(
-    kind: i32,
-    meta: *const u8,
-    len: usize,
-    streams: *const KramBuf,
-    count: usize,
-    out: *mut KramBuf,
-) -> bool {
-    if count != 5 || len == 0 || len > u32::MAX as usize {
-        return false;
-    }
-    let header = core::slice::from_raw_parts(meta, len);
-    let sources = core::array::from_fn(|i| (*streams.add(i)).bytes());
-    let mut bytes = (*out).take_vec();
-    let ok = expand_table(kind, header, sources, &mut bytes).is_some();
-    out.write(KramBuf::from_vec(bytes));
-    ok
 }
 
 #[cfg(test)]
@@ -1134,11 +1127,60 @@ mod tests {
             &c.strings,
         ];
         let mut output = Vec::new();
-        expand_table(kind, &c.meta, streams, &mut output).unwrap();
+        expand_table(kind, &c.meta, streams, &mut Restored::buffer(&mut output)).unwrap();
         assert_eq!(data, output);
         for i in 0..c.meta.len() {
             output.clear();
-            assert!(expand_table(kind, &c.meta[..i], streams, &mut output).is_none());
+            assert!(expand_table(
+                kind,
+                &c.meta[..i],
+                streams,
+                &mut Restored::buffer(&mut output)
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn tables_stream_across_rows_and_oversized_fields() {
+        let mut csv = String::from("id,ip,hex,comment\r\n");
+        let mut json = String::new();
+        let mut log = String::new();
+        for i in 0..8192 {
+            let note = if i == 4095 {
+                "a".repeat(Restored::BLOCK + 1)
+            } else {
+                format!("row-{i}")
+            };
+            csv.push_str(&format!(
+                "{i},10.0.0.{},{:08x},{note}\r\n",
+                i % 256,
+                0xabc00000u32 + i
+            ));
+            json.push_str(&format!("{{\"id\":{i},\"text\":\"{note}\"}}\n"));
+            log.push_str(&format!("2024-03-01T00:00:{:02}Z {i} {note}\n", i % 60));
+        }
+        for (data, kind) in [
+            (csv, TX_CSV_COL),
+            (json, TX_JSON_COL),
+            (log, TX_LOG_TEMPLATE),
+        ] {
+            let bytes = data.trim_end().as_bytes();
+            let table = if kind == TX_JSON_COL {
+                Table::json(bytes)
+            } else {
+                Table::delimited(bytes, kind == TX_CSV_COL)
+            }
+            .unwrap();
+            let c = Columns::encode(&table).unwrap();
+            check_streaming(bytes, |out| {
+                expand_table(
+                    kind,
+                    &c.meta,
+                    [&table.skeleton, &c.ids, &c.numbers, &c.binary, &c.strings],
+                    out,
+                )
+            });
         }
     }
 

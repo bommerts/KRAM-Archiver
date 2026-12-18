@@ -46,6 +46,16 @@ impl<'a> Restored<'a> {
         Some(())
     }
 
+    // Flush before a bounded write would cross the end of the block.
+    #[inline]
+    pub(crate) fn block(&mut self, size: usize) -> Option<&mut alloc::vec::Vec<u8>> {
+        debug_assert!(size <= Self::BLOCK);
+        if self.sink.is_some() && self.bytes.len() + size > Self::BLOCK {
+            self.flush()?;
+        }
+        Some(self.bytes)
+    }
+
     // Send long unmodified spans directly from the pinned decode buffer.
     #[inline]
     pub(crate) fn append(&mut self, part: &[u8]) -> Option<()> {
@@ -57,6 +67,72 @@ impl<'a> Restored<'a> {
         }
         self.bytes.extend_from_slice(part);
         Some(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_streaming(expected: &[u8], decode: impl Fn(&mut Restored) -> Option<()>) {
+    let mut scratch = alloc::vec::Vec::with_capacity(Restored::BLOCK);
+    let mut remaining = expected;
+    let mut calls = 0;
+    let mut write = |part: &[u8]| {
+        calls += 1;
+        remaining = remaining.strip_prefix(part).unwrap();
+        true
+    };
+    let mut out = Restored::stream(&mut scratch, &mut write);
+    decode(&mut out).unwrap();
+    out.flush().unwrap();
+    assert!(remaining.is_empty() && calls > 1);
+    assert_eq!(scratch.capacity(), Restored::BLOCK);
+
+    for fail_at in [1, 2] {
+        scratch.clear();
+        let mut writes = 0;
+        let mut reject = |_: &[u8]| {
+            writes += 1;
+            writes != fail_at
+        };
+        let mut out = Restored::stream(&mut scratch, &mut reject);
+        assert!(decode(&mut out).and_then(|()| out.flush()).is_none());
+        assert_eq!(writes, fail_at);
+    }
+}
+
+pub(crate) fn can_stream(kind: i32) -> bool {
+    matches!(
+        kind,
+        TX_JSON_COL
+            | TX_CSV_COL
+            | TX_LOG_TEMPLATE
+            | TX_XML_SPLIT
+            | TX_WAV_PCM
+            | TX_FLOAT_SHUF
+            | TX_PE_X64
+    )
+}
+
+// Root files can feed the hash and output file in blocks. Use the very
+// same decoder for nested files, previews and retained copies.
+pub(crate) unsafe fn restore_streams(
+    node: &KramTxNode,
+    inputs: &[KramBuf],
+    out: &mut Restored,
+) -> Option<()> {
+    let meta = &node.meta;
+    match (node.kind, inputs) {
+        (TX_JSON_COL | TX_CSV_COL | TX_LOG_TEMPLATE, [a, b, c, d, e]) => {
+            expand_table(node.kind, meta, [a, b, c, d, e].map(|s| s.bytes()), out)
+        }
+        (TX_XML_SPLIT, [a, b, c, d]) => restore_markup(meta, [a, b, c, d].map(|s| s.bytes()), out),
+        (TX_WAV_PCM, [skeleton, samples]) => {
+            restore_wave(meta, skeleton.bytes(), samples.bytes(), out)
+        }
+        (TX_FLOAT_SHUF, [plane]) => restore_float(meta, plane.bytes(), out),
+        (TX_PE_X64, bufs) if bufs.len() == 6 => {
+            restore_executable(meta, core::array::from_fn(|i| bufs[i].bytes()), out)
+        }
+        _ => None,
     }
 }
 
@@ -122,6 +198,16 @@ pub(crate) unsafe fn tx_inverse(
     out: &mut KramBuf,
 ) -> bool {
     let kind = node.kind;
+    if can_stream(kind) {
+        let mut bytes = (*out).take_vec();
+        let previous = bytes.len();
+        let ok = restore_streams(node, streams, &mut Restored::buffer(&mut bytes)).is_some();
+        if !ok {
+            bytes.truncate(previous);
+        }
+        *out = KramBuf::from_vec(bytes);
+        return ok;
+    }
     let (meta, len) = (node.meta.as_ptr().cast_mut(), node.meta.len());
     let (streams, count) = (streams.as_mut_ptr(), streams.len());
     let (children, child_count) = (children.as_mut_ptr(), children.len());
@@ -136,13 +222,6 @@ pub(crate) unsafe fn tx_inverse(
         TX_PNG_PIXELS => tx_png_inverse(meta, len, streams, count, out),
         TX_JPEG_DCT => tx_jpeg_inverse(meta, len, streams, count, out),
         TX_BMP_PIXELS => tx_bmp_inverse(meta, len, streams, count, out),
-        TX_WAV_PCM => tx_wav_inverse(meta, len, streams, count, out),
-        TX_FLOAT_SHUF => tx_float_inverse(meta, len, streams, count, out),
-        TX_JSON_COL | TX_CSV_COL | TX_LOG_TEMPLATE => {
-            decode_table(kind, meta, len, streams, count, out)
-        }
-        TX_XML_SPLIT => tx_xml_inverse(meta, len, streams, count, out),
-        TX_PE_X64 => tx_pe_x64_inverse(meta, len, streams, count, out),
         _ => false,
     }
 }

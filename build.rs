@@ -38,6 +38,51 @@ fn sources(dir: &str) -> Vec<PathBuf> {
     files
 }
 
+// Embed the kernel source without comments or indentation. The native C
+// preprocessor understands quoted PTX strings, and NVRTC still compiles
+// the resulting source on the user's GPU at run time.
+fn kernels(out: &Path) {
+    let input = "src/neural/kernels.cu";
+    println!("cargo:rerun-if-changed={input}");
+    // Target-dependent directives must be evaluated by NVRTC, never by
+    // the host compiler. Only the existing unroll hints are portable.
+    let original = fs::read_to_string(input).expect("read CUDA kernels");
+    let directives = original
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('#'));
+    let output = out.join("kernels.cu");
+    if directives.clone().any(|line| line != "#pragma unroll") {
+        fs::write(output, original).expect("write embedded CUDA kernels");
+        return;
+    }
+    let cc = build().get_compiler();
+    let mut command = cc.to_command();
+    if cc.is_like_msvc() {
+        command.args(["/nologo", "/EP", "/TC"]);
+    } else {
+        command.args(["-E", "-P", "-x", "c"]);
+    }
+    let result = command
+        .arg(input)
+        .output()
+        .expect("preprocess CUDA kernels");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let source = String::from_utf8(result.stdout).expect("CUDA kernel source");
+    let compact = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(directives.eq(compact.lines().filter(|line| line.starts_with('#'))));
+    fs::write(output, compact).expect("write embedded CUDA kernels");
+}
+
 fn blake3(windows: bool) {
     let mut b = build();
     b.files(["vendor/blake3/blake3.c", "vendor/blake3/blake3_dispatch.c"]);
@@ -274,6 +319,7 @@ fn main() {
         win || target == "x86_64-unknown-linux-gnu",
         "Kram requires Windows x64 MSVC or x86-64 Linux with glibc"
     );
+    kernels(&out);
     blake3(win);
     println!("cargo:rustc-link-search=native={}", out.display());
     let mut hashes = vec!["blake3"];

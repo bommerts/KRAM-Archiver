@@ -293,6 +293,7 @@ fn encode(bytes: &[u8]) -> (Vec<u8>, [Vec<u8>; 6]) {
     (meta, out.streams)
 }
 
+#[cfg(test)]
 fn decode(meta: &[u8], streams: [&[u8]; 6], output: &mut Vec<u8>) -> Option<()> {
     restore_executable(meta, streams, &mut Restored::buffer(output))
 }
@@ -386,23 +387,6 @@ pub(crate) unsafe fn tx_pe_x64_forward(data: *const u8, len: usize, out: *mut Kr
         (*out).push(class, stream);
     }
     true
-}
-
-pub(crate) unsafe fn tx_pe_x64_inverse(
-    meta: *const u8,
-    len: usize,
-    streams: *const KramBuf,
-    count: usize,
-    out: *mut KramBuf,
-) -> bool {
-    if count != CLASSES.len() || len < 2 {
-        return false;
-    }
-    let inputs = core::array::from_fn(|i| (*streams.add(i)).bytes());
-    let mut result = (*out).take_vec();
-    let ok = decode(core::slice::from_raw_parts(meta, len), inputs, &mut result);
-    *out = KramBuf::from_vec(result);
-    ok.is_some()
 }
 
 #[cfg(test)]

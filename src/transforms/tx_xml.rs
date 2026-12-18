@@ -291,10 +291,9 @@ struct Reader<'a> {
 }
 impl Reader<'_> {
     #[inline]
-    fn append(&mut self, out: &mut Vec<u8>) -> Option<()> {
+    fn append(&mut self, out: &mut Restored) -> Option<()> {
         let len = usize::try_from(self.lengths.varint()?).ok()?;
-        out.extend_from_slice(self.values.read(len)?);
-        Some(())
+        out.append(self.values.read(len)?)
     }
 }
 
@@ -306,7 +305,7 @@ struct Template<'a> {
     slots: Option<core::ops::Range<usize>>,
 }
 
-fn restore_markup(header: &[u8], streams: [&[u8]; 4], out: &mut Vec<u8>) -> Option<()> {
+pub(crate) fn restore_markup(header: &[u8], streams: [&[u8]; 4], out: &mut Restored) -> Option<()> {
     let mut meta = Decoder::new(header);
     let count = usize::try_from(meta.varint()?).ok()?;
     if !(1..=4096).contains(&count) {
@@ -371,7 +370,7 @@ fn restore_markup(header: &[u8], streams: [&[u8]; 4], out: &mut Vec<u8>) -> Opti
         if let Some(range) = &tag.slots {
             for (slot, &offset) in offsets[range.clone()].iter().enumerate() {
                 let i = usize::from(offset);
-                out.extend_from_slice(&tag.bytes[start..i]);
+                out.append(&tag.bytes[start..i])?;
                 readers.get_mut(tag.groups.column(slot))?.append(out)?;
                 start = i + 1;
             }
@@ -383,36 +382,18 @@ fn restore_markup(header: &[u8], streams: [&[u8]; 4], out: &mut Vec<u8>) -> Opti
                 .filter_map(|(i, &b)| (b == 0).then_some(i))
                 .enumerate()
             {
-                out.extend_from_slice(&tag.bytes[start..i]);
+                out.append(&tag.bytes[start..i])?;
                 readers.get_mut(tag.groups.column(slot))?.append(out)?;
                 start = i + 1;
             }
         }
-        out.extend_from_slice(&tag.bytes[start..]);
+        out.append(&tag.bytes[start..])?;
         active = tag.groups.text;
     }
     readers
         .iter()
         .all(|r| r.lengths.remaining() == 0 && r.values.remaining() == 0)
         .then_some(())
-}
-
-pub(crate) unsafe fn tx_xml_inverse(
-    meta: *mut u8,
-    mlen: usize,
-    streams: *mut KramBuf,
-    ns: usize,
-    out: *mut KramBuf,
-) -> bool {
-    if ns != 4 || mlen == 0 {
-        return false;
-    }
-    let header = core::slice::from_raw_parts(meta, mlen);
-    let fields = core::array::from_fn(|i| (*streams.add(i)).bytes());
-    let mut bytes = (*out).take_vec();
-    let ok = restore_markup(header, fields, &mut bytes).is_some();
-    out.write(KramBuf::from_vec(bytes));
-    ok
 }
 
 #[cfg(test)]
@@ -424,9 +405,24 @@ mod tests {
         restore_markup(
             &markup.header,
             markup.streams.each_ref().map(|s| s.as_slice()),
-            &mut bytes,
+            &mut Restored::buffer(&mut bytes),
         )?;
         Some(bytes)
+    }
+
+    #[test]
+    fn stream_markup_with_large_text_and_repeated_slots() {
+        let mut bytes = b"<x id='34'>content</x>".repeat(16384);
+        bytes.extend(core::iter::repeat_n(b'x', Restored::BLOCK + 13));
+        bytes.extend_from_slice(b"<end/>");
+        let markup = split_markup(&bytes).unwrap();
+        check_streaming(&bytes, |out| {
+            restore_markup(
+                &markup.header,
+                markup.streams.each_ref().map(Vec::as_slice),
+                out,
+            )
+        });
     }
 
     #[test]

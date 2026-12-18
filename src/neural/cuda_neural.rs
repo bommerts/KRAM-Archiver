@@ -230,9 +230,9 @@ pub(crate) struct WeightPart {
     pub(crate) tensor: *mut StTensor,
     pub(crate) count: usize,
 }
-// Embedded CUDA C Kernels (Compiled via NVRTC at first startup, zero SDK needed!)
-static mut k_cuda_kernels_src: *mut i8 =
-    concat!(include_str!("kernels.cu"), "\0").as_ptr() as *mut i8;
+// NVRTC compiles these kernels only when the GPU is first used.
+const CUDA_KERNELS: *mut i8 =
+    concat!(include_str!(concat!(env!("OUT_DIR"), "/kernels.cu")), "\0").as_ptr() as *mut i8;
 static mut g_cu: CudaApi = unsafe { core::mem::zeroed() };
 static mut g_mod: GpuModel = unsafe { core::mem::zeroed() };
 #[cfg(windows)]
@@ -459,7 +459,7 @@ unsafe fn cuda_init_once() -> bool {
     let mut prog = ptr::null_mut();
     if (g_cu.nvrtcCreateProgram).unwrap()(
         &mut prog,
-        k_cuda_kernels_src,
+        CUDA_KERNELS,
         cstr!("kram_kernels.cu"),
         0,
         ptr::null_mut(),

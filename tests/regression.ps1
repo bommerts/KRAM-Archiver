@@ -342,7 +342,7 @@ try {
 
     # Exercise shared dictionary IDs, signed values, byte planes, varying
     # strings, empty cells, CRLF and an unterminated final row.
-    $rows = foreach ($i in 1..2048) {
+    $rows = foreach ($i in 1..8192) {
         $ip = "10.0.$($i -shr 8).$($i % 256)"
         $hex = $i.ToString('X8')
         "$($i % 13),$($i - 1500),$i.25ms,$ip,$hex,word-$i,,fixed"
@@ -353,6 +353,7 @@ try {
     if ((Invoke-KramTest @('info', "$root/rows.krm")) -notmatch 'ColumnNumeric') {
         throw 'Expected column compression'
     }
+    Invoke-KramTest @('verify', "$root/rows.krm")
     Invoke-KramTest @('unpack', "$root/rows.krm", "$root/rows")
     Assert-SameFile "$root/rows.csv" "$root/rows/rows.csv"
 
@@ -372,7 +373,7 @@ try {
     $bytes = [byte[]]::new($values.Length * 8)
     [Buffer]::BlockCopy($values, 0, $bytes, 0, $bytes.Length)
     [IO.File]::WriteAllBytes("$parts/wave.f64", $bytes)
-    $pcm = [int16[]]::new(8217)
+    $pcm = [int16[]]::new(131097)
     for ($i = 0; $i -lt $pcm.Length; $i++) { $pcm[$i] = 32000 * $values[$i] }
     $wav = [byte[]]::new(44 + $pcm.Length * 2)
     [Convert]::FromHexString('524946460000000057415645666D7420100000000100010080BB000000770100020010006461746100000000').CopyTo($wav, 0)
