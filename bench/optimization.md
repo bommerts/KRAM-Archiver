@@ -35,9 +35,13 @@ On Kram source and codec files, throughput rose 59.1% and peak RAM fell 54.8%. T
 | KramEngine.dll | 0 | 913,408 | New shared library |
 | Total | 2,999,808 | 1,490,432 | 50.3% |
 
-Keep KramEngine.dll beside both programs. The total includes one copy of the shared codecs and the Explorer extension. The unchanged optional NVIDIA runtime and model are excluded from both builds. The larger standalone build is still available.
+These timings and the 50.3% size reduction are for the default shared-engine build. Keep KramEngine.dll beside both programs in that build. The total includes one copy of the shared codecs and the Explorer extension. The unchanged optional NVIDIA runtime and model are excluded from both builds.
 
 If you only use one program, the desktop app plus its engine takes 1,410,048 bytes (14.0% smaller), and the CLI plus its engine takes 957,440 bytes (27.7% smaller).
+
+## Standalone alternative
+
+With `.\build.ps1 -Standalone`, the desktop app runs from one 1,370,112-byte EXE (16.4% smaller than the original). The optional standalone CLI is 1,128,960 bytes (14.8% smaller). Keeping both programs and the Explorer extension takes 2,535,424 bytes (15.5% smaller), since each EXE contains its own codecs.
 
 ## Desktop
 

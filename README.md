@@ -70,7 +70,7 @@ pwsh -NoProfile -File .\build.ps1
 
 The Windows source build puts `kramgui.exe`, `kram.exe`, `KramEngine.dll` and `KramShellExt.dll` in the project root. Keep the engine DLL beside both programs. They share one copy of the codecs and use the Universal C Runtime included with Windows. Explorer can load the shell extension independently. No separate Visual C++ redistributable is required.
 
-For single-file programs without the shared engine, use `cargo build -p kram --release --locked --bins --features standalone`. These larger builds go to Cargo's build directory and leave the root copies alone.
+For a **single-file desktop app**, run `.\build.ps1 -Standalone` and copy only `kramgui.exe` from the project root. The script also builds an optional standalone `kram.exe` for command-line use. Both programs include their own codecs and run without either Kram DLL. Explorer menus still use the separate shell extension, and NeuralGPU still needs the optional NVIDIA libraries and model. Run `.\build.ps1` again to switch the root programs back to the smaller shared-engine build.
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
