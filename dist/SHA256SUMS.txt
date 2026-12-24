@@ -1,2 +1,2 @@
-a1c020eaac3be71947da3fe12c61faafb1ca6f0a0a7e7fbdc71b0c25bb547fdc  KRAM-Setup-1.3.2-x64.exe
-f5ee55a71aafe8eb32cf2a38b0731f1eb63f540603cfae2547d11d796306d72a  kram_1.3.2_amd64.deb
+7f2b8ad7fc46227b193bac9cf6dd8e3e60d8719888b67c2a85e33135dce9d466  KRAM-Setup-1.3.3-x64.exe
+594e0ba2acc9470be292a22020fd686adfb78548a6ecffa3f871a822e9ffbe1d  kram_1.3.3_amd64.deb
