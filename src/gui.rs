@@ -1,5 +1,7 @@
 #[path = "gui/gui_internal.rs"]
 mod gui_internal;
+#[path = "gui/update_manifest.rs"]
+mod update_manifest;
 use gui_internal::*;
 #[path = "gui/gui_theme.rs"]
 mod gui_theme;

@@ -9,6 +9,7 @@ Cargo.lock text eol=lf
 *.bat text eol=crlf
 resources/*.rc text eol=lf
 resources/*.manifest text eol=lf
+resources/update-public-key.bin binary
 shell_pkg/*.xml text eol=lf
 packaging/windows/*.iss text eol=lf
 *.sh text eol=lf

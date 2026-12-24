@@ -11,7 +11,10 @@ include!("engine.rs");
 mod bench;
 #[cfg(any(not(windows), test, feature = "standalone"))]
 use bench::*;
-#[cfg(all(windows, not(test), feature = "standalone"))]
+#[cfg(all(windows, feature = "standalone"))]
 include!("gui.rs");
 #[cfg(not(test))]
 mod cli;
+#[cfg(all(windows, test, not(feature = "standalone")))]
+#[path = "gui/update_manifest.rs"]
+mod update_manifest;

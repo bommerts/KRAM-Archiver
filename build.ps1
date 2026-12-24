@@ -2,10 +2,12 @@
 [CmdletBinding(DefaultParameterSetName = 'Portable')]
 param(
     [Parameter(ParameterSetName = 'Shared')] [switch] $Installer,
+    [Parameter(ParameterSetName = 'Shared')] [switch] $SignUpdate,
     [Parameter(ParameterSetName = 'Shared')] [switch] $Shared,
     [Parameter(ParameterSetName = 'Portable')] [switch] $Standalone
 )
 $ErrorActionPreference = 'Stop'
+if ($SignUpdate -and !$Installer) { throw '-SignUpdate requires -Installer.' }
 Push-Location -LiteralPath $PSScriptRoot
 try {
     $target = Join-Path $PSScriptRoot 'target'
@@ -79,6 +81,10 @@ try {
         if ($setup.VersionInfo.ProductVersion.Trim() -ne $version -or
             $setup.VersionInfo.FileVersionRaw -ne [version]"$version.0") { throw 'Incorrect setup version.' }
         $setup | Select-Object FullName, Length
+        if ($SignUpdate) {
+            & .\packaging\windows\update-manifest.ps1 -Sign
+            & .\packaging\windows\update-manifest.ps1 -Verify -ExpectedVersion $version
+        }
     }
 } finally {
     Pop-Location

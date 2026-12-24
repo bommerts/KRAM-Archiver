@@ -1,3 +1,10 @@
+kram-archiver (1.3.2) unstable; urgency=medium
+
+  * Add signed update manifests and verified downloads for Windows.
+  * Keep the Debian command line and KRAM v3 archive format compatible.
+
+ -- KRAM Contributors <noreply@github.com>  Thu, 24 Dec 2026 15:32:24 -0500
+
 kram-archiver (1.3.1) unstable; urgency=medium
 
   * Speed up Balanced compression and reduce peak memory use on mixed files.

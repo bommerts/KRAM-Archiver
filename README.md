@@ -1,23 +1,24 @@
-# KRAM Archiver 1.3.1
+# KRAM Archiver 1.3.2
 
-KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.3.1 speeds up Balanced compression and reduces its peak memory use on mixed files. Some archives may be larger. See the [Windows test results](https://github.com/bommerts/KRAM-Archiver/blob/v1.3.1/bench/optimization.md) for measurements and tradeoffs. You can open existing KRAM v3 archives without converting them.
+KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.3.2 adds signed update manifests for Windows. KRAM verifies each download and asks before installing and restarting. You can open existing KRAM v3 archives without converting them.
 
 ## Downloads
 
 | Platform | Release file |
 | --- | --- |
-| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.3.1-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.1/KRAM-Setup-1.3.1-x64.exe) |
-| Debian or Ubuntu, amd64 | [kram_1.3.1_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.1/kram_1.3.1_amd64.deb) |
-| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.1/SHA256SUMS.txt) |
+| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.3.2-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.2/KRAM-Setup-1.3.2-x64.exe) |
+| Debian or Ubuntu, amd64 | [kram_1.3.2_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.2/kram_1.3.2_amd64.deb) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.2/SHA256SUMS.txt) |
+| Signed Windows update manifest | [KRAM-Update-x64.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.2/KRAM-Update-x64.txt) |
 
 **Windows** users can run the installer over the previous release. It keeps the same installation folder, Explorer integration and settings. Launch **KRAM Archiver** from Start or run `kramgui.exe`. Use `kram.exe` in a terminal. The installer offers Explorer commands, file associations, a PATH entry and a desktop shortcut.
 
-This release is unsigned. To upgrade from an unsigned version, download the installer from [GitHub Releases](https://github.com/bommerts/KRAM-Archiver/releases/latest) and run it manually. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.3.1-x64.exe` with the published SHA-256 checksum.
+If you have 1.3.1 or earlier, download and run this installer manually once. The update manifest is signed. The installer itself has no Windows publisher signature. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.3.2-x64.exe` with the published SHA-256 checksum.
 
 **Debian and Ubuntu** users can install the command line with the package manager.
 
 ```sh
-sudo apt install ./kram_1.3.1_amd64.deb
+sudo apt install ./kram_1.3.2_amd64.deb
 kram --version
 ```
 
@@ -25,7 +26,11 @@ kram --version
 
 ![KRAM desktop with the archive list, file details and preview](docs/screenshot.png)
 
-Open Settings with `Ctrl+,` to change the theme, default archive extension, update checks and Explorer options. Preferences are stored under `HKCU\Software\KRAM`. The app checks for updates by default and respects your existing preference. Use **Help > Check for Updates** for a manual check. On unsigned builds the **View release** button opens GitHub. Automatic installation requires trusted signatures from the same publisher on both the app and the installer.
+Open Settings with `Ctrl+,` to change the theme, default archive extension, update checks and Explorer options. Preferences are stored under `HKCU\Software\KRAM`. Use **Help > Check for Updates** to check manually even when automatic updates are off.
+
+With **Automatic updates** on, KRAM checks at startup, downloads a verified new installer and asks before installing and restarting. You can defer the update or dismiss it. The installer updates the installed desktop app. It leaves any standalone copy in place. Versions through 1.3.1 require a manual upgrade to 1.3.2 or later.
+
+KRAM checks the release manifest against its built-in public key, then checks the x64 installer's name, version, length and SHA-256 hash. It checks the file again when you choose **Install Now**. A missing manifest leaves only **View release**. Verification failures block installation. If KRAM itself has a trusted Windows publisher signature, the installer must also match that publisher. A signed manifest does not remove Windows' unknown publisher warning.
 
 ## Archive files
 
@@ -78,7 +83,11 @@ Use `.\build.ps1 -Shared` to build the installer's split layout in the project r
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
-To produce `dist/KRAM-Setup-1.3.1-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+To produce `dist/KRAM-Setup-1.3.2-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+
+For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt` before tagging the release. The tag workflow verifies the manifest and installer before publishing all four files.
+
+The signing script uses the non-exportable Windows user key `KRAM.Archiver.Release.v1` (ECDSA P-256). Only its public key belongs in `resources/update-public-key.bin`. Keep the signing profile available. Losing the key requires a manual upgrade to a build that trusts a replacement. The `-InitializeKey` option is for initial provisioning only.
 
 The target directory is Cargo's build cache. The script does not register Explorer commands, install a package or change your default archive handler. The shell package assets are in shell_pkg.
 
@@ -87,7 +96,7 @@ The target directory is Cargo's build cache. The script does not register Explor
 The comparison examples assume a separate folder containing the baseline programs and a sample corpus. You can substitute your own paths. The regular tests exercise all four formats, damaged input, Unicode names, duplicate files, parallel work, conversion and refusal to replace existing files. The optional large test writes a file over 4 GiB. Allow at least 12 GiB free. The GPU test checks for actual neural output and exact recovery, including the error shown without the model.
 
 ```powershell
-cargo test --release --locked --bin kram
+cargo test --release --locked --bin kram --features standalone
 pwsh -NoProfile -File .\tests\regression.ps1
 pwsh -NoProfile -File .\tests\regression.ps1 -Large -Neural
 .\tests\compare.ps1 -Baseline '..\baseline\kram.exe' -InputPath '..\baseline\bench\corpus' -Mode balanced -Runs 6
@@ -153,7 +162,7 @@ make test
 make deb
 ```
 
-The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.3.1_amd64.deb`.
+The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.3.2_amd64.deb`.
 
 ## Source layout
 

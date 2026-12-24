@@ -138,7 +138,8 @@ pub(crate) struct MainState {
     selection_pending: bool,
     pub(crate) upd_state: i32,
     pub(crate) upd_version: [u16; 64],
-    pub(crate) pending_upd_installer: [u16; 520],
+    pub(crate) pending_upd_installer: PendingInstaller,
+    upd_automatic: bool,
     pub(crate) upd_prompt_pending: bool,
     pub(crate) upd_prompt_shown: bool,
     pub(crate) rc_upd_banner: tagRECT,
@@ -168,7 +169,8 @@ pub(crate) struct MainShellEv {
 #[derive(Clone, Copy)]
 pub(crate) struct StartupUpdReady {
     pub(crate) version: [u16; 64],
-    pub(crate) installer_path: [u16; 520],
+    automatic: bool,
+    installer: PendingInstaller,
 }
 
 #[repr(C)]
@@ -177,7 +179,7 @@ pub(crate) struct ManualUpdEv {
     pub(crate) ready: bool,
     pub(crate) icon: u32,
     pub(crate) version: [u16; 64],
-    pub(crate) installer_path: [u16; 520],
+    pub(crate) installer: PendingInstaller,
     pub(crate) msg: [u16; 320],
 }
 
@@ -259,22 +261,31 @@ unsafe extern "C" fn main_shell_worker(arg: *mut c_void) -> u32 {
     0u32
 }
 
+// Switching off cancels this session's startup check even if the setting
+// is turned back on while the worker is still downloading.
+static STARTUP_CANCELLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn startup_update_allowed() -> bool {
+    auto_update_enabled() && !STARTUP_CANCELLED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 unsafe extern "C" fn startup_update_worker(arg: *mut c_void) -> u32 {
     let main_hwnd: *mut HWND__ = arg.cast::<HWND__>();
     // Brief delay so initial window paint & folder scan stay instant
     Sleep(1200u32);
-    if IsWindow(main_hwnd) == 0 || !auto_update_enabled() {
+    if IsWindow(main_hwnd) == 0 || !startup_update_allowed() {
         return 0u32;
     }
     let mut info: GuiUpdateInfo = unsafe { core::mem::zeroed() };
-    if !gui_updater_check(&raw mut info) || !info.update_available || !info.has_installer_asset {
+    if !gui_updater_check(&raw mut info) || !info.update_available || !startup_update_allowed() {
         return 0u32;
     }
-    // Keep the notification usable on builds without a trusted signing identity.
-    let can_install = gui_updates_can_install();
+    let can_install = gui_updates_can_install(&info);
     let found: *mut StartupUpdReady =
         calloc(1usize, size_of::<StartupUpdReady>()).cast::<StartupUpdReady>();
     if !found.is_null() {
+        (*found).automatic = true;
         gui_a2w(
             &raw mut info.latest_version as *mut i8,
             &raw mut (*found).version as *mut u16,
@@ -292,42 +303,38 @@ unsafe extern "C" fn startup_update_worker(arg: *mut c_void) -> u32 {
             return 0u32;
         }
     }
-    if !can_install {
+    if !can_install || !startup_update_allowed() || IsWindow(main_hwnd) == 0 {
         return 0;
     }
-    let mut inst_path: [u16; 520] = [0; 520];
-    let mut err: [i8; 256] = [0; 256];
+    let ev = calloc(1, size_of::<StartupUpdReady>()).cast::<StartupUpdReady>();
+    if ev.is_null() {
+        PostMessageW(main_hwnd, WM_KRAM_UPDATE_FOUND, 0, 0);
+        return 0;
+    }
+    let mut err = [0i8; 256];
     if !gui_updater_download(
         &raw mut info,
-        inst_path.as_mut_ptr(),
-        (MAX_PATH * 2) as usize,
+        &mut (*ev).installer,
         err.as_mut_ptr(),
-        size_of::<[i8; 256]>(),
-    ) {
-        if IsWindow(main_hwnd) != 0 {
-            PostMessageW(main_hwnd, WM_KRAM_UPDATE_FOUND, 0usize, 0isize);
+        err.len(),
+    ) || !startup_update_allowed()
+        || IsWindow(main_hwnd) == 0
+    {
+        (*ev).installer.discard();
+        free(ev.cast());
+        if startup_update_allowed() && IsWindow(main_hwnd) != 0 {
+            PostMessageW(main_hwnd, WM_KRAM_UPDATE_FOUND, 0, 0);
         }
-        return 0u32;
-    }
-    let ev: *mut StartupUpdReady =
-        calloc(1usize, size_of::<StartupUpdReady>()).cast::<StartupUpdReady>();
-    if ev.is_null() {
-        return 0u32;
+        return 0;
     }
     gui_a2w(
         &raw mut info.latest_version as *mut i8,
         &raw mut (*ev).version as *mut u16,
         64,
     );
-    wcsncpy(
-        &raw mut (*ev).installer_path as *mut u16,
-        inst_path.as_mut_ptr(),
-        (MAX_PATH * 2 - 1) as usize,
-    );
-    if IsWindow(main_hwnd) == 0
-        || PostMessageW(main_hwnd, WM_KRAM_AUTO_UPDATE_READY, 0usize, ev as isize) == 0
-    {
-        free(ev.cast::<c_void>());
+    if PostMessageW(main_hwnd, WM_KRAM_AUTO_UPDATE_READY, 0, ev as isize) == 0 {
+        (*ev).installer.discard();
+        free(ev.cast());
     }
     0u32
 }
@@ -337,11 +344,12 @@ unsafe fn post_manual_upd_done(
     ready: bool,
     icon: u32,
     version: *mut u16,
-    inst_path: *mut u16,
+    installer: PendingInstaller,
     msg: *mut u16,
 ) {
     let ev: *mut ManualUpdEv = calloc(1usize, size_of::<ManualUpdEv>()).cast::<ManualUpdEv>();
     if ev.is_null() {
+        installer.discard();
         return;
     }
     (*ev).ready = ready;
@@ -349,19 +357,14 @@ unsafe fn post_manual_upd_done(
     if !version.is_null() {
         wcsncpy(&raw mut (*ev).version as *mut u16, version, 63usize);
     }
-    if !inst_path.is_null() {
-        wcsncpy(
-            &raw mut (*ev).installer_path as *mut u16,
-            inst_path,
-            (MAX_PATH * 2 - 1) as usize,
-        );
-    }
+    (*ev).installer = installer;
     if !msg.is_null() {
         wcsncpy(&raw mut (*ev).msg as *mut u16, msg, 319usize);
     }
     if IsWindow(main_hwnd) == 0
         || PostMessageW(main_hwnd, WM_KRAM_MANUAL_UPD_DONE, 0usize, ev as isize) == 0
     {
+        installer.discard();
         free(ev.cast::<c_void>());
     }
 }
@@ -392,7 +395,7 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
             false,
             48u32,
             ptr::null_mut::<u16>(),
-            ptr::null_mut::<u16>(),
+            PendingInstaller::EMPTY,
             msg.as_mut_ptr(),
         );
         return 0u32;
@@ -412,7 +415,7 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
             false,
             64u32,
             ptr::null_mut::<u16>(),
-            ptr::null_mut::<u16>(),
+            PendingInstaller::EMPTY,
             msg.as_mut_ptr(),
         );
         return 0u32;
@@ -423,31 +426,13 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
         wlat.as_mut_ptr(),
         64,
     );
-    if !info.has_installer_asset {
-        let mut msg: [u16; 320] = [0; 320];
-        let _ = swprintf!(
-            &raw mut msg as *mut u16,
-            320usize,
-            wide!("KRAM v%s is available on GitHub, but no Windows installer asset was attached."),
-            &raw mut wlat as *mut u16
-        );
-        post_manual_upd_done(
-            main_hwnd,
-            false,
-            48u32,
-            wlat.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
-            msg.as_mut_ptr(),
-        );
-        return 0u32;
-    }
-    if !gui_updates_can_install() {
+    if !gui_updates_can_install(&info) {
         post_manual_upd_done(
             main_hwnd,
             true,
             64,
             wlat.as_mut_ptr(),
-            ptr::null_mut(),
+            PendingInstaller::EMPTY,
             ptr::null_mut(),
         );
         return 0;
@@ -468,15 +453,15 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
             return 0u32;
         }
     }
-    let mut inst_path: [u16; 520] = [0; 520];
-    let mut dl_err: [i8; 256] = [0; 256];
+    let mut installer = PendingInstaller::EMPTY;
+    let mut dl_err = [0i8; 256];
     if !gui_updater_download(
         &raw mut info,
-        inst_path.as_mut_ptr(),
-        (MAX_PATH * 2) as usize,
+        &mut installer,
         dl_err.as_mut_ptr(),
-        size_of::<[i8; 256]>(),
+        dl_err.len(),
     ) {
+        installer.discard();
         if IsWindow(main_hwnd) != 0 {
             PostMessageW(main_hwnd, WM_KRAM_UPDATE_FOUND, 0usize, 0isize);
         }
@@ -503,7 +488,7 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
             false,
             16u32,
             wlat.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
+            PendingInstaller::EMPTY,
             msg.as_mut_ptr(),
         );
         return 0u32;
@@ -513,7 +498,7 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
         true,
         64u32,
         wlat.as_mut_ptr(),
-        inst_path.as_mut_ptr(),
+        installer,
         ptr::null_mut::<u16>(),
     );
     0u32
@@ -3439,7 +3424,7 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
             let _ = swprintf!(
                 &raw mut umsg as *mut u16,
                 256usize,
-                if (*st).pending_upd_installer[0] == 0 {
+                if (*st).pending_upd_installer.is_empty() {
                     wide!("KRAM v%s is available on GitHub (currently v%s)")
                 } else {
                     wide!("KRAM v%s is ready to install  (currently v%s)")
@@ -3492,7 +3477,7 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
             SetTextColor(mem, g_theme.accent_text);
             DrawTextW(
                 mem,
-                if (*st).pending_upd_installer[0] == 0 {
+                if (*st).pending_upd_installer.is_empty() {
                     wide!("View release")
                 } else {
                     wide!("Install Now")
@@ -5222,13 +5207,14 @@ unsafe fn handle_command(st: *mut MainState, id: i32) {
                 }
             }
             IDM_CHECK_UPDATES => {
-                if (*st).upd_state == 2 && (*st).pending_upd_installer[0] == 0 {
+                if (*st).upd_state == 2 && (*st).pending_upd_installer.is_empty() {
                     main_launch_pending_update(st);
                 } else if (*st).upd_state == 2 {
                     (*st).upd_prompt_pending = true;
                     (*st).upd_prompt_shown = false;
                     PostMessageW((*st).hwnd, WM_KRAM_SHOW_UPDATE_PROMPT, 0usize, 0isize);
                 } else if !(*st).upd_check_busy && (*st).upd_state == 0 {
+                    gui_cancel_startup_update();
                     (*st).upd_check_busy = true;
                     InvalidateRect((*st).hwnd, &raw mut (*st).rc_status, 0);
                     let ht: *mut c_void = CreateThread(
@@ -5292,7 +5278,7 @@ unsafe fn main_launch_pending_update(st: *mut MainState) {
     if st.is_null() || (*st).upd_state != 2 {
         return;
     }
-    if (*st).pending_upd_installer[0] == 0 {
+    if (*st).pending_upd_installer.is_empty() {
         // A user click opens only the project's release page. Never run unsigned files.
         let url = wide!("https://github.com/bommerts/KRAM-Archiver/releases/latest");
         if (ShellExecuteW(
@@ -5314,13 +5300,14 @@ unsafe fn main_launch_pending_update(st: *mut MainState) {
     UpdateWindow((*st).hwnd);
     let mut err: [i8; 256] = [0; 256];
     if gui_updater_launch_installer(
-        &raw mut (*st).pending_upd_installer as *mut u16,
+        &(*st).pending_upd_installer,
         err.as_mut_ptr(),
         size_of::<[i8; 256]>(),
     ) {
+        (*st).pending_upd_installer = PendingInstaller::EMPTY;
         PostMessageW((*st).hwnd, 16u32, 0usize, 0isize);
     } else {
-        (*st).upd_state = 2;
+        clear_pending_update(st);
         main_relayout_and_paint(st);
         let mut we: [u16; 320] = [0; 320];
         gui_a2w(
@@ -5336,47 +5323,48 @@ unsafe fn main_launch_pending_update(st: *mut MainState) {
     }
 }
 
-// A ready banner with no installer path links to GitHub. It must never
-// raise the prompt that offers to run a locally verified installer.
-pub(crate) unsafe fn gui_main_notify_release(main_hwnd: *mut HWND__, version: *mut u16) {
-    if g_main.is_null() || (*g_main).hwnd != main_hwnd || version.is_null() || *version == 0 {
-        return;
-    }
-    (*g_main).pending_upd_installer[0] = 0;
-    (*g_main).upd_prompt_pending = false;
-    (*g_main).upd_state = 2;
-    wcsncpy(&raw mut (*g_main).upd_version as *mut u16, version, 63);
-    (*g_main).upd_version[63] = 0;
-    main_relayout_and_paint(g_main);
+unsafe fn clear_pending_update(st: *mut MainState) {
+    (*st).pending_upd_installer.discard();
+    (*st).pending_upd_installer = PendingInstaller::EMPTY;
+    (*st).upd_prompt_pending = false;
+    (*st).upd_automatic = false;
+    (*st).upd_state = 0;
 }
 
+pub(crate) unsafe fn gui_cancel_startup_update() {
+    STARTUP_CANCELLED.store(true, core::sync::atomic::Ordering::Relaxed);
+    if !g_main.is_null() && (*g_main).upd_automatic && (*g_main).upd_state != 3 {
+        clear_pending_update(g_main);
+        main_relayout_and_paint(g_main);
+    }
+}
+
+// An empty installer is a release link. Only a verified download can prompt.
 pub(crate) unsafe fn gui_main_notify_update_ready(
     main_hwnd: *mut HWND__,
-    version: *mut u16,
-    installer_path: *mut u16,
+    version: [u16; 64],
+    installer: PendingInstaller,
+    prompt: bool,
 ) {
     if g_main.is_null()
         || (*g_main).hwnd != main_hwnd
-        || installer_path.is_null()
-        || *installer_path == 0
+        || IsWindow(main_hwnd) == 0
+        || version[0] == 0
+        || (*g_main).upd_state == 3
     {
+        installer.discard();
         return;
     }
+    clear_pending_update(g_main);
+    (*g_main).pending_upd_installer = installer;
     (*g_main).upd_state = 2;
-    (*g_main).upd_prompt_shown = true;
-    (*g_main).upd_prompt_pending = false;
-    if !version.is_null() {
-        wcsncpy(&raw mut (*g_main).upd_version as *mut u16, version, 63usize);
-    }
-    (*g_main).upd_version[63] = 0u16;
-    wcsncpy(
-        &raw mut (*g_main).pending_upd_installer as *mut u16,
-        installer_path,
-        (MAX_PATH * 2 - 1) as usize,
-    );
-    *(&raw mut (*g_main).pending_upd_installer as *mut u16)
-        .wrapping_offset((MAX_PATH * 2 - 1) as isize) = 0u16;
+    (*g_main).upd_prompt_pending = prompt && !installer.is_empty();
+    (*g_main).upd_prompt_shown = !(*g_main).upd_prompt_pending;
+    (*g_main).upd_version = version;
     main_relayout_and_paint(g_main);
+    if (*g_main).upd_prompt_pending && IsWindowEnabled(main_hwnd) != 0 {
+        PostMessageW(main_hwnd, WM_KRAM_SHOW_UPDATE_PROMPT, 0, 0);
+    }
 }
 
 unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: isize) -> isize {
@@ -5652,74 +5640,58 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             return 0isize;
         }
         WM_KRAM_UPDATE_FOUND => {
-            let ev: *mut StartupUpdReady = lp as *mut StartupUpdReady;
-            if wp == 2 && !ev.is_null() {
-                gui_main_notify_release(hwnd, &raw mut (*ev).version as *mut u16);
-            } else if wp != 0 && !ev.is_null() && (*ev).version[0] != 0 {
-                (*st).upd_state = 1;
-                wcsncpy(
-                    &raw mut (*st).upd_version as *mut u16,
-                    &raw mut (*ev).version as *mut u16,
-                    63usize,
-                );
-                (*st).upd_version[63] = 0u16;
-                main_relayout_and_paint(st);
-            } else if wp == 0 && (*st).upd_state == 1 {
-                // Download failed; hide downloading banner cleanly
-                (*st).upd_state = 0;
-                main_relayout_and_paint(st);
-            }
+            let ev = lp as *mut StartupUpdReady;
             if !ev.is_null() {
-                free(ev.cast::<c_void>());
+                if !(*ev).automatic || startup_update_allowed() {
+                    if wp == 2 {
+                        gui_main_notify_update_ready(
+                            hwnd,
+                            (*ev).version,
+                            PendingInstaller::EMPTY,
+                            false,
+                        );
+                    } else if wp == 1 && (*st).upd_state != 3 {
+                        clear_pending_update(st);
+                        (*st).upd_state = 1;
+                        (*st).upd_version = (*ev).version;
+                        main_relayout_and_paint(st);
+                    }
+                    (*st).upd_automatic = (*ev).automatic;
+                }
+                free(ev.cast());
+            } else if wp == 0 && (*st).upd_state == 1 {
+                clear_pending_update(st);
+                main_relayout_and_paint(st);
             }
-            return 0isize;
+            return 0;
         }
         WM_KRAM_AUTO_UPDATE_READY => {
-            let ev: *mut StartupUpdReady = lp as *mut StartupUpdReady;
-            if ev.is_null() {
-                return 0isize;
-            }
-            if (*ev).installer_path[0] != 0 {
-                (*st).upd_state = 2;
-                if (*ev).version[0] != 0 {
-                    wcsncpy(
-                        &raw mut (*st).upd_version as *mut u16,
-                        &raw mut (*ev).version as *mut u16,
-                        63usize,
-                    );
-                    (*st).upd_version[63] = 0u16;
+            let ev = lp as *mut StartupUpdReady;
+            if !ev.is_null() {
+                if startup_update_allowed() {
+                    gui_main_notify_update_ready(hwnd, (*ev).version, (*ev).installer, true);
+                    (*st).upd_automatic = true;
+                } else {
+                    (*ev).installer.discard();
                 }
-                wcsncpy(
-                    &raw mut (*st).pending_upd_installer as *mut u16,
-                    &raw mut (*ev).installer_path as *mut u16,
-                    (MAX_PATH * 2 - 1) as usize,
-                );
-                *(&raw mut (*st).pending_upd_installer as *mut u16)
-                    .wrapping_offset((MAX_PATH * 2 - 1) as isize) = 0u16;
-                main_relayout_and_paint(st);
-                if !(*st).upd_prompt_shown {
-                    if IsWindowEnabled(hwnd) != 0 {
-                        (*st).upd_prompt_pending = true;
-                        PostMessageW(hwnd, WM_KRAM_SHOW_UPDATE_PROMPT, 0usize, 0isize);
-                    } else {
-                        // A modal dialog is active; prompt once user returns to main window
-                        (*st).upd_prompt_pending = true;
-                    }
-                }
+                free(ev.cast());
             }
-            free(ev.cast::<c_void>());
-            return 0isize;
+            return 0;
         }
         WM_KRAM_SHOW_UPDATE_PROMPT => {
             if (*st).upd_prompt_pending
                 && !(*st).upd_prompt_shown
                 && (*st).upd_state == 2
-                && (*st).pending_upd_installer[0] != 0
+                && !(*st).pending_upd_installer.is_empty()
                 && IsWindowEnabled(hwnd) != 0
             {
                 (*st).upd_prompt_pending = false;
                 (*st).upd_prompt_shown = true;
-                if gui_show_update_prompt_dialog(hwnd, &raw mut (*st).upd_version as *mut u16) {
+                // The modal loop also dispatches worker results. Only launch the file offered.
+                let offered = (*st).pending_upd_installer.path;
+                if gui_show_update_prompt_dialog(hwnd, &raw mut (*st).upd_version as *mut u16)
+                    && (*st).pending_upd_installer.path == offered
+                {
                     main_launch_pending_update(st);
                 }
             }
@@ -5819,17 +5791,8 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             }
             (*st).upd_check_busy = false;
             InvalidateRect(hwnd, &raw mut (*st).rc_status, 0);
-            if (*ev).ready && (*ev).installer_path[0] == 0 {
-                gui_main_notify_release(hwnd, &raw mut (*ev).version as *mut u16);
-            } else if (*ev).ready {
-                gui_main_notify_update_ready(
-                    hwnd,
-                    &raw mut (*ev).version as *mut u16,
-                    &raw mut (*ev).installer_path as *mut u16,
-                );
-                if gui_show_update_prompt_dialog(hwnd, &raw mut (*st).upd_version as *mut u16) {
-                    main_launch_pending_update(st);
-                }
+            if (*ev).ready {
+                gui_main_notify_update_ready(hwnd, (*ev).version, (*ev).installer, true);
             } else if (*ev).msg[0] != 0 {
                 gui_msgbox(
                     hwnd,
@@ -5846,7 +5809,7 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 && (*st).upd_prompt_pending
                 && !(*st).upd_prompt_shown
                 && (*st).upd_state == 2
-                && (*st).pending_upd_installer[0] != 0
+                && !(*st).pending_upd_installer.is_empty()
             {
                 PostMessageW(hwnd, WM_KRAM_SHOW_UPDATE_PROMPT, 0usize, 0isize);
             }
@@ -6067,11 +6030,11 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             }
             if (*st).upd_state == 2 {
                 if PtInRect(&raw mut (*st).rc_upd_btn_install, pt) != 0 {
-                    main_launch_pending_update(st);
+                    handle_command(st, IDM_CHECK_UPDATES);
                     return 0isize;
                 }
                 if PtInRect(&raw mut (*st).rc_upd_btn_dismiss, pt) != 0 {
-                    (*st).upd_state = 0;
+                    clear_pending_update(st);
                     (*st).upd_hover = -1;
                     main_relayout_and_paint(st);
                     return 0isize;
@@ -6283,6 +6246,8 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             return 0isize;
         }
         WM_DESTROY => {
+            STARTUP_CANCELLED.store(true, core::sync::atomic::Ordering::Relaxed);
+            clear_pending_update(st);
             stop_preview_timer(st);
             PostQuitMessage(0);
             return 0isize;
@@ -6335,22 +6300,19 @@ pub(crate) unsafe fn run_desktop(
             let mut info: GuiUpdateInfo = unsafe { core::mem::zeroed() };
             let ok: bool = gui_updater_check(&raw mut info);
             let mut exit_code: i32 = if ok { 0 } else { 1 };
-            if ok && info.update_available && install && info.has_installer_asset {
-                let mut inst_path: [u16; 520] = [0; 520];
-                let mut err: [i8; 256] = [0; 256];
-                if gui_updater_download(
-                    &raw mut info,
-                    &raw mut inst_path as *mut u16,
-                    (MAX_PATH * 2) as usize,
-                    &raw mut err as *mut i8,
-                    size_of::<[i8; 256]>(),
-                ) && gui_updater_launch_installer(
-                    &raw mut inst_path as *mut u16,
-                    &raw mut err as *mut i8,
-                    size_of::<[i8; 256]>(),
-                ) {
-                    exit_code = 0;
-                } else {
+            if ok && info.update_available && install {
+                let mut installer = PendingInstaller::EMPTY;
+                let mut err = [0i8; 256];
+                if !gui_updates_can_install(&info)
+                    || !gui_updater_download(
+                        &raw mut info,
+                        &mut installer,
+                        err.as_mut_ptr(),
+                        err.len(),
+                    )
+                    || !gui_updater_launch_installer(&installer, err.as_mut_ptr(), err.len())
+                {
+                    installer.discard();
                     exit_code = 1;
                     if !silent {
                         let mut we: [u16; 256] = [0; 256];
@@ -6358,7 +6320,7 @@ pub(crate) unsafe fn run_desktop(
                             if err[0] != 0 {
                                 err.as_mut_ptr()
                             } else {
-                                cstr!("Update installation failed.")
+                                cstr!("A verified Windows update could not be installed.")
                             },
                             we.as_mut_ptr(),
                             256,

@@ -75,10 +75,9 @@ pub(crate) struct InfoDlgState {
 pub(crate) struct SettingsUpdEv {
     pub(crate) status_kind: i32,
     pub(crate) finished: bool,
-    pub(crate) launch_install: bool,
     pub(crate) version: [u16; 64],
     pub(crate) msg: [u16; 320],
-    pub(crate) installer_path: [u16; 520],
+    pub(crate) installer: PendingInstaller,
 }
 
 #[repr(C)]
@@ -3019,32 +3018,26 @@ unsafe fn post_upd_ev(
     dlg: *mut HWND__,
     kind: i32,
     finished: bool,
-    launch: bool,
     version: *mut u16,
     msg: *mut u16,
-    inst_path: *mut u16,
+    installer: PendingInstaller,
 ) {
     let ev: *mut SettingsUpdEv = calloc(1usize, size_of::<SettingsUpdEv>()).cast::<SettingsUpdEv>();
     if ev.is_null() {
+        installer.discard();
         return;
     }
     (*ev).status_kind = kind;
     (*ev).finished = finished;
-    (*ev).launch_install = launch;
     if !version.is_null() {
         wcsncpy(&raw mut (*ev).version as *mut u16, version, 63usize);
     }
     if !msg.is_null() {
         wcsncpy(&raw mut (*ev).msg as *mut u16, msg, 319usize);
     }
-    if !inst_path.is_null() {
-        wcsncpy(
-            &raw mut (*ev).installer_path as *mut u16,
-            inst_path,
-            (MAX_PATH * 2 - 1) as usize,
-        );
-    }
+    (*ev).installer = installer;
     if IsWindow(dlg) == 0 || PostMessageW(dlg, WM_KRAM_SET_UPD_MSG, 0usize, ev as isize) == 0 {
+        installer.discard();
         free(ev.cast::<c_void>());
     }
 }
@@ -3076,10 +3069,9 @@ unsafe extern "C" fn settings_upd_worker(arg: *mut c_void) -> u32 {
             dlg,
             SET_STATUS_WARN,
             true,
-            false,
             ptr::null_mut::<u16>(),
             msg.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
+            PendingInstaller::EMPTY,
         );
         return 0u32;
     }
@@ -3104,35 +3096,9 @@ unsafe extern "C" fn settings_upd_worker(arg: *mut c_void) -> u32 {
             dlg,
             SET_STATUS_OK,
             true,
-            false,
             ptr::null_mut::<u16>(),
             msg.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
-        );
-        return 0u32;
-    }
-    if !info.has_installer_asset {
-        let mut wlat: [u16; 64] = [0; 64];
-        let mut msg: [u16; 320] = [0; 320];
-        gui_a2w(
-            &raw mut info.latest_version as *mut i8,
-            wlat.as_mut_ptr(),
-            64,
-        );
-        let _ = swprintf!(
-            &raw mut msg as *mut u16,
-            320usize,
-            wide!("KRAM v%s is available on GitHub, but no Windows installer asset was attached."),
-            &raw mut wlat as *mut u16
-        );
-        post_upd_ev(
-            dlg,
-            SET_STATUS_WARN,
-            true,
-            false,
-            wlat.as_mut_ptr(),
-            msg.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
+            PendingInstaller::EMPTY,
         );
         return 0u32;
     }
@@ -3143,7 +3109,7 @@ unsafe extern "C" fn settings_upd_worker(arg: *mut c_void) -> u32 {
         wlat.as_mut_ptr(),
         64,
     );
-    if !gui_updates_can_install() {
+    if !gui_updates_can_install(&info) {
         let _ = swprintf!(
             msg.as_mut_ptr(),
             msg.len(),
@@ -3154,10 +3120,9 @@ unsafe extern "C" fn settings_upd_worker(arg: *mut c_void) -> u32 {
             dlg,
             SET_STATUS_INFO,
             true,
-            false,
             wlat.as_mut_ptr(),
             msg.as_mut_ptr(),
-            ptr::null_mut(),
+            PendingInstaller::EMPTY,
         );
         return 0;
     }
@@ -3171,20 +3136,22 @@ unsafe extern "C" fn settings_upd_worker(arg: *mut c_void) -> u32 {
         dlg,
         SET_STATUS_INFO,
         false,
-        false,
         wlat.as_mut_ptr(),
         msg.as_mut_ptr(),
-        ptr::null_mut::<u16>(),
+        PendingInstaller::EMPTY,
     );
-    let mut inst_path: [u16; 520] = [0; 520];
-    let mut dl_err: [i8; 256] = [0; 256];
+    if IsWindow(dlg) == 0 {
+        return 0;
+    }
+    let mut installer = PendingInstaller::EMPTY;
+    let mut dl_err = [0i8; 256];
     if !gui_updater_download(
         &raw mut info,
-        inst_path.as_mut_ptr(),
-        (MAX_PATH * 2) as usize,
+        &mut installer,
         dl_err.as_mut_ptr(),
-        size_of::<[i8; 256]>(),
+        dl_err.len(),
     ) {
+        installer.discard();
         let mut we: [u16; 256] = [0; 256];
         gui_a2w(
             if dl_err[0] != 0 {
@@ -3206,10 +3173,9 @@ unsafe extern "C" fn settings_upd_worker(arg: *mut c_void) -> u32 {
             dlg,
             SET_STATUS_ERR,
             true,
-            false,
             wlat.as_mut_ptr(),
             msg.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
+            PendingInstaller::EMPTY,
         );
         return 0u32;
     }
@@ -3223,10 +3189,9 @@ unsafe extern "C" fn settings_upd_worker(arg: *mut c_void) -> u32 {
         dlg,
         SET_STATUS_OK,
         true,
-        true,
         wlat.as_mut_ptr(),
         msg.as_mut_ptr(),
-        inst_path.as_mut_ptr(),
+        installer,
     );
     0u32
 }
@@ -3981,6 +3946,7 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
                 return 0isize;
             }
             if st.is_null() || (*st).done {
+                (*ev).installer.discard();
                 free(ev.cast::<c_void>());
                 return 0isize;
             }
@@ -3996,37 +3962,25 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
             }
             if (*ev).finished
                 && (*ev).status_kind == SET_STATUS_INFO
-                && !(*ev).launch_install
+                && (*ev).installer.is_empty()
                 && (*ev).version[0] != 0
             {
-                gui_main_notify_release((*st).owner, &raw mut (*ev).version as *mut u16);
+                gui_main_notify_update_ready(
+                    (*st).owner,
+                    (*ev).version,
+                    PendingInstaller::EMPTY,
+                    false,
+                );
             }
-            if (*ev).launch_install && (*ev).installer_path[0] != 0 {
-                let mut inst_copy: [u16; 520] = [0; 520];
-                let mut ver_copy: [u16; 64] = [0; 64];
-                wcsncpy(
-                    inst_copy.as_mut_ptr(),
-                    &raw mut (*ev).installer_path as *mut u16,
-                    (MAX_PATH * 2 - 1) as usize,
-                );
-                wcsncpy(
-                    ver_copy.as_mut_ptr(),
-                    &raw mut (*ev).version as *mut u16,
-                    63usize,
-                );
+            if !(*ev).installer.is_empty() {
+                let installer = (*ev).installer;
+                let mut ver_copy = (*ev).version;
                 free(ev.cast::<c_void>());
                 settings_sync_shell_ui(hwnd, st);
-                if !(*st).owner.is_null() {
-                    gui_main_notify_update_ready(
-                        (*st).owner,
-                        ver_copy.as_mut_ptr(),
-                        inst_copy.as_mut_ptr(),
-                    );
-                }
                 if gui_show_update_prompt_dialog(hwnd, ver_copy.as_mut_ptr()) {
                     let mut lerr: [i8; 256] = [0; 256];
                     if gui_updater_launch_installer(
-                        inst_copy.as_mut_ptr(),
+                        &installer,
                         lerr.as_mut_ptr(),
                         size_of::<[i8; 256]>(),
                     ) {
@@ -4036,6 +3990,7 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
                         }
                         return 0isize;
                     } else {
+                        installer.discard();
                         gui_a2w(
                             if lerr[0] != 0 {
                                 lerr.as_mut_ptr()
@@ -4048,6 +4003,7 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
                         (*st).status_kind = SET_STATUS_ERR;
                     }
                 } else {
+                    gui_main_notify_update_ready((*st).owner, ver_copy, installer, false);
                     let _ = swprintf!(&raw mut (*st).status_msg as *mut u16, 320usize, wide!("KRAM v%s is ready. Click 'Install Now' on the main screen whenever ready."), if ver_copy[0] as i32 != 0 { &raw mut ver_copy as *mut u16 } else { wide!("latest") });
                     (*st).status_kind = SET_STATUS_INFO;
                 }
@@ -4134,10 +4090,13 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
             } else if id == ID_SET_UPD_ON || id == ID_SET_UPD_OFF {
                 let on: bool = id == ID_SET_UPD_ON;
                 gui_pref_save_auto_update(on);
+                if !on {
+                    gui_cancel_startup_update();
+                }
                 wcscpy(
                     &raw mut (*st).status_msg as *mut u16,
                     if on {
-                        wide!("KRAM will check for updates and show you when a new release is available.")
+                        wide!("KRAM will check for updates, verify downloads and ask before installing.")
                     } else {
                         wide!("Use 'Check for Updates' to check manually.")
                     },
@@ -4162,6 +4121,7 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
                     let job: *mut SettingsUpdJob =
                         calloc(1usize, size_of::<SettingsUpdJob>()).cast::<SettingsUpdJob>();
                     if !job.is_null() {
+                        gui_cancel_startup_update();
                         (*job).dlg = hwnd;
                         (*st).upd_busy = true;
                         wcscpy(

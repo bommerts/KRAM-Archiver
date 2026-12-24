@@ -43,69 +43,70 @@ unsafe fn get_optional_github_token(out: *mut u16, cap: usize) -> bool {
     false
 }
 
-pub(crate) unsafe fn gui_updater_parse_semver(ver: *mut i8, out: *mut i32) -> bool {
-    if ver.is_null() || out.is_null() {
-        return false;
-    }
-    *out = {
-        let slot = out.wrapping_add(1);
-        *slot = {
-            let slot = out.wrapping_add(2);
-            *slot = 0;
-            *slot
-        };
-        *slot
-    };
-    let mut p: *mut i8 = ver;
-    while *p as i32 == b' ' as i32 || *p as i32 == 9 {
-        p = p.wrapping_add(1);
-    }
-    if *p as i32 == b'v' as i32 || *p as i32 == b'V' as i32 {
-        p = p.wrapping_add(1);
-    }
-    if isdigit(*p as u8 as i32) == 0 {
-        return false;
-    }
-    'cycle2: for part in 0..3 {
-        if isdigit(*p as u8 as i32) == 0 {
-            break 'cycle2;
-        }
-        let mut val: i32 = 0;
-        while isdigit(*p as u8 as i32) != 0 {
-            val = val * 10 + (*p as i32 - b'0' as i32);
-            if val > 999999 {
-                val = 999999;
-            }
-            p = p.wrapping_add(1);
-        }
-        *out.wrapping_offset(part as isize) = val;
-        if *p as i32 == b'.' as i32 {
-            p = p.wrapping_add(1);
-        } else {
-            break 'cycle2;
-        }
-    }
-    true
+// The update worker passes the signed record to the UI by value. Never trust
+// a digest or installer path read back from a temporary sidecar file.
+#[derive(Clone, Copy)]
+struct ReleaseProof {
+    record: [u8; update_manifest::MAX_MANIFEST],
+    len: usize,
+    version: [i8; 64],
+    size: u64,
 }
 
-pub(crate) unsafe fn gui_updater_is_newer(remote_ver: *mut i8, local_ver: *mut i8) -> bool {
-    let mut r: [i32; 3] = [0; 3];
-    let mut l: [i32; 3] = [0; 3];
-    if !gui_updater_parse_semver(remote_ver, r.as_mut_ptr()) {
-        return false;
+impl ReleaseProof {
+    fn digest(&self) -> Option<[u8; 32]> {
+        let bytes = self.version.map(|b| b as u8);
+        let version = core::ffi::CStr::from_bytes_until_nul(&bytes).ok()?;
+        update_manifest::verify(self.record.get(..self.len)?, version.to_bytes(), self.size)
     }
-    if !gui_updater_parse_semver(local_ver, l.as_mut_ptr()) {
-        return false;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingInstaller {
+    pub(crate) path: [u16; 520],
+    proof: ReleaseProof,
+}
+
+impl PendingInstaller {
+    pub(crate) const EMPTY: Self = Self {
+        path: [0; 520],
+        proof: ReleaseProof {
+            record: [0; update_manifest::MAX_MANIFEST],
+            len: 0,
+            version: [0; 64],
+            size: 0,
+        },
+    };
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.path[0] == 0
     }
-    for i in 0..3 {
-        if *(r.as_mut_ptr()).wrapping_offset(i as isize)
-            != *(l.as_mut_ptr()).wrapping_offset(i as isize)
-        {
-            return *(r.as_mut_ptr()).wrapping_offset(i as isize)
-                > *(l.as_mut_ptr()).wrapping_offset(i as isize);
+
+    pub(crate) unsafe fn discard(&self) {
+        if !self.is_empty() {
+            DeleteFileW(self.path.as_ptr().cast_mut());
         }
     }
-    false
+}
+
+pub(crate) struct GuiUpdateInfo {
+    pub(crate) update_available: bool,
+    pub(crate) has_installer_asset: bool,
+    pub(crate) latest_version: [i8; 64],
+    pub(crate) error: [i8; 256],
+    installer: Asset,
+    manifest: Asset,
+    proof: ReleaseProof,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Asset {
+    id: u64,
+    size: u64,
+}
+
+pub(crate) fn gui_updates_can_install(info: &GuiUpdateInfo) -> bool {
+    info.update_available && info.has_installer_asset && info.proof.len != 0
 }
 
 // --- Minimal Safe JSON Helpers (Depth-Aware, Escape-Safe) ---
@@ -158,6 +159,8 @@ unsafe fn json_read_string(mut p: *mut i8, out: *mut i8, cap: usize) -> *mut i8 
                         code |= (h as i32 - b'a' as i32 + 10) as u32;
                     } else if h as i32 >= b'A' as i32 && (h as i32) <= b'F' as i32 {
                         code |= (h as i32 - b'A' as i32 + 10) as u32;
+                    } else {
+                        return ptr::null_mut();
                     }
                 }
                 p = p.wrapping_add(4);
@@ -170,12 +173,12 @@ unsafe fn json_read_string(mut p: *mut i8, out: *mut i8, cap: usize) -> *mut i8 
                 c = e;
             }
         }
-        if !out.is_null() && w + 1usize < cap {
-            *out.wrapping_add({
-                let before = w;
-                w += 1;
-                before
-            }) = c;
+        if !out.is_null() {
+            if c == 0 || w + 1 >= cap {
+                return ptr::null_mut();
+            }
+            *out.add(w) = c;
+            w += 1;
         }
     }
     if !out.is_null() && cap > 0usize {
@@ -291,8 +294,9 @@ unsafe fn json_obj_get_u64(obj: *mut i8, key: *mut i8, out: *mut u64) -> bool {
     if v.is_null() || isdigit(*v as u8 as i32) == 0 {
         return false;
     }
-    *out = strtoull(v, ptr::null_mut::<*mut i8>(), 10);
-    true
+    let mut end = ptr::null_mut();
+    *out = strtoull(v, &mut end, 10);
+    *out != u64::MAX && matches!(*json_skip_ws(end) as u8, b',' | b'}')
 }
 
 // --- WinHTTP Session & HTTPS Helpers ---
@@ -345,10 +349,9 @@ unsafe fn open_http_session() -> *mut c_void {
     h
 }
 
-// The release query follows redirects and reads the body. The asset
-// query returns the location so the caller can check it before downloading.
+// Follow redirects only for unauthenticated downloads. Keep API headers on api.github.com.
 enum HttpTarget<'a> {
-    Body(&'a mut KramBuf),
+    Body(&'a mut KramBuf, usize),
     Location(&'a mut [u16]),
 }
 unsafe fn winhttp_get_to_buf(
@@ -359,9 +362,15 @@ unsafe fn winhttp_get_to_buf(
     err_buf: *mut i8,
     err_cap: usize,
 ) -> bool {
-    let (follow_redirects, out_location, loc_cap, out_body) = match target {
-        HttpTarget::Body(body) => (true, ptr::null_mut(), 0, body as *mut KramBuf),
-        HttpTarget::Location(text) => (false, text.as_mut_ptr(), text.len(), ptr::null_mut()),
+    let (follow_redirects, out_location, loc_cap, out_body, max_body) = match target {
+        HttpTarget::Body(body, cap) => (
+            extra_headers.is_null(),
+            ptr::null_mut(),
+            0,
+            body as *mut KramBuf,
+            cap,
+        ),
+        HttpTarget::Location(text) => (false, text.as_mut_ptr(), text.len(), ptr::null_mut(), 0),
     };
     if !out_status.is_null() {
         *out_status = 0u32;
@@ -445,12 +454,18 @@ unsafe fn winhttp_get_to_buf(
         return false;
     }
     let mut redir: u32 = (if follow_redirects { 1 } else { 0 }) as u32;
-    WinHttpSetOption(
+    if WinHttpSetOption(
         hReq,
         88u32,
         &raw mut redir as *mut c_void,
         size_of::<u32>() as u32,
-    );
+    ) == 0
+    {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+        return false;
+    }
     if !extra_headers.is_null() && *extra_headers != 0 {
         WinHttpAddRequestHeaders(hReq, extra_headers, u32::MAX, 536870912u32 | 2147483648u32);
     }
@@ -506,18 +521,20 @@ unsafe fn winhttp_get_to_buf(
             }
         }
         if !out_body.is_null() {
-            let max_body: usize = (2 * 1024 * 1024) as usize;
-            // 2 MB JSON cap
+            // A truncated signed record must never be accepted as a complete response.
             'cycle1: loop {
                 let mut avail: u32 = 0;
-                if WinHttpQueryDataAvailable(hReq, &raw mut avail) == 0 || avail == 0u32 {
+                if WinHttpQueryDataAvailable(hReq, &raw mut avail) == 0 {
+                    break 'cleanup;
+                }
+                if avail == 0u32 {
                     break 'cycle1;
                 }
                 if avail > 65536u32 {
                     avail = 65536u32;
                 }
                 if (*out_body).len + avail as usize > max_body {
-                    break 'cycle1;
+                    break 'cleanup;
                 }
                 buf_reserve(out_body, (avail + 1u32) as usize);
                 let mut got: u32 = 0;
@@ -529,7 +546,7 @@ unsafe fn winhttp_get_to_buf(
                 ) == 0
                     || got == 0u32
                 {
-                    break 'cycle1;
+                    break 'cleanup;
                 }
                 (*out_body).len += got as usize;
             }
@@ -545,15 +562,11 @@ unsafe fn winhttp_get_to_buf(
 
 unsafe fn winhttp_download_file(
     url: *mut u16,
-    extra_headers: *mut u16,
     dst_path: *mut u16,
-    out_bytes: *mut u64,
+    expected_size: u64,
     err_buf: *mut i8,
     err_cap: usize,
 ) -> bool {
-    if !out_bytes.is_null() {
-        *out_bytes = 0u64;
-    }
     let mut uc: _WINHTTP_URL_COMPONENTS = unsafe { core::mem::zeroed() };
     memset(
         &raw mut uc as *mut c_void,
@@ -620,14 +633,17 @@ unsafe fn winhttp_download_file(
         return false;
     }
     let mut redir: u32 = 1;
-    WinHttpSetOption(
+    if WinHttpSetOption(
         hReq,
         88u32,
         &raw mut redir as *mut c_void,
         size_of::<u32>() as u32,
-    );
-    if !extra_headers.is_null() && *extra_headers != 0 {
-        WinHttpAddRequestHeaders(hReq, extra_headers, u32::MAX, 536870912u32 | 2147483648u32);
+    ) == 0
+    {
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConn);
+        WinHttpCloseHandle(hSess);
+        return false;
     }
     let mut ok: bool = false;
     let mut hf: *mut c_void = -1isize as *mut c_void;
@@ -666,7 +682,7 @@ unsafe fn winhttp_download_file(
             &raw mut st_sz,
             ptr::null_mut::<u32>(),
         );
-        if !(200u32..300u32).contains(&status) {
+        if status != 200 {
             if !err_buf.is_null() {
                 snprintf!(
                     err_buf,
@@ -707,7 +723,7 @@ unsafe fn winhttp_download_file(
             }
             break 'cleanup;
         }
-        let max_bytes: u64 = 256u64 * 1024u64 * 1024u64;
+
         'cycle1: loop {
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(hReq, &raw mut avail) == 0 {
@@ -738,9 +754,9 @@ unsafe fn winhttp_download_file(
                 break 'cleanup;
             }
             if got == 0u32 {
-                break 'cycle1;
+                break 'cleanup;
             }
-            if total + got as u64 > max_bytes {
+            if total + got as u64 > expected_size {
                 if !err_buf.is_null() {
                     snprintf!(
                         err_buf,
@@ -771,8 +787,15 @@ unsafe fn winhttp_download_file(
             }
             total += got as u64;
         }
-        if !out_bytes.is_null() {
-            *out_bytes = total;
+        if total != expected_size {
+            if !err_buf.is_null() {
+                snprintf!(
+                    err_buf,
+                    err_cap,
+                    cstr!("The installer length differs from its signed manifest.")
+                );
+            }
+            break 'cleanup;
         }
         ok = true;
     }
@@ -791,11 +814,90 @@ unsafe fn winhttp_download_file(
     ok
 }
 
+fn is_download_name(name: &[u16]) -> bool {
+    let mut ascii = [0u8; 56];
+    if name.len() > ascii.len() {
+        return false;
+    }
+    for (out, &ch) in ascii.iter_mut().zip(name) {
+        let Ok(ch) = u8::try_from(ch) else {
+            return false;
+        };
+        *out = ch;
+    }
+    let Some(rest) = ascii[..name.len()].strip_prefix(b"KRAM-Update-x64-") else {
+        return false;
+    };
+    let Some(ids) = rest
+        .strip_suffix(b".exe.part")
+        .or_else(|| rest.strip_suffix(b".exe"))
+    else {
+        return false;
+    };
+    let mut parts = ids.split(|&b| b == b'-');
+    [10, 20].into_iter().all(|limit| {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.len() <= limit && p.iter().all(u8::is_ascii_digit))
+    }) && parts.next().is_none()
+}
+
+// Dismissal removes the pending download immediately. Reclaim leftovers from
+// crashes and completed installs on the next update check after one day.
+unsafe fn prune_downloads() {
+    unsafe extern "system" {
+        fn GetSystemTimeAsFileTime(time: *mut _FILETIME);
+    }
+    fn ticks(time: _FILETIME) -> u64 {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+    }
+    let mut dir = [0u16; 260];
+    let n = GetTempPathW(dir.len() as u32, dir.as_mut_ptr()) as usize;
+    if n == 0 || n >= dir.len() {
+        return;
+    }
+    let mut path = [0u16; 520];
+    let _ = swprintf!(
+        path.as_mut_ptr(),
+        path.len(),
+        wide!("%sKRAM-Update-x64-*.exe*"),
+        dir.as_mut_ptr()
+    );
+    let mut entry: _WIN32_FIND_DATAW = core::mem::zeroed();
+    let search = FindFirstFileW(path.as_mut_ptr(), &mut entry);
+    if search == -1isize as *mut c_void {
+        return;
+    }
+    let mut now = core::mem::zeroed();
+    GetSystemTimeAsFileTime(&mut now);
+    let cutoff = ticks(now).saturating_sub(86_400 * 10_000_000);
+    loop {
+        let name = entry
+            .cFileName
+            .split(|&ch| ch == 0)
+            .next()
+            .unwrap_or_default();
+        if entry.dwFileAttributes & 0x410 == 0
+            && ticks(entry.ftLastWriteTime) < cutoff
+            && is_download_name(name)
+        {
+            path[n..n + name.len()].copy_from_slice(name);
+            path[n + name.len()] = 0;
+            DeleteFileW(path.as_mut_ptr());
+        }
+        if FindNextFileW(search, &mut entry) == 0 {
+            break;
+        }
+    }
+    FindClose(search);
+}
+
 pub(crate) unsafe fn gui_updater_check(out: *mut GuiUpdateInfo) -> bool {
     if out.is_null() {
         return false;
     }
     memset(out.cast::<c_void>(), 0, size_of::<GuiUpdateInfo>());
+    prune_downloads();
     let mut wrepo: [u16; 128] = [0; 128];
     let mut url: [u16; 512] = [0; 512];
     gui_a2w(cstr!("bommerts/KRAM-Archiver"), wrepo.as_mut_ptr(), 128);
@@ -822,7 +924,7 @@ pub(crate) unsafe fn gui_updater_check(out: *mut GuiUpdateInfo) -> bool {
         url.as_mut_ptr(),
         hdrs.as_mut_ptr(),
         &raw mut status,
-        HttpTarget::Body(&mut body),
+        HttpTarget::Body(&mut body, 2 * 1024 * 1024),
         &raw mut (*out).error as *mut i8,
         size_of::<[i8; 256]>(),
     ) {
@@ -859,105 +961,168 @@ pub(crate) unsafe fn gui_updater_check(out: *mut GuiUpdateInfo) -> bool {
         buf_free(&raw mut body);
         return false;
     }
-    let json: *mut i8 = body.data.cast::<i8>();
-    if !json_obj_get_str(
-        json,
-        cstr!("tag_name"),
-        &raw mut (*out).latest_tag as *mut i8,
-        size_of::<[i8; 64]>(),
-    ) {
+
+    let ok = read_release(body.data.cast(), &mut *out);
+    buf_free(&raw mut body);
+    if !ok {
         snprintf!(
-            &raw mut (*out).error as *mut i8,
-            size_of::<[i8; 256]>(),
-            cstr!("Release metadata missing tag_name.")
+            (*out).error.as_mut_ptr(),
+            256,
+            cstr!("Invalid GitHub release metadata.")
         );
-        buf_free(&raw mut body);
         return false;
     }
-    json_obj_get_str(
-        json,
-        cstr!("html_url"),
-        &raw mut (*out).release_url as *mut i8,
-        size_of::<[i8; 512]>(),
-    );
-    // Clean normalized version string
-    let mut vp: *mut i8 = &raw mut (*out).latest_tag as *mut i8;
-    if *vp as i32 == b'v' as i32 || *vp as i32 == b'V' as i32 {
-        vp = vp.wrapping_add(1);
+    let info = &mut *out;
+    if !info.update_available || !info.has_installer_asset || info.manifest.id == 0 {
+        // A release without a signed record can only open the official release page.
+        return true;
     }
-    snprintf!(
-        &raw mut (*out).latest_version as *mut i8,
-        size_of::<[i8; 64]>(),
-        cstr!("%s"),
-        vp
-    );
-    // Only the official x64 setup for this tag can be an update.
+    if !fetch_manifest(info) {
+        snprintf!(
+            info.error.as_mut_ptr(),
+            256,
+            cstr!("Could not verify the signed KRAM update manifest. Installation blocked.")
+        );
+        return false;
+    }
+    true
+}
+
+// Read only the expected Windows assets. Construct URLs locally, so metadata
+// can never supply an arbitrary destination for authenticated requests.
+unsafe fn read_release(json: *mut i8, info: &mut GuiUpdateInfo) -> bool {
+    let mut tag = [0i8; 64];
+    if !json_obj_get_str(json, cstr!("tag_name"), tag.as_mut_ptr(), tag.len())
+        || tag[0] != b'v' as i8
+    {
+        return false;
+    }
+    let version = core::ffi::CStr::from_ptr(tag.as_ptr().add(1)).to_bytes();
+    if update_manifest::semver(version).is_none() {
+        return false;
+    }
+    info.latest_version[..version.len()].copy_from_slice(&tag[1..1 + version.len()]);
+    info.update_available = update_manifest::newer(version);
+    if !info.update_available {
+        return true;
+    }
     let mut expected = [0i8; 96];
     snprintf!(
         expected.as_mut_ptr(),
         expected.len(),
         cstr!("KRAM-Setup-%s-x64.exe"),
-        vp
+        info.latest_version.as_mut_ptr()
     );
-    let assets: *mut i8 = json_obj_find_field(json, cstr!("assets"));
-    if !assets.is_null() && *assets as i32 == b'[' as i32 {
-        let mut p: *mut i8 = assets.wrapping_add(1);
-        'cycle1: loop {
-            p = json_skip_ws(p);
-            if *p == 0 || *p as i32 == b']' as i32 {
-                break 'cycle1;
+    let assets = json_obj_find_field(json, cstr!("assets"));
+    if assets.is_null() || *assets != b'[' as i8 {
+        return false;
+    }
+    let mut p = json_skip_ws(assets.add(1));
+    while *p == b'{' as i8 {
+        let mut name = [0i8; 160];
+        if !json_obj_get_str(p, cstr!("name"), name.as_mut_ptr(), name.len()) {
+            return false;
+        }
+        let asset = if strcmp(name.as_mut_ptr(), expected.as_mut_ptr()) == 0 {
+            Some(&mut info.installer)
+        } else if strcmp(name.as_mut_ptr(), cstr!("KRAM-Update-x64.txt")) == 0 {
+            Some(&mut info.manifest)
+        } else {
+            None
+        };
+        if let Some(asset) = asset {
+            if asset.id != 0
+                || !json_obj_get_u64(p, cstr!("id"), &mut asset.id)
+                || asset.id == 0
+                || !json_obj_get_u64(p, cstr!("size"), &mut asset.size)
+                || asset.size == 0
+            {
+                return false;
             }
-            if *p as i32 == b',' as i32 {
-                p = p.wrapping_add(1);
-                continue 'cycle1;
-            }
-            if *p as i32 == b'{' as i32 {
-                let mut aname: [i8; 160] = [0; 160];
-                let mut adl: [i8; 512] = [0; 512];
-                let mut aapi: [i8; 512] = [0; 512];
-                let mut asz: u64 = 0;
-                json_obj_get_str(p, cstr!("name"), aname.as_mut_ptr(), size_of::<[i8; 160]>());
-                json_obj_get_str(
-                    p,
-                    cstr!("browser_download_url"),
-                    adl.as_mut_ptr(),
-                    size_of::<[i8; 512]>(),
-                );
-                json_obj_get_str(p, cstr!("url"), aapi.as_mut_ptr(), size_of::<[i8; 512]>());
-                json_obj_get_u64(p, cstr!("size"), &raw mut asz);
-                if _stricmp(aname.as_mut_ptr(), expected.as_mut_ptr()) == 0
-                    && (adl[0] != 0 || aapi[0] != 0)
-                {
-                    snprintf!(
-                        &raw mut (*out).asset_name as *mut i8,
-                        size_of::<[i8; 160]>(),
-                        cstr!("%s"),
-                        &raw mut aname as *mut i8
-                    );
-                    snprintf!(
-                        &raw mut (*out).download_url as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        cstr!("%s"),
-                        &raw mut adl as *mut i8
-                    );
-                    snprintf!(
-                        &raw mut (*out).api_asset_url as *mut i8,
-                        size_of::<[i8; 512]>(),
-                        cstr!("%s"),
-                        &raw mut aapi as *mut i8
-                    );
-                    (*out).asset_size = asz;
-                    (*out).has_installer_asset = true;
-                    break 'cycle1;
-                }
-            }
-            p = json_skip_value(p);
+        }
+        p = json_skip_ws(json_skip_value(p));
+        if *p != b',' as i8 {
+            break;
+        }
+        p = json_skip_ws(p.add(1));
+    }
+    info.has_installer_asset = info.installer.id != 0;
+    *p == b']' as i8
+}
+
+unsafe fn asset_url(info: &GuiUpdateInfo, manifest: bool, url: &mut [u16; 2048]) {
+    let mut tok = [0u16; 256];
+    if get_optional_github_token(tok.as_mut_ptr(), tok.len()) {
+        let asset = if manifest {
+            info.manifest
+        } else {
+            info.installer
+        };
+        let mut api = [0u16; 256];
+        let mut headers = [0u16; 512];
+        let _ = swprintf!(
+            api.as_mut_ptr(),
+            api.len(),
+            wide!("https://api.github.com/repos/bommerts/KRAM-Archiver/releases/assets/%llu"),
+            asset.id
+        );
+        let _ = swprintf!(headers.as_mut_ptr(),headers.len(),wide!("Accept: application/octet-stream\r\nX-GitHub-Api-Version: 2022-11-28\r\nAuthorization: Bearer %s\r\n"),tok.as_mut_ptr());
+        let mut status = 0;
+        if winhttp_get_to_buf(
+            api.as_mut_ptr(),
+            headers.as_mut_ptr(),
+            &mut status,
+            HttpTarget::Location(url),
+            ptr::null_mut(),
+            0,
+        ) && matches!(status, 301 | 302 | 303 | 307 | 308)
+            && url[0] != 0
+        {
+            return;
         }
     }
-    (*out).checked = true;
-    (*out).update_available = gui_updater_is_newer(&raw mut (*out).latest_tag as *mut i8, VERSION);
-    buf_free(&raw mut body);
-    true
+    let mut v = [0u16; 64];
+    gui_a2w(info.latest_version.as_ptr().cast_mut(), v.as_mut_ptr(), 64);
+    if manifest {
+        let _ = swprintf!(url.as_mut_ptr(),url.len(),wide!("https://github.com/bommerts/KRAM-Archiver/releases/download/v%s/KRAM-Update-x64.txt"),v.as_mut_ptr());
+    } else {
+        let _ = swprintf!(url.as_mut_ptr(),url.len(),wide!("https://github.com/bommerts/KRAM-Archiver/releases/download/v%s/KRAM-Setup-%s-x64.exe"),v.as_mut_ptr(),v.as_mut_ptr());
+    }
+}
+
+unsafe fn fetch_manifest(info: &mut GuiUpdateInfo) -> bool {
+    if info.manifest.size > update_manifest::MAX_MANIFEST as u64
+        || info.installer.size > update_manifest::MAX_BYTES
+    {
+        return false;
+    }
+    let mut url = [0u16; 2048];
+    asset_url(info, true, &mut url);
+    let mut status = 0;
+    let mut body = KramBuf::EMPTY;
+    let ok = winhttp_get_to_buf(
+        url.as_mut_ptr(),
+        ptr::null_mut(),
+        &mut status,
+        HttpTarget::Body(&mut body, info.manifest.size as usize),
+        info.error.as_mut_ptr(),
+        info.error.len(),
+    ) && status == 200
+        && body.len == info.manifest.size as usize + 1;
+    if ok {
+        // The HTTP helper appends one NUL for JSON. It is not signed.
+        let len = body.len - 1;
+        let mut proof = PendingInstaller::EMPTY.proof;
+        proof.record[..len].copy_from_slice(core::slice::from_raw_parts(body.data, len));
+        proof.len = len;
+        proof.version = info.latest_version;
+        proof.size = info.installer.size;
+        if proof.digest().is_some() {
+            info.proof = proof;
+        }
+    }
+    buf_free(&mut body);
+    gui_updates_can_install(info)
 }
 
 // Keep the certificate from the chain actually accepted by WinVerifyTrust.
@@ -1022,235 +1187,126 @@ unsafe fn app_signer() -> *mut _CERT_CONTEXT {
     }
 }
 
-// Deny writers and deletion from signature verification through CreateProcess.
-unsafe fn lock_trusted_installer(path: *mut u16) -> *mut c_void {
-    let file: *mut c_void = CreateFileW(
-        path,
-        2147483648u32,
-        1u32,
-        ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
-        3u32,
-        128u32,
-        ptr::null_mut::<c_void>(),
-    );
-    if file == -1isize as *mut c_void {
-        return file;
-    }
-    let app: *mut _CERT_CONTEXT = app_signer();
-    let installer: *mut _CERT_CONTEXT = if !app.is_null() {
-        trusted_signer(path, file)
-    } else {
-        ptr::null_mut::<_CERT_CONTEXT>()
+// Verify a freshly opened handle both after download and just before launch.
+// Keep the final handle open without write/delete sharing through CreateProcess.
+unsafe fn lock_trusted_installer(path: *mut u16, proof: &ReleaseProof) -> *mut c_void {
+    const INVALID: *mut c_void = -1isize as *mut c_void;
+    let Some(digest) = proof.digest() else {
+        return INVALID;
     };
-    let ok: bool = !app.is_null()
-        && !installer.is_null()
-        && CertComparePublicKeyInfo(
-            1u32,
-            &raw mut (*(*app).pCertInfo).SubjectPublicKeyInfo,
-            &raw mut (*(*installer).pCertInfo).SubjectPublicKeyInfo,
-        ) != 0;
-    if !installer.is_null() {
-        CertFreeCertificateContext(installer);
+    let file = CreateFileW(
+        path,
+        0x80000000,
+        1,
+        ptr::null_mut(),
+        3,
+        0x00200000,
+        ptr::null_mut(),
+    );
+    if file == INVALID {
+        return INVALID;
     }
-    if !app.is_null() {
-        CertFreeCertificateContext(app);
-    }
-    if !ok {
+    let mut meta: _BY_HANDLE_FILE_INFORMATION = core::mem::zeroed();
+    if GetFileInformationByHandle(file, &mut meta) == 0
+        || meta.dwFileAttributes & (0x400 | 0x10) != 0 // reparse point or directory
+        || meta.nNumberOfLinks != 1
+        || !update_manifest::verify_installer(file, proof.size, &digest)
+    {
         CloseHandle(file);
-        return -1isize as *mut c_void;
+        return INVALID;
+    }
+    // A trusted Authenticode build still requires its matching publisher too.
+    let app = app_signer();
+    if !app.is_null() {
+        let installer = trusted_signer(path, file);
+        let matches = !installer.is_null()
+            && CertComparePublicKeyInfo(
+                1,
+                &raw mut (*(*app).pCertInfo).SubjectPublicKeyInfo,
+                &raw mut (*(*installer).pCertInfo).SubjectPublicKeyInfo,
+            ) != 0;
+        if !installer.is_null() {
+            CertFreeCertificateContext(installer);
+        }
+        CertFreeCertificateContext(app);
+        if !matches {
+            CloseHandle(file);
+            return INVALID;
+        }
     }
     file
 }
 
-// Unsigned builds can notify users and link to the official release.
-// Downloading and launching an installer still requires a trusted signer.
-pub(crate) unsafe fn gui_updates_can_install() -> bool {
-    let app = app_signer();
-    if app.is_null() {
-        return false;
-    }
-    CertFreeCertificateContext(app);
-    true
-}
-
 pub(crate) unsafe fn gui_updater_download(
     info: *mut GuiUpdateInfo,
-    out_installer_path: *mut u16,
-    out_cap: usize,
+    out: &mut PendingInstaller,
     err_buf: *mut i8,
     err_cap: usize,
 ) -> bool {
-    if !err_buf.is_null() && err_cap > 0usize {
-        *err_buf = 0i8;
+    *out = PendingInstaller::EMPTY;
+    if !err_buf.is_null() && err_cap > 0 {
+        *err_buf = 0;
     }
-    if info.is_null()
-        || !(*info).has_installer_asset
-        || (*info).download_url[0] == 0 && (*info).api_asset_url[0] == 0
-    {
+    let Some(info) = info.as_ref() else {
+        return false;
+    };
+    if !gui_updates_can_install(info) || info.proof.digest().is_none() {
         if !err_buf.is_null() {
             snprintf!(
                 err_buf,
                 err_cap,
-                cstr!("Release does not contain a Windows installer (.exe) asset.")
+                cstr!("A verified KRAM update manifest is required.")
             );
         }
         return false;
     }
-    if !gui_updates_can_install() {
-        if !err_buf.is_null() {
-            snprintf!(
-                err_buf,
-                err_cap,
-                cstr!("Automatic installation requires a trusted, signed copy of KRAM.")
-            );
-        }
+    let mut tmp_dir = [0u16; 260];
+    let n = GetTempPathW(tmp_dir.len() as u32, tmp_dir.as_mut_ptr()) as usize;
+    if n == 0 || n >= tmp_dir.len() {
         return false;
     }
-    let mut tmp_dir: [u16; 260] = [0; 260];
-    let temp_len: u32 = GetTempPathW(MAX_PATH as u32, tmp_dir.as_mut_ptr());
-    if temp_len == 0 || temp_len >= MAX_PATH as u32 {
-        return false;
-    }
-    // Sanitize version tag for safe temp filename
-    let mut wver: [u16; 64] = [0; 64];
-    let mut wi: usize = 0;
-    {
-        let mut i: usize = 0;
-        while *(&raw mut (*info).latest_version as *mut i8).wrapping_add(i) != 0
-            && wi + 1usize < 64usize
-        {
-            let c: i8 = *(&raw mut (*info).latest_version as *mut i8).wrapping_add(i);
-            if isalnum(c as u8 as i32) != 0
-                || c as i32 == b'.' as i32
-                || c as i32 == b'-' as i32
-                || c as i32 == b'_' as i32
-            {
-                *(wver.as_mut_ptr()).wrapping_add({
-                    let before = wi;
-                    wi += 1;
-                    before
-                }) = c as u16;
-            }
-            i += 1usize;
-        }
-    }
-    if wi == 0usize {
-        wcscpy(wver.as_mut_ptr(), wide!("latest"));
-    }
-    let mut final_path: [u16; 520] = [0; 520];
-    let mut part_path: [u16; 520] = [0; 520];
+    let mut final_path = [0u16; 520];
+    let mut part_path = [0u16; 520];
     let _ = swprintf!(
-        &raw mut final_path as *mut u16,
-        (MAX_PATH * 2) as usize,
-        wide!("%sKRAM-%s-%lu-%llu.exe"),
-        &raw mut tmp_dir as *mut u16,
-        &raw mut wver as *mut u16,
+        final_path.as_mut_ptr(),
+        final_path.len(),
+        wide!("%sKRAM-Update-x64-%lu-%llu.exe"),
+        tmp_dir.as_mut_ptr(),
         GetCurrentProcessId(),
         GetTickCount64()
     );
     let _ = swprintf!(
-        &raw mut part_path as *mut u16,
-        (MAX_PATH * 2) as usize,
-        wide!("%s.part"),
-        &raw mut final_path as *mut u16
-    );
-    if out_installer_path.is_null() || wcslen(final_path.as_mut_ptr()) >= out_cap {
-        return false;
-    }
-    let mut tok: [u16; 256] = [0; 256];
-    let has_tok: bool = get_optional_github_token(tok.as_mut_ptr(), 256usize);
-    let mut dl_url: [u16; 2048] = [0; 2048];
-    if has_tok && (*info).api_asset_url[0] != 0 {
-        // Resolve signed download Location using GitHub API asset endpoint (works for private repos)
-        let mut api_w: [u16; 1024] = [0; 1024];
-        let mut hdrs: [u16; 512] = [0; 512];
-        gui_a2w(
-            &raw mut (*info).api_asset_url as *mut i8,
-            api_w.as_mut_ptr(),
-            1024,
-        );
-        let _ = swprintf!(&raw mut hdrs as *mut u16, 512usize, wide!("Accept: application/octet-stream\r\nX-GitHub-Api-Version: 2022-11-28\r\nAuthorization: Bearer %s\r\n"), &raw mut tok as *mut u16);
-        let mut st: u32 = 0;
-        if winhttp_get_to_buf(
-            &raw mut api_w as *mut u16,
-            &raw mut hdrs as *mut u16,
-            &raw mut st,
-            HttpTarget::Location(&mut dl_url),
-            err_buf,
-            err_cap,
-        ) && (st == 301u32 || st == 302u32 || st == 303u32 || st == 307u32 || st == 308u32)
-            && dl_url[0] != 0
-        {
-        } else {
-            dl_url[0] = 0u16;
-        }
-    }
-    if dl_url[0] == 0 {
-        gui_a2w(
-            &raw mut (*info).download_url as *mut i8,
-            dl_url.as_mut_ptr(),
-            2048,
-        );
-    }
-    let mut got_bytes: u64 = 0;
-    if !winhttp_download_file(
-        dl_url.as_mut_ptr(),
-        ptr::null_mut::<u16>(),
         part_path.as_mut_ptr(),
-        &raw mut got_bytes,
+        part_path.len(),
+        wide!("%s.part"),
+        final_path.as_mut_ptr()
+    );
+
+    let mut url = [0u16; 2048];
+    asset_url(info, false, &mut url);
+    if !winhttp_download_file(
+        url.as_mut_ptr(),
+        part_path.as_mut_ptr(),
+        info.proof.size,
         err_buf,
         err_cap,
     ) {
         return false;
     }
-    let mut valid_pe: bool = false;
-    if got_bytes >= 65536u64 && ((*info).asset_size == 0u64 || got_bytes == (*info).asset_size) {
-        let hf: *mut c_void = CreateFileW(
-            part_path.as_mut_ptr(),
-            2147483648u32,
-            1u32,
-            ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
-            3u32,
-            128u32,
-            ptr::null_mut::<c_void>(),
-        );
-        if hf != -1isize as *mut c_void {
-            let mut mz: [u8; 2] = [0; 2];
-            let mut rd: u32 = 0;
-            if ReadFile(
-                hf,
-                mz.as_mut_ptr() as *mut c_void,
-                2u32,
-                &raw mut rd,
-                ptr::null_mut::<_OVERLAPPED>(),
-            ) != 0
-                && rd == 2u32
-                && mz[0] as i32 == b'M' as i32
-                && mz[1] as i32 == b'Z' as i32
-            {
-                valid_pe = true;
-            }
-            CloseHandle(hf);
-        }
-    }
-    let verified: *mut c_void = if valid_pe {
-        lock_trusted_installer(part_path.as_mut_ptr())
-    } else {
-        -1isize as *mut c_void
-    };
+    let verified = lock_trusted_installer(part_path.as_mut_ptr(), &info.proof);
     if verified == -1isize as *mut c_void {
         DeleteFileW(part_path.as_mut_ptr());
         if !err_buf.is_null() {
             snprintf!(
                 err_buf,
                 err_cap,
-                cstr!("The update failed its file or publisher signature check.")
+                cstr!("The installer failed its KRAM update verification.")
             );
         }
         return false;
     }
     CloseHandle(verified);
-    if MoveFileExW(part_path.as_mut_ptr(), final_path.as_mut_ptr(), 8u32) == 0 {
+    if MoveFileExW(part_path.as_mut_ptr(), final_path.as_mut_ptr(), 8) == 0 {
         DeleteFileW(part_path.as_mut_ptr());
         if !err_buf.is_null() {
             snprintf!(
@@ -1261,26 +1317,23 @@ pub(crate) unsafe fn gui_updater_download(
         }
         return false;
     }
-    if !out_installer_path.is_null() && out_cap > 0usize {
-        wcsncpy(
-            out_installer_path,
-            final_path.as_mut_ptr(),
-            out_cap - 1usize,
-        );
-        *out_installer_path.wrapping_add(out_cap - 1usize) = 0u16;
-    }
+    *out = PendingInstaller {
+        path: final_path,
+        proof: info.proof,
+    };
     true
 }
 
 pub(crate) unsafe fn gui_updater_launch_installer(
-    installer_path: *mut u16,
+    installer: &PendingInstaller,
     err_buf: *mut i8,
     err_cap: usize,
 ) -> bool {
     if !err_buf.is_null() && err_cap > 0usize {
         *err_buf = 0i8;
     }
-    if installer_path.is_null() || *installer_path == 0 {
+    let installer_path = installer.path.as_ptr().cast_mut();
+    if installer.is_empty() || installer.path[519] != 0 {
         if !err_buf.is_null() {
             snprintf!(err_buf, err_cap, cstr!("Missing installer path."));
         }
@@ -1307,13 +1360,13 @@ pub(crate) unsafe fn gui_updater_launch_installer(
         0,
         size_of::<_PROCESS_INFORMATION>(),
     );
-    let verified: *mut c_void = lock_trusted_installer(installer_path);
+    let verified: *mut c_void = lock_trusted_installer(installer_path, &installer.proof);
     if verified == -1isize as *mut c_void {
         if !err_buf.is_null() {
             snprintf!(
                 err_buf,
                 err_cap,
-                cstr!("Update blocked. The KRAM publisher signature could not be verified.")
+                cstr!("Update blocked. The installer no longer matches the verified KRAM release.")
             );
         }
         return false;
@@ -1346,4 +1399,66 @@ pub(crate) unsafe fn gui_updater_launch_installer(
         );
     }
     false
+}
+
+#[cfg(test)]
+mod updater_tests {
+    use super::*;
+    fn release(json: &core::ffi::CStr) -> Option<GuiUpdateInfo> {
+        let mut info: GuiUpdateInfo = unsafe { core::mem::zeroed() };
+        unsafe { read_release(json.as_ptr().cast_mut(), &mut info) }.then_some(info)
+    }
+
+    #[test]
+    fn metadata_alone_never_allows_installation() {
+        let mut info = release(cr#"{"tag_name":"v999999.0.0","assets":[{"name":"KRAM-Update-x64.txt","id":7,"size":240},{"name":"KRAM-Setup-999999.0.0-x64.exe","size":85000,"id":93}]}"#).unwrap();
+        assert!(info.update_available && info.has_installer_asset);
+        assert_eq!((info.installer.id, info.installer.size), (93, 85000));
+        assert_eq!(info.manifest.id, 7);
+        assert!(!gui_updates_can_install(&info));
+        let mut pending = PendingInstaller::EMPTY;
+        let mut error = [0i8; 256];
+        assert!(!unsafe {
+            gui_updater_download(&mut info, &mut pending, error.as_mut_ptr(), error.len())
+        });
+        assert!(pending.is_empty());
+        assert_ne!(error[0], 0);
+        let unsigned = release(cr#"{"tag_name":"v999999.0.0","assets":[{"name":"KRAM-Setup-999999.0.0-x64.exe","size":85000,"id":93}]}"#).unwrap();
+        assert!(unsigned.has_installer_asset && !gui_updates_can_install(&unsigned));
+    }
+
+    #[test]
+    fn only_exact_release_assets_are_eligible() {
+        let wrong = release(cr#"{"tag_name":"v999999.0.0","assets":[{"name":"KRAM-Setup-1.0.0-x64.exe"},{"name":"KRAM-Setup-999999.0.0-arm64.exe"}]}"#).unwrap();
+        assert!(wrong.update_available && !wrong.has_installer_asset);
+        assert!(
+            !release(cr#"{"tag_name":"v0.0.1"}"#)
+                .unwrap()
+                .update_available
+        );
+        for bad in [
+            cr#"{"tag_name":"v999999.0.0","assets":[{"name":"KRAM-Update-x64.txt","id":1,"size":240},{"name":"KRAM-Update-x64.txt","id":2,"size":240}]}"#,
+            cr#"{"tag_name":"v999999.0.0\u0000more","assets":[]}"#,
+            cr#"{"tag_name":"v999999.0.0-beta","assets":[]}"#,
+            cr#"{"tag_name":"v999999.0.0","assets":[{"name":"KRAM-Update-x64.txt","id":1,"size":24.0}]}"#,
+        ] {assert!(release(bad).is_none());}
+    }
+
+    #[test]
+    fn cleanup_only_matches_generated_downloads() {
+        let matches = |s: &str| is_download_name(&s.encode_utf16().collect::<Vec<_>>());
+        assert!(matches("KRAM-Update-x64-456-123.exe"));
+        assert!(matches(
+            "KRAM-Update-x64-4294967295-18446744073709551615.exe.part"
+        ));
+        for other in [
+            "KRAM-Update-x64--123.exe",
+            "KRAM-Update-x64-3-4-5.exe",
+            "KRAM-Update-x64-1-20.exe.bak",
+            "KRAM-Update-x64-copy.exe",
+            "KRAM-Setup-1.3.1-x64.exe",
+        ] {
+            assert!(!matches(other));
+        }
+    }
 }

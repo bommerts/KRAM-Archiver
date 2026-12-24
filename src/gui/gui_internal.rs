@@ -55,22 +55,6 @@ pub(crate) struct GuiShellStatus {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct GuiUpdateInfo {
-    pub(crate) checked: bool,
-    pub(crate) update_available: bool,
-    pub(crate) has_installer_asset: bool,
-    pub(crate) latest_tag: [i8; 64],
-    pub(crate) latest_version: [i8; 64],
-    pub(crate) asset_name: [i8; 160],
-    pub(crate) download_url: [i8; 512],
-    pub(crate) api_asset_url: [i8; 512],
-    pub(crate) release_url: [i8; 512],
-    pub(crate) asset_size: u64,
-    pub(crate) error: [i8; 256],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct GuiPackCfg {
     pub(crate) out_path: [i8; 4096],
     pub(crate) fmt: i32,

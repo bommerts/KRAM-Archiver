@@ -59,9 +59,16 @@ jobs:
         shell: pwsh
         run: |
           rustc --version
-          cargo test --locked --release --bin kram
+          cargo test --locked --release --bin kram --features standalone
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\build.ps1
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $version = (Get-Item .\kram.exe).VersionInfo.ProductVersion
+            $env:KRAM_TEST_MANIFEST = (Resolve-Path .\dist\KRAM-Update-x64.txt).Path
+            $env:KRAM_TEST_INSTALLER = (Resolve-Path ".\dist\KRAM-Setup-$version-x64.exe").Path
+            cargo test --locked --release --bin kram --features standalone pinned_release_fixture -- --ignored
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           .\tests\desktop.ps1 -Combined -Files 1000 -Runs 1 -Sort
           .\tests\regression.ps1
           .\build.ps1 -Installer
@@ -95,13 +102,14 @@ jobs:
           set -euo pipefail
           version=$(dpkg-parsechangelog -SVersion)
           test "v$version" = "$GITHUB_REF_NAME"
+          pwsh -NoProfile -File ./packaging/windows/update-manifest.ps1 -Verify -ExpectedVersion "$version"
           cd dist
           deb="kram_${version}_amd64.deb"
           sha256sum "KRAM-Setup-$version-x64.exe" "$deb" | cmp - SHA256SUMS.txt
           test "$(dpkg-deb -f "$deb" Version)" = "$version"
           dpkg-deb -x "$deb" "$RUNNER_TEMP/release"
           test "$("$RUNNER_TEMP/release/usr/bin/kram" --version)" = "kram $version"
-      - name: Publish the same installers and checksums as the source tree
+      - name: Publish the committed installers, checksums and signed update manifest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -109,4 +117,5 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" --verify-tag --latest \
             --title "KRAM Archiver $version" --notes-from-tag \
-            "dist/KRAM-Setup-$version-x64.exe" "dist/kram_${version}_amd64.deb" dist/SHA256SUMS.txt
+            "dist/KRAM-Setup-$version-x64.exe" "dist/kram_${version}_amd64.deb" \
+            dist/SHA256SUMS.txt dist/KRAM-Update-x64.txt
