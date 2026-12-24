@@ -170,57 +170,154 @@ unsafe extern "C" fn pipe_zip_compress(
     true
 }
 
+#[inline(always)]
+unsafe fn zip_put_u16le(p: &mut *mut u8, v: u16) {
+    (*p).cast::<u16>().write_unaligned(v.to_le());
+    *p = (*p).add(2);
+}
+
+#[inline(always)]
+unsafe fn zip_put_u32le(p: &mut *mut u8, v: u32) {
+    (*p).cast::<u32>().write_unaligned(v.to_le());
+    *p = (*p).add(4);
+}
+
+#[inline(always)]
+unsafe fn zip_put_u64le(p: &mut *mut u8, v: u64) {
+    (*p).cast::<u64>().write_unaligned(v.to_le());
+    *p = (*p).add(8);
+}
+
+// Unified LFH and CD header serializer writing directly into a caller-owned
+// KramBuf with a single upfront reserve (74 + name.len() max bytes).
+#[allow(clippy::too_many_arguments)]
+unsafe fn zip_append_record(
+    out: &mut KramBuf,
+    name: &[u8],
+    method: u16,
+    dos_time: u32,
+    crc: u32,
+    packed: u64,
+    raw: u64,
+    offset: u64,
+    central: bool,
+) {
+    let large = packed >= u32::MAX as u64 || raw >= u32::MAX as u64;
+    let distant = offset >= u32::MAX as u64;
+    let ver_needed: u16 = if large || distant { 45 } else { 20 };
+    let mut body: u16 = if large { 16 } else { 0 };
+    if central && distant {
+        body += 8;
+    }
+    let extra_len: u16 = if body == 0 { 0 } else { body + 4 };
+    out.reserve(74 + name.len());
+    let mut p = out.data.add(out.len);
+    if central {
+        zip_put_u32le(&mut p, 33639248u32);
+        // Unix/portable creator
+        zip_put_u16le(&mut p, (3u16 << 8) | ver_needed);
+    } else {
+        zip_put_u32le(&mut p, 67324752u32);
+    }
+    zip_put_u16le(&mut p, ver_needed);
+    // UTF-8 filename flag
+    zip_put_u16le(&mut p, 2048u16);
+    zip_put_u16le(&mut p, method);
+    zip_put_u32le(&mut p, dos_time);
+    zip_put_u32le(&mut p, crc);
+    zip_put_u32le(&mut p, if large { u32::MAX } else { packed as u32 });
+    zip_put_u32le(&mut p, if large { u32::MAX } else { raw as u32 });
+    zip_put_u16le(&mut p, name.len() as u16);
+    zip_put_u16le(&mut p, extra_len);
+    if central {
+        // comment len (2) + disk start (2) + internal attr (2) + external attr (4)
+        zip_put_u64le(&mut p, 0u64);
+        zip_put_u16le(&mut p, 0u16);
+        zip_put_u32le(&mut p, if distant { u32::MAX } else { offset as u32 });
+    }
+    ptr::copy_nonoverlapping(name.as_ptr(), p, name.len());
+    p = p.add(name.len());
+    if body > 0 {
+        zip_put_u16le(&mut p, 1u16);
+        zip_put_u16le(&mut p, body);
+        if large {
+            zip_put_u64le(&mut p, raw);
+            zip_put_u64le(&mut p, packed);
+        }
+        if central && distant {
+            zip_put_u64le(&mut p, offset);
+        }
+    }
+    out.len = p.offset_from(out.data) as usize;
+}
+
+unsafe fn zip_append_end(
+    out: &mut KramBuf,
+    count: usize,
+    cd_size: u64,
+    cd_offset: u64,
+    z64_off: u64,
+    need_zip64: bool,
+) {
+    out.reserve(98);
+    let mut p = out.data.add(out.len);
+    if need_zip64 {
+        zip_put_u32le(&mut p, 101075792u32);
+        zip_put_u64le(&mut p, 44u64);
+        zip_put_u16le(&mut p, 45u16);
+        zip_put_u16le(&mut p, 45u16);
+        zip_put_u64le(&mut p, 0u64);
+        zip_put_u64le(&mut p, count as u64);
+        zip_put_u64le(&mut p, count as u64);
+        zip_put_u64le(&mut p, cd_size);
+        zip_put_u64le(&mut p, cd_offset);
+        zip_put_u32le(&mut p, 117853008u32);
+        zip_put_u32le(&mut p, 0u32);
+        zip_put_u64le(&mut p, z64_off);
+        zip_put_u32le(&mut p, 1u32);
+    }
+    // End of Central Directory
+    zip_put_u32le(&mut p, 101010256u32);
+    zip_put_u32le(&mut p, 0u32);
+    let n = count.min(65535) as u16;
+    zip_put_u16le(&mut p, n);
+    zip_put_u16le(&mut p, n);
+    zip_put_u32le(&mut p, cd_size.min(u32::MAX as u64) as u32);
+    zip_put_u32le(&mut p, cd_offset.min(u32::MAX as u64) as u32);
+    zip_put_u16le(&mut p, 0u16);
+    out.len = p.offset_from(out.data) as usize;
+}
+
 unsafe extern "C" fn pipe_zip_emit(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
     let ctx: *mut ZipPackCtx = arg.cast::<ZipPackCtx>();
     let w: *mut ZipPackWork = slot.cast::<ZipPackWork>();
     let item: *mut KramInFile = (*(*ctx).list).items.wrapping_add(i);
     let name: *mut i8 = (*item).rel_path;
-    let nlen: u16 = strlen(name) as u16;
+    let nlen: usize = strlen(name);
+    if nlen == 0 || nlen > 65535 {
+        return false;
+    }
+    let name_bytes = core::slice::from_raw_parts(name.cast::<u8>(), nlen);
     let dostime: u32 = (*item).dos_time;
-    let dos_t: u16 = (dostime & 65535u32) as u16;
-    let dos_d: u16 = (dostime >> 16) as u16;
     let lfh_off: u64 = (*ctx).out_off;
     let csz: u64 = (*w).comp.len as u64;
     let usz: u64 = (*w).raw_size;
-    let entry_z64_sz: bool = csz >= u32::MAX as u64 || usz >= u32::MAX as u64;
-    let entry_z64_off: bool = lfh_off >= u32::MAX as u64;
-    if entry_z64_sz || entry_z64_off {
+    if csz >= u32::MAX as u64 || usz >= u32::MAX as u64 || lfh_off >= u32::MAX as u64 {
         (*ctx).need_zip64 = true;
     }
     // Local File Header
-    let ver_needed: u16 = (if entry_z64_sz || entry_z64_off {
-        45
-    } else {
-        20
-    }) as u16;
-    let flags: u16 = 2048;
-    // UTF-8 filename
-    let lfh_extra_len: u16 = (if entry_z64_sz { 20 } else { 0 }) as u16;
     (*ctx).lfh.len = 0usize;
-    buf_append_u32le(&raw mut (*ctx).lfh, 67324752u32);
-    buf_append_u16le(&raw mut (*ctx).lfh, ver_needed);
-    buf_append_u16le(&raw mut (*ctx).lfh, flags);
-    buf_append_u16le(&raw mut (*ctx).lfh, (*w).method);
-    buf_append_u16le(&raw mut (*ctx).lfh, dos_t);
-    buf_append_u16le(&raw mut (*ctx).lfh, dos_d);
-    buf_append_u32le(&raw mut (*ctx).lfh, (*w).crc);
-    buf_append_u32le(
-        &raw mut (*ctx).lfh,
-        if entry_z64_sz { u32::MAX } else { csz as u32 },
+    zip_append_record(
+        &mut (*ctx).lfh,
+        name_bytes,
+        (*w).method,
+        dostime,
+        (*w).crc,
+        csz,
+        usz,
+        lfh_off,
+        false,
     );
-    buf_append_u32le(
-        &raw mut (*ctx).lfh,
-        if entry_z64_sz { u32::MAX } else { usz as u32 },
-    );
-    buf_append_u16le(&raw mut (*ctx).lfh, nlen);
-    buf_append_u16le(&raw mut (*ctx).lfh, lfh_extra_len);
-    buf_append(&raw mut (*ctx).lfh, name.cast::<c_void>(), nlen as usize);
-    if entry_z64_sz {
-        buf_append_u16le(&raw mut (*ctx).lfh, 1u16);
-        buf_append_u16le(&raw mut (*ctx).lfh, 16u16);
-        buf_append_u64le(&raw mut (*ctx).lfh, usz);
-        buf_append_u64le(&raw mut (*ctx).lfh, csz);
-    }
     if !zip_write_bytes(
         (*ctx).fp,
         (*ctx).lfh.data as *mut c_void,
@@ -236,60 +333,17 @@ unsafe extern "C" fn pipe_zip_emit(i: usize, slot: *mut c_void, arg: *mut c_void
     }
     (*ctx).total_raw += usz;
     // Central Directory Header
-    let cd_z64_body: u16 =
-        ((if entry_z64_sz { 16 } else { 0 }) + (if entry_z64_off { 8 } else { 0 })) as u16;
-    let cd_extra_len: u16 = (if cd_z64_body != 0 {
-        (4 + cd_z64_body as i32) as u16 as i32
-    } else {
-        0
-    }) as u16;
-    buf_append_u32le(&raw mut (*ctx).cd, 33639248u32);
-    buf_append_u16le(&raw mut (*ctx).cd, (3u32 << 8 | ver_needed as u32) as u16);
-    // Unix/portable creator
-    buf_append_u16le(&raw mut (*ctx).cd, ver_needed);
-    buf_append_u16le(&raw mut (*ctx).cd, flags);
-    buf_append_u16le(&raw mut (*ctx).cd, (*w).method);
-    buf_append_u16le(&raw mut (*ctx).cd, dos_t);
-    buf_append_u16le(&raw mut (*ctx).cd, dos_d);
-    buf_append_u32le(&raw mut (*ctx).cd, (*w).crc);
-    buf_append_u32le(
-        &raw mut (*ctx).cd,
-        if entry_z64_sz { u32::MAX } else { csz as u32 },
+    zip_append_record(
+        &mut (*ctx).cd,
+        name_bytes,
+        (*w).method,
+        dostime,
+        (*w).crc,
+        csz,
+        usz,
+        lfh_off,
+        true,
     );
-    buf_append_u32le(
-        &raw mut (*ctx).cd,
-        if entry_z64_sz { u32::MAX } else { usz as u32 },
-    );
-    buf_append_u16le(&raw mut (*ctx).cd, nlen);
-    buf_append_u16le(&raw mut (*ctx).cd, cd_extra_len);
-    buf_append_u16le(&raw mut (*ctx).cd, 0u16);
-    // comment len
-    buf_append_u16le(&raw mut (*ctx).cd, 0u16);
-    // disk start
-    buf_append_u16le(&raw mut (*ctx).cd, 0u16);
-    // internal attr
-    buf_append_u32le(&raw mut (*ctx).cd, 0u32);
-    // external attr
-    buf_append_u32le(
-        &raw mut (*ctx).cd,
-        if entry_z64_off {
-            u32::MAX
-        } else {
-            lfh_off as u32
-        },
-    );
-    buf_append(&raw mut (*ctx).cd, name.cast::<c_void>(), nlen as usize);
-    if cd_z64_body as i32 > 0 {
-        buf_append_u16le(&raw mut (*ctx).cd, 1u16);
-        buf_append_u16le(&raw mut (*ctx).cd, cd_z64_body);
-        if entry_z64_sz {
-            buf_append_u64le(&raw mut (*ctx).cd, usz);
-            buf_append_u64le(&raw mut (*ctx).cd, csz);
-        }
-        if entry_z64_off {
-            buf_append_u64le(&raw mut (*ctx).cd, lfh_off);
-        }
-    }
     true
 }
 
@@ -391,60 +445,14 @@ pub(crate) unsafe fn zip_arc_pack_list(
         }
         buf_free(&raw mut ctx.cd);
         ctx.lfh.len = 0usize;
-        if ctx.need_zip64 {
-            let z64_off: u64 = ctx.out_off;
-            buf_append_u32le(&raw mut ctx.lfh, 101075792u32);
-            buf_append_u64le(&raw mut ctx.lfh, 44u64);
-            buf_append_u16le(&raw mut ctx.lfh, 45u16);
-            buf_append_u16le(&raw mut ctx.lfh, 45u16);
-            buf_append_u32le(&raw mut ctx.lfh, 0u32);
-            buf_append_u32le(&raw mut ctx.lfh, 0u32);
-            buf_append_u64le(&raw mut ctx.lfh, fl.count as u64);
-            buf_append_u64le(&raw mut ctx.lfh, fl.count as u64);
-            buf_append_u64le(&raw mut ctx.lfh, cd_size);
-            buf_append_u64le(&raw mut ctx.lfh, cd_offset);
-            buf_append_u32le(&raw mut ctx.lfh, 117853008u32);
-            buf_append_u32le(&raw mut ctx.lfh, 0u32);
-            buf_append_u64le(&raw mut ctx.lfh, z64_off);
-            buf_append_u32le(&raw mut ctx.lfh, 1u32);
-        }
-        // End of Central Directory
-        buf_append_u32le(&raw mut ctx.lfh, 101010256u32);
-        buf_append_u16le(&raw mut ctx.lfh, 0u16);
-        buf_append_u16le(&raw mut ctx.lfh, 0u16);
-        buf_append_u16le(
-            &raw mut ctx.lfh,
-            (if fl.count >= 65535usize {
-                65535u32
-            } else {
-                fl.count as u16 as u32
-            }) as u16,
+        zip_append_end(
+            &mut ctx.lfh,
+            fl.count,
+            cd_size,
+            cd_offset,
+            ctx.out_off,
+            ctx.need_zip64,
         );
-        buf_append_u16le(
-            &raw mut ctx.lfh,
-            (if fl.count >= 65535usize {
-                65535u32
-            } else {
-                fl.count as u16 as u32
-            }) as u16,
-        );
-        buf_append_u32le(
-            &raw mut ctx.lfh,
-            if cd_size >= u32::MAX as u64 {
-                u32::MAX
-            } else {
-                cd_size as u32
-            },
-        );
-        buf_append_u32le(
-            &raw mut ctx.lfh,
-            if cd_offset >= u32::MAX as u64 {
-                u32::MAX
-            } else {
-                cd_offset as u32
-            },
-        );
-        buf_append_u16le(&raw mut ctx.lfh, 0u16);
         if !zip_write_bytes(
             out_file.fp,
             ctx.lfh.data.cast::<c_void>(),

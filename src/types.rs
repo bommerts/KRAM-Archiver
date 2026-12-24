@@ -233,6 +233,19 @@ pub(crate) struct KramHuffDec {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct KramHuffDecSmall {
+    pub(crate) fast: [u16; 256],
+    pub(crate) first_code: [i32; 18],
+    pub(crate) max_code: [i32; 18],
+    pub(crate) sym_off: [u16; 18],
+    pub(crate) syms: [u16; 64],
+    pub(crate) max_len: i32,
+    pub(crate) single_sym: u16,
+    pub(crate) is_single: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct KramInput {
     pub(crate) fp: *mut _iobuf,
     pub(crate) len: usize,

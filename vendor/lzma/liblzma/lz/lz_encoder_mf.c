@@ -85,9 +85,51 @@ lzma_mf_find(lzma_mf *mf, uint32_t *count_ptr, lzma_match *matches)
 #define EMPTY_HASH_VALUE 0
 
 
-/// Normalization must be done when lzma_mf.offset + lzma_mf.read_pos
-/// reaches MUST_NORMALIZE_POS.
-#define MUST_NORMALIZE_POS UINT32_MAX
+// Small binary trees use 24-bit absolute positions. Normalize before
+// overflow, preserving all in-window distances and the empty sentinel.
+static lzma_always_inline bool
+compact_tree(uint32_t size)
+{
+#if defined(KRAM_LZMA_WINDOW) && !defined(WORDS_BIGENDIAN)
+	return size <= (1U << 22);
+#else
+	(void)size;
+	return false;
+#endif
+}
+
+#ifdef KRAM_LZMA_WINDOW
+// Keep sons_count in logical entries for memory budgeting. One padding
+// byte allows the final three-byte link to use a masked 32-bit load.
+extern size_t
+kram_tree_bytes(const lzma_mf *mf)
+{
+	if (compact_tree(mf->cyclic_size) && mf->sons_count > mf->cyclic_size)
+		return (size_t)mf->sons_count * 3 + 1;
+	return (size_t)mf->sons_count * sizeof(uint32_t);
+}
+#endif
+
+static lzma_always_inline uint32_t
+normalize_pos(const lzma_mf *mf)
+{
+	return compact_tree(mf->cyclic_size) && mf->sons_count > mf->cyclic_size
+			? 0xFFFFFF : UINT32_MAX;
+}
+
+static lzma_always_inline uint32_t
+tree_get(const uint8_t *p, unsigned width)
+{
+	uint32_t value;
+	memcpy(&value, p, sizeof(value));
+	return width == 3 ? value & 0xFFFFFF : value;
+}
+
+static lzma_always_inline void
+tree_set(uint8_t *p, unsigned width, uint32_t value)
+{
+	memcpy(p, &value, width);
+}
 
 
 /// \brief      Normalizes hash values
@@ -106,12 +148,12 @@ lzma_mf_find(lzma_mf *mf, uint32_t *count_ptr, lzma_match *matches)
 static void
 normalize(lzma_mf *mf)
 {
-	assert(mf->read_pos + mf->offset == MUST_NORMALIZE_POS);
+	assert(mf->read_pos + mf->offset == normalize_pos(mf));
 
 	// In future we may not want to touch the lowest bits, because there
 	// may be match finders that use larger resolution than one byte.
 	const uint32_t subvalue
-			= (MUST_NORMALIZE_POS - mf->cyclic_size);
+			= (normalize_pos(mf) - mf->cyclic_size);
 				// & ~((UINT32_C(1) << 10) - 1);
 
 	for (uint32_t i = 0; i < mf->hash_count; ++i) {
@@ -121,6 +163,16 @@ normalize(lzma_mf *mf)
 			mf->hash[i] = EMPTY_HASH_VALUE;
 		else
 			mf->hash[i] -= subvalue;
+	}
+
+	if (normalize_pos(mf) != UINT32_MAX) {
+		uint8_t *p = (uint8_t *)mf->son;
+		for (uint32_t i = 0; i < mf->sons_count; ++i, p += 3) {
+			const uint32_t v = tree_get(p, 3);
+			tree_set(p, 3, v <= subvalue ? 0 : v - subvalue);
+		}
+		mf->offset -= subvalue;
+		return;
 	}
 
 	for (uint32_t i = 0; i < mf->sons_count; ++i) {
@@ -154,7 +206,7 @@ move_pos(lzma_mf *mf)
 	++mf->read_pos;
 	assert(mf->read_pos <= mf->write_pos);
 
-	if (unlikely(mf->read_pos + mf->offset == UINT32_MAX))
+	if (unlikely(mf->read_pos + mf->offset == normalize_pos(mf)))
 		normalize(mf);
 }
 
@@ -446,8 +498,8 @@ lzma_mf_hc4_skip(lzma_mf *mf, uint32_t amount)
 /////////////////
 
 #if defined(HAVE_MF_BT2) || defined(HAVE_MF_BT3) || defined(HAVE_MF_BT4)
-static lzma_match *
-bt_find_func(
+static lzma_always_inline lzma_match *
+bt_find_func(unsigned width,
 		const uint32_t len_limit,
 		const uint32_t pos,
 		const uint8_t *const cur,
@@ -459,8 +511,8 @@ bt_find_func(
 		lzma_match *matches,
 		uint32_t len_best)
 {
-	uint32_t *ptr0 = son + (cyclic_pos << 1) + 1;
-	uint32_t *ptr1 = son + (cyclic_pos << 1);
+	uint8_t *ptr1 = (uint8_t *)son + (size_t)cyclic_pos * 2 * width;
+	uint8_t *ptr0 = ptr1 + width;
 
 	uint32_t len0 = 0;
 	uint32_t len1 = 0;
@@ -468,52 +520,51 @@ bt_find_func(
 	while (true) {
 		const uint32_t delta = pos - cur_match;
 		if (depth-- == 0 || delta >= cyclic_size) {
-			*ptr0 = EMPTY_HASH_VALUE;
-			*ptr1 = EMPTY_HASH_VALUE;
+			tree_set(ptr0, width, EMPTY_HASH_VALUE);
+			tree_set(ptr1, width, EMPTY_HASH_VALUE);
 			return matches;
 		}
 
-		uint32_t *const pair = son + ((cyclic_pos - delta
-				+ (delta > cyclic_pos ? cyclic_size : 0))
-				<< 1);
+		uint8_t *const pair = (uint8_t *)son + (size_t)(cyclic_pos - delta
+				+ (delta > cyclic_pos ? cyclic_size : 0)) * 2 * width;
 
 		const uint8_t *const pb = cur - delta;
-		uint32_t len = my_min(len0, len1);
+#if defined(__clang__) || defined(__GNUC__)
+		__builtin_prefetch(pair, 0, 1);
+#endif
+		const uint32_t len = lzma_memcmplen(pb, cur,
+				my_min(len0, len1), len_limit);
 
-		if (pb[len] == cur[len]) {
-			len = lzma_memcmplen(pb, cur, len + 1, len_limit);
+		if (len_best < len) {
+			len_best = len;
+			matches->len = len;
+			matches->dist = delta - 1;
+			++matches;
 
-			if (len_best < len) {
-				len_best = len;
-				matches->len = len;
-				matches->dist = delta - 1;
-				++matches;
-
-				if (len == len_limit) {
-					*ptr1 = pair[0];
-					*ptr0 = pair[1];
-					return matches;
-				}
+			if (len == len_limit) {
+				tree_set(ptr1, width, tree_get(pair, width));
+				tree_set(ptr0, width, tree_get(pair + width, width));
+				return matches;
 			}
 		}
 
 		if (pb[len] < cur[len]) {
-			*ptr1 = cur_match;
-			ptr1 = pair + 1;
-			cur_match = *ptr1;
+			tree_set(ptr1, width, cur_match);
+			ptr1 = pair + width;
+			cur_match = tree_get(ptr1, width);
 			len1 = len;
 		} else {
-			*ptr0 = cur_match;
+			tree_set(ptr0, width, cur_match);
 			ptr0 = pair;
-			cur_match = *ptr0;
+			cur_match = tree_get(ptr0, width);
 			len0 = len;
 		}
 	}
 }
 
 
-static void
-bt_skip_func(
+static lzma_always_inline void
+bt_skip_func(unsigned width,
 		const uint32_t len_limit,
 		const uint32_t pos,
 		const uint8_t *const cur,
@@ -523,8 +574,8 @@ bt_skip_func(
 		const uint32_t cyclic_pos,
 		const uint32_t cyclic_size)
 {
-	uint32_t *ptr0 = son + (cyclic_pos << 1) + 1;
-	uint32_t *ptr1 = son + (cyclic_pos << 1);
+	uint8_t *ptr1 = (uint8_t *)son + (size_t)cyclic_pos * 2 * width;
+	uint8_t *ptr0 = ptr1 + width;
 
 	uint32_t len0 = 0;
 	uint32_t len1 = 0;
@@ -532,50 +583,61 @@ bt_skip_func(
 	while (true) {
 		const uint32_t delta = pos - cur_match;
 		if (depth-- == 0 || delta >= cyclic_size) {
-			*ptr0 = EMPTY_HASH_VALUE;
-			*ptr1 = EMPTY_HASH_VALUE;
+			tree_set(ptr0, width, EMPTY_HASH_VALUE);
+			tree_set(ptr1, width, EMPTY_HASH_VALUE);
 			return;
 		}
 
-		uint32_t *pair = son + ((cyclic_pos - delta
-				+ (delta > cyclic_pos ? cyclic_size : 0))
-				<< 1);
+		uint8_t *const pair = (uint8_t *)son + (size_t)(cyclic_pos - delta
+				+ (delta > cyclic_pos ? cyclic_size : 0)) * 2 * width;
 		const uint8_t *pb = cur - delta;
-		uint32_t len = my_min(len0, len1);
+#if defined(__clang__) || defined(__GNUC__)
+		__builtin_prefetch(pair, 0, 1);
+#endif
+		const uint32_t len = lzma_memcmplen(pb, cur,
+				my_min(len0, len1), len_limit);
 
-		if (pb[len] == cur[len]) {
-			len = lzma_memcmplen(pb, cur, len + 1, len_limit);
-
-			if (len == len_limit) {
-				*ptr1 = pair[0];
-				*ptr0 = pair[1];
-				return;
-			}
+		if (len == len_limit) {
+			tree_set(ptr1, width, tree_get(pair, width));
+			tree_set(ptr0, width, tree_get(pair + width, width));
+			return;
 		}
 
 		if (pb[len] < cur[len]) {
-			*ptr1 = cur_match;
-			ptr1 = pair + 1;
-			cur_match = *ptr1;
+			tree_set(ptr1, width, cur_match);
+			ptr1 = pair + width;
+			cur_match = tree_get(ptr1, width);
 			len1 = len;
 		} else {
-			*ptr0 = cur_match;
+			tree_set(ptr0, width, cur_match);
 			ptr0 = pair;
-			cur_match = *ptr0;
+			cur_match = tree_get(ptr0, width);
 			len0 = len;
 		}
 	}
 }
 
 
+#define bt_narrow(...) bt_find_func(3, __VA_ARGS__)
+#define bt_wide(...) bt_find_func(4, __VA_ARGS__)
 #define bt_find(len_best) \
-	call_find(bt_find_func, len_best)
+do { \
+	if (compact_tree(mf->cyclic_size)) \
+		call_find(bt_narrow, len_best); \
+	else \
+		call_find(bt_wide, len_best); \
+} while (0)
 
+#define bt_skip_width(width) \
+	bt_skip_func(width, len_limit, pos, cur, cur_match, mf->depth, \
+			mf->son, mf->cyclic_pos, \
+			mf->cyclic_size)
 #define bt_skip() \
 do { \
-	bt_skip_func(len_limit, pos, cur, cur_match, mf->depth, \
-			mf->son, mf->cyclic_pos, \
-			mf->cyclic_size); \
+	if (compact_tree(mf->cyclic_size)) \
+		bt_skip_width(3); \
+	else \
+		bt_skip_width(4); \
 	move_pos(mf); \
 } while (0)
 

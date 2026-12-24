@@ -86,34 +86,52 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn coefficients(block: &[i32]) -> [i16; ORDER] {
+fn coefficients(block: &[i32], x: &mut [f64]) -> [i16; ORDER] {
     // Taper both ends for the fit. Encode the original samples below.
     let n = block.len();
-    let mut x = [0.0; BLOCK + ORDER];
-    for (dst, &v) in x.iter_mut().zip(block) {
+    let x = &mut x[..n + ORDER];
+    for (dst, &v) in x[..n].iter_mut().zip(block) {
         *dst = f64::from(v);
     }
+    x[n..n + ORDER].fill(0.0);
     let edge = n / 32;
-    for i in 0..edge {
-        let weight = i as f64 / edge as f64;
-        x[i] *= weight;
-        x[n - 1 - i] *= weight;
-    }
-    // Process all lags together so independent sums can use SIMD. The
-    // zero tail keeps the final window in bounds. Keep sample order and
-    // separate multiply/add operations to match the C encoder exactly.
-    let mut r = [0.0; ORDER + 1];
-    for window in x.windows(ORDER + 1).take(n) {
-        for (sum, &v) in r.iter_mut().zip(window) {
-            *sum += v * window[0];
+    if edge > 0 {
+        let edge_f = edge as f64;
+        for i in 0..edge {
+            let weight = i as f64 / edge_f;
+            x[i] *= weight;
+            x[n - 1 - i] *= weight;
         }
     }
-    if r[0] < 1.0 {
+    // Keep sample order and separate multiply/add operations to match the
+    // reference encoder bit-for-bit. The zero tail keeps the final window in
+    // bounds.
+    let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut r6, mut r7, mut r8, mut r9, mut r10) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let xp = x.as_ptr();
+    for i in 0..n {
+        // SAFETY: x has length n + ORDER, so i + ORDER < x.len().
+        unsafe {
+            let v0 = *xp.add(i);
+            r0 += v0 * v0;
+            r1 += *xp.add(i + 1) * v0;
+            r2 += *xp.add(i + 2) * v0;
+            r3 += *xp.add(i + 3) * v0;
+            r4 += *xp.add(i + 4) * v0;
+            r5 += *xp.add(i + 5) * v0;
+            r6 += *xp.add(i + 6) * v0;
+            r7 += *xp.add(i + 7) * v0;
+            r8 += *xp.add(i + 8) * v0;
+            r9 += *xp.add(i + 9) * v0;
+            r10 += *xp.add(i + 10) * v0;
+        }
+    }
+    if r0 < 1.0 {
         return [0; ORDER];
     }
 
     // Levinson-Durbin with a small stability margin for periodic audio.
-    r[0] *= 1.000001;
+    let r = [r0 * 1.000001, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10];
     let mut a = [0.0; ORDER + 1];
     let mut error = r[0];
     for m in 1..=ORDER {
@@ -153,8 +171,11 @@ fn partitions(n: usize) -> impl Iterator<Item = usize> {
     (0..PARTS.min(n)).map(move |i| n / PARTS + usize::from(i < n % PARTS))
 }
 
-fn encode_partition(bits: &mut BitWriter<'_>, residuals: &[i32]) -> Option<()> {
-    let mut values = [0u32; BLOCK / PARTS];
+fn encode_partition(
+    bits: &mut BitWriter<'_>,
+    residuals: &[i32],
+    values: &mut [u32; BLOCK / PARTS],
+) -> Option<()> {
     let encoded = &mut values[..residuals.len()];
     let mut peak = 0;
     for (z, &v) in encoded.iter_mut().zip(residuals) {
@@ -172,8 +193,13 @@ fn encode_partition(bits: &mut BitWriter<'_>, residuals: &[i32]) -> Option<()> {
     }
     let mut best = min_k;
     let mut cost = u32::MAX;
+    let count = encoded.len() as u32;
     for k in min_k..=14 {
-        let size = (1 + k) * encoded.len() as u32 + encoded.iter().map(|z| z >> k).sum::<u32>();
+        let mut qsum = 0u32;
+        for &z in encoded.iter() {
+            qsum += z >> k;
+        }
+        let size = (1 + k) * count + qsum;
         if size >= cost {
             break;
         }
@@ -182,13 +208,14 @@ fn encode_partition(bits: &mut BitWriter<'_>, residuals: &[i32]) -> Option<()> {
     }
     bits.put(best, 4);
     let stop = 1 << best;
+    let mask = stop - 1;
     for &z in encoded.iter() {
         let mut q = z >> best;
         while q > 16 {
             bits.put(0, 16);
             q -= 16;
         }
-        bits.put(stop | (z & (stop - 1)), q + 1 + best);
+        bits.put(stop | (z & mask), q + 1 + best);
     }
     Some(())
 }
@@ -196,6 +223,8 @@ fn encode_partition(bits: &mut BitWriter<'_>, residuals: &[i32]) -> Option<()> {
 fn encode_channel(pcm: &[u8], channels: usize, channel: usize, out: &mut Vec<u8>) -> Option<()> {
     let mut bits = BitWriter::new(out);
     let mut samples = [0; BLOCK];
+    let mut x_buf = Vec::new();
+    let mut values = [0u32; BLOCK / PARTS];
     let stride = 2 * channels;
     for bytes in pcm.chunks(BLOCK * stride) {
         let n = bytes.len() / stride;
@@ -218,8 +247,11 @@ fn encode_channel(pcm: &[u8], channels: usize, channel: usize, out: &mut Vec<u8>
             }
             continue;
         }
+        if x_buf.is_empty() {
+            x_buf.resize(BLOCK + ORDER, 0.0);
+        }
         bits.put(ORDER as u32, 4);
-        let q = coefficients(block);
+        let q = coefficients(block, &mut x_buf);
         for c in q {
             bits.put(c as u32, 16);
         }
@@ -232,7 +264,7 @@ fn encode_channel(pcm: &[u8], channels: usize, channel: usize, out: &mut Vec<u8>
         }
         let mut pos = ORDER;
         for size in partitions(n - ORDER) {
-            encode_partition(&mut bits, &block[pos..pos + size])?;
+            encode_partition(&mut bits, &block[pos..pos + size], &mut values)?;
             pos += size;
         }
     }
@@ -256,13 +288,16 @@ fn decode_block(bits: &mut BitReader<'_>, block: &mut [i32]) -> Option<()> {
     let mut pos = warm;
     for size in partitions(block.len() - warm) {
         let k = bits.get(4)?;
-        for v in &mut block[pos..pos + size] {
-            let z = if k == 15 {
-                bits.get(20)?
-            } else {
-                (bits.unary()? << k) | bits.get(k)?
-            };
-            *v = zigzag_dec(u64::from(z)) as i32;
+        if k == 15 {
+            for v in &mut block[pos..pos + size] {
+                let z = bits.get(20)?;
+                *v = ((z >> 1) as i32) ^ -((z & 1) as i32);
+            }
+        } else {
+            for v in &mut block[pos..pos + size] {
+                let z = (bits.unary()? << k) | bits.get(k)?;
+                *v = ((z >> 1) as i32) ^ -((z & 1) as i32);
+            }
         }
         pos += size;
     }
@@ -272,28 +307,71 @@ fn decode_block(bits: &mut BitReader<'_>, block: &mut [i32]) -> Option<()> {
     // magnitude at most 65535. Use a transposed filter only when its
     // partial sums provably fit in 32 bits, even on invalid archives.
     if order == ORDER && q.iter().map(|&x| i32::from(x).abs()).sum::<i32>() < (1 << 14) {
-        let taps = q.map(i32::from);
-        let mut delay = [0i32; ORDER + 1];
-        for (i, v) in block.iter_mut().enumerate() {
-            if i >= ORDER {
-                *v += delay[0] >> SCALE;
-                if !(-65535..=65535).contains(v) {
-                    return None;
-                }
+        let t0 = i32::from(q[0]);
+        let t1 = i32::from(q[1]);
+        let t2 = i32::from(q[2]);
+        let t3 = i32::from(q[3]);
+        let t4 = i32::from(q[4]);
+        let t5 = i32::from(q[5]);
+        let t6 = i32::from(q[6]);
+        let t7 = i32::from(q[7]);
+        let t8 = i32::from(q[8]);
+        let t9 = i32::from(q[9]);
+        let (mut d0, mut d1, mut d2, mut d3, mut d4) = (0i32, 0i32, 0i32, 0i32, 0i32);
+        let (mut d5, mut d6, mut d7, mut d8, mut d9) = (0i32, 0i32, 0i32, 0i32, 0i32);
+        for &v in &block[..ORDER] {
+            d0 = d1 + v * t0;
+            d1 = d2 + v * t1;
+            d2 = d3 + v * t2;
+            d3 = d4 + v * t3;
+            d4 = d5 + v * t4;
+            d5 = d6 + v * t5;
+            d6 = d7 + v * t6;
+            d7 = d8 + v * t7;
+            d8 = d9 + v * t8;
+            d9 = v * t9;
+        }
+        for slot in &mut block[ORDER..] {
+            let v = *slot + (d0 >> SCALE);
+            if !(-65535..=65535).contains(&v) {
+                return None;
             }
-            for j in 0..ORDER {
-                delay[j] = delay[j + 1] + *v * taps[j];
-            }
+            *slot = v;
+            d0 = d1 + v * t0;
+            d1 = d2 + v * t1;
+            d2 = d3 + v * t2;
+            d3 = d4 + v * t3;
+            d4 = d5 + v * t4;
+            d5 = d6 + v * t5;
+            d6 = d7 + v * t6;
+            d7 = d8 + v * t7;
+            d8 = d9 + v * t8;
+            d9 = v * t9;
         }
     } else if order == ORDER {
         // Do the work for the oldest samples first. The newest sample
         // depends on the previous iteration and has the least time to run.
-        let factors = q.map(i64::from);
+        let f0 = i64::from(q[0]);
+        let f1 = i64::from(q[1]);
+        let f2 = i64::from(q[2]);
+        let f3 = i64::from(q[3]);
+        let f4 = i64::from(q[4]);
+        let f5 = i64::from(q[5]);
+        let f6 = i64::from(q[6]);
+        let f7 = i64::from(q[7]);
+        let f8 = i64::from(q[8]);
+        let f9 = i64::from(q[9]);
         for i in ORDER..block.len() {
-            let mut sum = 0i64;
-            for j in (0..ORDER).rev() {
-                sum += i64::from(block[i - 1 - j]) * factors[j];
-            }
+            let sum = i64::from(block[i - 10]) * f9
+                + i64::from(block[i - 9]) * f8
+                + i64::from(block[i - 8]) * f7
+                + i64::from(block[i - 7]) * f6
+                + i64::from(block[i - 6]) * f5
+                + i64::from(block[i - 5]) * f4
+                + i64::from(block[i - 4]) * f3
+                + i64::from(block[i - 3]) * f2
+                + i64::from(block[i - 2]) * f1
+                + i64::from(block[i - 1]) * f0;
             let v = block[i] + (sum >> SCALE) as i32;
             if !(-65535..=65535).contains(&v) {
                 return None;
@@ -395,6 +473,47 @@ pub(crate) unsafe fn tx_wav_forward(data: *mut u8, len: usize, out: *mut KramTxO
     true
 }
 
+#[inline(never)]
+fn restore_wave_stereo(
+    a: &[u8],
+    b: &[u8],
+    mut frames: usize,
+    mid: &mut [i32; BLOCK],
+    out: &mut Restored,
+) -> Option<()> {
+    let mut left = BitReader::new(a);
+    let mut side = BitReader::new(b);
+    let mut diff = [0; BLOCK];
+    while frames != 0 {
+        let n = frames.min(BLOCK);
+        decode_block(&mut left, &mut mid[..n])?;
+        decode_block(&mut side, &mut diff[..n])?;
+        let need = n * 4;
+        let buf = out.block(need)?;
+        let old_len = buf.len();
+        let dst = buf.spare_capacity_mut()[..need].as_mut_ptr().cast::<u8>();
+        for i in 0..n {
+            let d = diff[i];
+            let r = mid[i] - (d >> 1);
+            let l = i16::try_from(r + d).ok()?;
+            let r = i16::try_from(r).ok()?;
+            let packed = u32::from(l as u16) | (u32::from(r as u16) << 16);
+            unsafe {
+                dst.add(i * 4).cast::<[u8; 4]>().write(packed.to_le_bytes());
+            }
+        }
+        unsafe {
+            buf.set_len(old_len + need);
+        }
+        frames -= n;
+    }
+    // Only zero padding in the final byte of each channel is allowed.
+    if !left.finished() || !side.finished() {
+        return None;
+    }
+    Some(())
+}
+
 pub(crate) fn restore_wave(
     header: &[u8],
     skeleton: &[u8],
@@ -422,35 +541,36 @@ pub(crate) fn restore_wave(
         return None;
     }
     let (a, b) = residuals.split_at(first);
-    let mut left = BitReader::new(a);
-    let mut side = BitReader::new(b);
     let mut mid = [0; BLOCK];
-    let mut diff = [0; BLOCK];
     let size = skeleton.len().checked_add(frames * channels * 2)?;
     out.reserve(size)?;
     out.append(&skeleton[..offset])?;
-    while frames != 0 {
-        let n = frames.min(BLOCK);
-        decode_block(&mut left, &mut mid[..n])?;
-        let out = out.block(n * channels * 2)?;
-        if channels == 1 {
-            for &v in &mid[..n] {
-                out.extend_from_slice(&i16::try_from(v).ok()?.to_le_bytes());
+    if channels == 1 {
+        let mut left = BitReader::new(a);
+        while frames != 0 {
+            let n = frames.min(BLOCK);
+            decode_block(&mut left, &mut mid[..n])?;
+            let need = n * 2;
+            let buf = out.block(need)?;
+            let old_len = buf.len();
+            let dst = buf.spare_capacity_mut()[..need].as_mut_ptr().cast::<u8>();
+            for (i, &v) in mid[..n].iter().enumerate() {
+                let s = i16::try_from(v).ok()?;
+                unsafe {
+                    dst.add(i * 2).cast::<[u8; 2]>().write(s.to_le_bytes());
+                }
             }
-        } else {
-            decode_block(&mut side, &mut diff[..n])?;
-            for i in 0..n {
-                let r = mid[i] - (diff[i] >> 1);
-                let l = i16::try_from(r + diff[i]).ok()?.to_le_bytes();
-                let r = i16::try_from(r).ok()?.to_le_bytes();
-                out.extend_from_slice(&[l[0], l[1], r[0], r[1]]);
+            unsafe {
+                buf.set_len(old_len + need);
             }
+            frames -= n;
         }
-        frames -= n;
-    }
-    // Only zero padding in the final byte of each channel is allowed.
-    if !left.finished() || !side.finished() {
-        return None;
+        // Only zero padding in the final byte of the channel is allowed.
+        if !left.finished() {
+            return None;
+        }
+    } else {
+        restore_wave_stereo(a, b, frames, &mut mid, out)?;
     }
     out.append(&skeleton[offset..])
 }
@@ -540,80 +660,496 @@ mod audio_tests {
             }
         }
     }
+    #[test]
+    fn wav_matches_reference_bitstream_and_64bit_fallback() {
+        fn fnv64(bytes: &[u8]) -> u64 {
+            let mut h = 0xcbf29ce484222325u64;
+            for &b in bytes {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        let mut pcm = Vec::with_capacity(4200 * 4);
+        let mut acc = 1234i32;
+        for i in 0..4200i32 {
+            acc = acc.wrapping_mul(1103515245).wrapping_add(12345);
+            let l = (((i * 137) % 20000) - 10000 + ((acc >> 20) & 255)) as i16;
+            let r = (i32::from(l) - (((i * 29) % 500) - 250)) as i16;
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let mut ch0 = Vec::new();
+        let mut ch1 = Vec::new();
+        encode_channel(&pcm, 2, 0, &mut ch0).unwrap();
+        encode_channel(&pcm, 2, 1, &mut ch1).unwrap();
+        assert_eq!(ch0.len(), 6017);
+        assert_eq!(fnv64(&ch0), 0x9b55fd419edbfa6d);
+        assert_eq!(ch1.len(), 4429);
+        assert_eq!(fnv64(&ch1), 0x31e27a336d75e0b2);
+
+        // Order-10 block with tap sum >= 16384 exercises the 64-bit direct fallback.
+        let mut big = Vec::new();
+        let mut bw = BitWriter::new(&mut big);
+        bw.put(10, 4);
+        let taps = [2048i16, -2048, 2048, -2048, 2048, -2048, 2048, -2048, 2048, -2048];
+        for c in taps {
+            bw.put(c as u16 as u32, 16);
+        }
+        for _ in 0..10 {
+            bw.put(10, 18);
+        }
+        for _ in 0..16 {
+            bw.put(0, 4);
+            bw.put(1, 1);
+        }
+        bw.finish();
+        let mut dec = [0i32; 26];
+        let mut br = BitReader::new(&big);
+        decode_block(&mut br, &mut dec).unwrap();
+        assert!(br.finished());
+        assert_eq!(&dec[..10], &[10; 10]);
+        assert_eq!(dec[10], 0);
+    }
 }
 
 // Floating point predictors run on the exact input bit patterns. Modes 2
 // to 4 use differences after mapping the sign bit into sortable order.
-// A single implementation keeps both widths and directions in sync.
+// Mode dispatch is hoisted outside the inner loop with flat plane pointers.
+struct WritePlanes4(*mut u8, *mut u8, *mut u8, *mut u8);
+
+impl WritePlanes4 {
+    #[inline(always)]
+    unsafe fn new(base: *mut u8, stride: usize) -> Self {
+        let p0 = base;
+        let p1 = p0.add(stride);
+        let p2 = p1.add(stride);
+        let p3 = p2.add(stride);
+        Self(p0, p1, p2, p3)
+    }
+
+    #[inline(always)]
+    unsafe fn write(&self, i: usize, v: u32) {
+        *self.0.add(i) = (v >> 24) as u8;
+        *self.1.add(i) = (v >> 16) as u8;
+        *self.2.add(i) = (v >> 8) as u8;
+        *self.3.add(i) = v as u8;
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_from(&self, src: *const u8, count: usize) {
+        for i in 0..count {
+            let b = src.add(i * 4).cast::<[u8; 4]>().read();
+            *self.0.add(i) = b[3];
+            *self.1.add(i) = b[2];
+            *self.2.add(i) = b[1];
+            *self.3.add(i) = b[0];
+        }
+    }
+}
+
+struct ReadPlanes4(*const u8, *const u8, *const u8, *const u8);
+
+impl ReadPlanes4 {
+    #[inline(always)]
+    unsafe fn new(base: *const u8, stride: usize, start: usize) -> Self {
+        let p0 = base.add(start);
+        let p1 = p0.add(stride);
+        let p2 = p1.add(stride);
+        let p3 = p2.add(stride);
+        Self(p0, p1, p2, p3)
+    }
+
+    #[inline(always)]
+    unsafe fn read(&self, j: usize) -> u32 {
+        (u32::from(*self.0.add(j)) << 24)
+            | (u32::from(*self.1.add(j)) << 16)
+            | (u32::from(*self.2.add(j)) << 8)
+            | u32::from(*self.3.add(j))
+    }
+
+    #[inline(always)]
+    unsafe fn untranspose_to(&self, dst: *mut u8, n: usize) {
+        for j in 0..n {
+            dst.add(j * 4).cast::<[u8; 4]>().write([
+                *self.3.add(j),
+                *self.2.add(j),
+                *self.1.add(j),
+                *self.0.add(j),
+            ]);
+        }
+    }
+}
+
+struct WritePlanes8(
+    *mut u8,
+    *mut u8,
+    *mut u8,
+    *mut u8,
+    *mut u8,
+    *mut u8,
+    *mut u8,
+    *mut u8,
+);
+
+impl WritePlanes8 {
+    #[inline(always)]
+    unsafe fn new(base: *mut u8, stride: usize) -> Self {
+        let p0 = base;
+        let p1 = p0.add(stride);
+        let p2 = p1.add(stride);
+        let p3 = p2.add(stride);
+        let p4 = p3.add(stride);
+        let p5 = p4.add(stride);
+        let p6 = p5.add(stride);
+        let p7 = p6.add(stride);
+        Self(p0, p1, p2, p3, p4, p5, p6, p7)
+    }
+
+    #[inline(always)]
+    unsafe fn write(&self, i: usize, v: u64) {
+        *self.0.add(i) = (v >> 56) as u8;
+        *self.1.add(i) = (v >> 48) as u8;
+        *self.2.add(i) = (v >> 40) as u8;
+        *self.3.add(i) = (v >> 32) as u8;
+        *self.4.add(i) = (v >> 24) as u8;
+        *self.5.add(i) = (v >> 16) as u8;
+        *self.6.add(i) = (v >> 8) as u8;
+        *self.7.add(i) = v as u8;
+    }
+
+    #[inline(always)]
+    unsafe fn transpose_from(&self, src: *const u8, count: usize) {
+        for i in 0..count {
+            let b = src.add(i * 8).cast::<[u8; 8]>().read();
+            *self.0.add(i) = b[7];
+            *self.1.add(i) = b[6];
+            *self.2.add(i) = b[5];
+            *self.3.add(i) = b[4];
+            *self.4.add(i) = b[3];
+            *self.5.add(i) = b[2];
+            *self.6.add(i) = b[1];
+            *self.7.add(i) = b[0];
+        }
+    }
+}
+
+struct ReadPlanes8(
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+    *const u8,
+);
+
+impl ReadPlanes8 {
+    #[inline(always)]
+    unsafe fn new(base: *const u8, stride: usize, start: usize) -> Self {
+        let p0 = base.add(start);
+        let p1 = p0.add(stride);
+        let p2 = p1.add(stride);
+        let p3 = p2.add(stride);
+        let p4 = p3.add(stride);
+        let p5 = p4.add(stride);
+        let p6 = p5.add(stride);
+        let p7 = p6.add(stride);
+        Self(p0, p1, p2, p3, p4, p5, p6, p7)
+    }
+
+    #[inline(always)]
+    unsafe fn read(&self, j: usize) -> u64 {
+        (u64::from(*self.0.add(j)) << 56)
+            | (u64::from(*self.1.add(j)) << 48)
+            | (u64::from(*self.2.add(j)) << 40)
+            | (u64::from(*self.3.add(j)) << 32)
+            | (u64::from(*self.4.add(j)) << 24)
+            | (u64::from(*self.5.add(j)) << 16)
+            | (u64::from(*self.6.add(j)) << 8)
+            | u64::from(*self.7.add(j))
+    }
+
+    #[inline(always)]
+    unsafe fn untranspose_to(&self, dst: *mut u8, n: usize) {
+        for j in 0..n {
+            dst.add(j * 8).cast::<[u8; 8]>().write([
+                *self.7.add(j),
+                *self.6.add(j),
+                *self.5.add(j),
+                *self.4.add(j),
+                *self.3.add(j),
+                *self.2.add(j),
+                *self.1.add(j),
+                *self.0.add(j),
+            ]);
+        }
+    }
+}
+
 macro_rules! float_codec {
-    ($name:ident, $word:ty, $float:ty, $width:literal) => {
-        #[derive(Default)]
-        struct $name([$word; 3]);
+    ($name:ident, $word:ty, $signed:ty, $float:ty, $width:literal, $wplanes:ident, $rplanes:ident) => {
+        struct $name;
 
         impl $name {
+            const SIGN: $word = 1 << (<$word>::BITS - 1);
+
             #[inline(always)]
-            fn step<const RESTORE: bool>(&mut self, bits: $word, i: usize, mode: u8) -> $word {
-                let [a, b, c] = self.0;
-                const SIGN: $word = 1 << (<$word>::BITS - 1);
-                let (next, result) = match mode {
-                    1 | 5 => {
-                        // A lone preceding value is used without arithmetic,
-                        // preserving the payload of a signaling NaN.
-                        let prediction = if mode == 5 && i >= 2 {
-                            (2.0 * <$float>::from_bits(a) - <$float>::from_bits(b)).to_bits()
-                        } else {
-                            a
-                        };
-                        let x = bits ^ prediction;
-                        (if RESTORE { x } else { bits }, x)
+            fn map_sign(bits: $word) -> $word {
+                let mask = (((bits as $signed) >> (<$word>::BITS - 1)) as $word) | Self::SIGN;
+                bits ^ mask
+            }
+
+            #[inline(always)]
+            fn unmap_sign(x: $word) -> $word {
+                let mask = (!(((x as $signed) >> (<$word>::BITS - 1)) as $word)) | Self::SIGN;
+                x ^ mask
+            }
+
+            #[inline(never)]
+            unsafe fn split_mode<const MODE: u8>(src: *const u8, dst: *mut u8, count: usize) {
+                let planes = $wplanes::new(dst, count);
+                if MODE == 0 {
+                    planes.transpose_from(src, count);
+                    return;
+                }
+                if MODE == 1 {
+                    let mut a: $word = 0;
+                    for i in 0..count {
+                        let bits = <$word>::from_le_bytes(
+                            src.add(i * $width).cast::<[u8; $width]>().read(),
+                        );
+                        planes.write(i, bits ^ a);
+                        a = bits;
                     }
-                    2..=4 => {
-                        let prediction = if i < mode as usize - 1 {
-                            0
-                        } else {
-                            match mode {
-                                2 => a,
-                                3 => a.wrapping_mul(2).wrapping_sub(b),
-                                _ => a.wrapping_sub(b).wrapping_mul(3).wrapping_add(c),
-                            }
-                        };
-                        if RESTORE {
-                            let x = bits.wrapping_add(prediction);
-                            (x, if x & SIGN == 0 { !x } else { x ^ SIGN })
-                        } else {
-                            let x = if bits & SIGN == 0 { bits ^ SIGN } else { !bits };
-                            (x, x.wrapping_sub(prediction))
-                        }
+                    return;
+                }
+                if MODE == 2 {
+                    let mut a: $word = 0;
+                    for i in 0..count {
+                        let bits = <$word>::from_le_bytes(
+                            src.add(i * $width).cast::<[u8; $width]>().read(),
+                        );
+                        let x = Self::map_sign(bits);
+                        planes.write(i, x.wrapping_sub(a));
+                        a = x;
                     }
-                    _ => return bits,
-                };
-                self.0 = [next, a, b];
-                result
+                    return;
+                }
+                if MODE == 3 {
+                    let mut a: $word = 0;
+                    let mut b: $word = 0;
+                    let warm = count.min(2);
+                    for i in 0..warm {
+                        let bits = <$word>::from_le_bytes(
+                            src.add(i * $width).cast::<[u8; $width]>().read(),
+                        );
+                        let x = Self::map_sign(bits);
+                        planes.write(i, x);
+                        b = a;
+                        a = x;
+                    }
+                    for i in warm..count {
+                        let bits = <$word>::from_le_bytes(
+                            src.add(i * $width).cast::<[u8; $width]>().read(),
+                        );
+                        let x = Self::map_sign(bits);
+                        let pred = a.wrapping_mul(2).wrapping_sub(b);
+                        planes.write(i, x.wrapping_sub(pred));
+                        b = a;
+                        a = x;
+                    }
+                    return;
+                }
+                if MODE == 4 {
+                    let mut a: $word = 0;
+                    let mut b: $word = 0;
+                    let mut c: $word = 0;
+                    let warm = count.min(3);
+                    for i in 0..warm {
+                        let bits = <$word>::from_le_bytes(
+                            src.add(i * $width).cast::<[u8; $width]>().read(),
+                        );
+                        let x = Self::map_sign(bits);
+                        planes.write(i, x);
+                        c = b;
+                        b = a;
+                        a = x;
+                    }
+                    for i in warm..count {
+                        let bits = <$word>::from_le_bytes(
+                            src.add(i * $width).cast::<[u8; $width]>().read(),
+                        );
+                        let x = Self::map_sign(bits);
+                        let pred = a.wrapping_sub(b).wrapping_mul(3).wrapping_add(c);
+                        planes.write(i, x.wrapping_sub(pred));
+                        c = b;
+                        b = a;
+                        a = x;
+                    }
+                    return;
+                }
+                // Mode 5: exact non-FMA IEEE-754 linear prediction. A lone
+                // preceding value is used without arithmetic, preserving NaN.
+                let mut a: $word = 0;
+                let mut b: $word = 0;
+                let warm = count.min(2);
+                for i in 0..warm {
+                    let bits = <$word>::from_le_bytes(
+                        src.add(i * $width).cast::<[u8; $width]>().read(),
+                    );
+                    planes.write(i, bits ^ a);
+                    b = a;
+                    a = bits;
+                }
+                for i in warm..count {
+                    let bits = <$word>::from_le_bytes(
+                        src.add(i * $width).cast::<[u8; $width]>().read(),
+                    );
+                    let pred = (2.0 * <$float>::from_bits(a) - <$float>::from_bits(b)).to_bits();
+                    planes.write(i, bits ^ pred);
+                    b = a;
+                    a = bits;
+                }
+            }
+
+            #[inline(never)]
+            unsafe fn restore_chunk<const MODE: u8>(
+                src: *const u8,
+                count: usize,
+                start: usize,
+                n: usize,
+                state: &mut [$word; 3],
+                dst: *mut u8,
+            ) {
+                let planes = $rplanes::new(src, count, start);
+                if MODE == 0 {
+                    planes.untranspose_to(dst, n);
+                    return;
+                }
+                if MODE == 1 {
+                    let mut a = state[0];
+                    for j in 0..n {
+                        let x = planes.read(j) ^ a;
+                        a = x;
+                        dst.add(j * $width)
+                            .cast::<[u8; $width]>()
+                            .write(x.to_le_bytes());
+                    }
+                    state[0] = a;
+                    return;
+                }
+                if MODE == 2 {
+                    let mut a = state[0];
+                    for j in 0..n {
+                        let x = planes.read(j).wrapping_add(a);
+                        a = x;
+                        let out = Self::unmap_sign(x);
+                        dst.add(j * $width)
+                            .cast::<[u8; $width]>()
+                            .write(out.to_le_bytes());
+                    }
+                    state[0] = a;
+                    return;
+                }
+                if MODE == 3 {
+                    let [mut a, mut b, _] = *state;
+                    let warm = 2usize.saturating_sub(start).min(n);
+                    for j in 0..warm {
+                        let x = planes.read(j);
+                        b = a;
+                        a = x;
+                        let out = Self::unmap_sign(x);
+                        dst.add(j * $width)
+                            .cast::<[u8; $width]>()
+                            .write(out.to_le_bytes());
+                    }
+                    for j in warm..n {
+                        let pred = a.wrapping_mul(2).wrapping_sub(b);
+                        let x = planes.read(j).wrapping_add(pred);
+                        b = a;
+                        a = x;
+                        let out = Self::unmap_sign(x);
+                        dst.add(j * $width)
+                            .cast::<[u8; $width]>()
+                            .write(out.to_le_bytes());
+                    }
+                    state[0] = a;
+                    state[1] = b;
+                    return;
+                }
+                if MODE == 4 {
+                    let [mut a, mut b, mut c] = *state;
+                    let warm = 3usize.saturating_sub(start).min(n);
+                    for j in 0..warm {
+                        let x = planes.read(j);
+                        c = b;
+                        b = a;
+                        a = x;
+                        let out = Self::unmap_sign(x);
+                        dst.add(j * $width)
+                            .cast::<[u8; $width]>()
+                            .write(out.to_le_bytes());
+                    }
+                    for j in warm..n {
+                        let pred = a.wrapping_sub(b).wrapping_mul(3).wrapping_add(c);
+                        let x = planes.read(j).wrapping_add(pred);
+                        c = b;
+                        b = a;
+                        a = x;
+                        let out = Self::unmap_sign(x);
+                        dst.add(j * $width)
+                            .cast::<[u8; $width]>()
+                            .write(out.to_le_bytes());
+                    }
+                    *state = [a, b, c];
+                    return;
+                }
+                // Mode 5: exact non-FMA IEEE-754 linear prediction.
+                let [mut a, mut b, _] = *state;
+                let warm = 2usize.saturating_sub(start).min(n);
+                for j in 0..warm {
+                    let x = planes.read(j) ^ a;
+                    b = a;
+                    a = x;
+                    dst.add(j * $width)
+                        .cast::<[u8; $width]>()
+                        .write(x.to_le_bytes());
+                }
+                for j in warm..n {
+                    let pred = (2.0 * <$float>::from_bits(a) - <$float>::from_bits(b)).to_bits();
+                    let x = planes.read(j) ^ pred;
+                    b = a;
+                    a = x;
+                    dst.add(j * $width)
+                        .cast::<[u8; $width]>()
+                        .write(x.to_le_bytes());
+                }
+                state[0] = a;
+                state[1] = b;
             }
 
             fn split(src: &[u8], mode: u8, dest: &mut Vec<u8>) {
-                let (words, tail) = src.as_chunks::<$width>();
+                let count = src.len() / $width;
+                let len = count * $width;
                 dest.clear();
-                if !words.is_empty() {
-                    let len = words.len() * $width;
+                if count != 0 {
                     dest.reserve(src.len());
-                    let mut chunks = dest.spare_capacity_mut()[..len].chunks_exact_mut(words.len());
-                    let planes: [&mut [_]; $width] =
-                        core::array::from_fn(|_| chunks.next().unwrap());
-                    let mut state = Self::default();
-                    for (i, word) in words.iter().enumerate() {
-                        let value = state.step::<false>(<$word>::from_le_bytes(*word), i, mode);
-                        let bytes = value.to_be_bytes();
-                        for b in 0..$width {
-                            planes[b][i].write(bytes[b]);
-                        }
-                    }
-                    // Each of the disjoint planes now has words.len() initialized bytes.
+                    let dst = dest.spare_capacity_mut()[..len].as_mut_ptr().cast::<u8>();
+                    // SAFETY: src has at least len bytes and dst has capacity for len bytes.
                     unsafe {
+                        match mode {
+                            1 => Self::split_mode::<1>(src.as_ptr(), dst, count),
+                            2 => Self::split_mode::<2>(src.as_ptr(), dst, count),
+                            3 => Self::split_mode::<3>(src.as_ptr(), dst, count),
+                            4 => Self::split_mode::<4>(src.as_ptr(), dst, count),
+                            5 => Self::split_mode::<5>(src.as_ptr(), dst, count),
+                            _ => Self::split_mode::<0>(src.as_ptr(), dst, count),
+                        }
                         dest.set_len(len);
                     }
                 }
-                dest.extend_from_slice(tail);
+                dest.extend_from_slice(&src[len..]);
             }
 
             #[cfg(test)]
@@ -623,31 +1159,73 @@ macro_rules! float_codec {
 
             fn restore(src: &[u8], mode: u8, output: &mut Restored) -> Option<()> {
                 let count = src.len() / $width;
-                let (bytes, tail) = src.split_at(count * $width);
+                let len = count * $width;
+                let tail = &src[len..];
                 output.reserve(src.len())?;
                 if count != 0 {
-                    let mut chunks = bytes.chunks_exact(count);
-                    let planes: [&[u8]; $width] = core::array::from_fn(|_| chunks.next().unwrap());
-                    let mut state = Self::default();
+                    let mut state = [0 as $word; 3];
                     let step = Restored::BLOCK / $width;
                     for start in (0..count).step_by(step) {
                         let n = (count - start).min(step);
                         let dest = &mut *output.bytes;
-                        let size = dest.len() + n * $width;
-                        let words = &mut dest.spare_capacity_mut()[..n * $width]
-                            .as_chunks_mut::<$width>()
-                            .0[..];
-                        for (j, word) in words.iter_mut().enumerate() {
-                            let i = start + j;
-                            let bits =
-                                <$word>::from_be_bytes(core::array::from_fn(|b| planes[b][i]));
-                            let value = state.step::<true>(bits, i, mode);
-                            *word = value.to_le_bytes().map(core::mem::MaybeUninit::new);
-                        }
-                        // All n words were initialized. Keep the prediction
+                        let old_len = dest.len();
+                        let dst = dest.spare_capacity_mut()[..n * $width]
+                            .as_mut_ptr()
+                            .cast::<u8>();
+                        // All n words are initialized. Keep the prediction
                         // state across flushes, including mode 5's two inputs.
                         unsafe {
-                            dest.set_len(size);
+                            match mode {
+                                1 => Self::restore_chunk::<1>(
+                                    src.as_ptr(),
+                                    count,
+                                    start,
+                                    n,
+                                    &mut state,
+                                    dst,
+                                ),
+                                2 => Self::restore_chunk::<2>(
+                                    src.as_ptr(),
+                                    count,
+                                    start,
+                                    n,
+                                    &mut state,
+                                    dst,
+                                ),
+                                3 => Self::restore_chunk::<3>(
+                                    src.as_ptr(),
+                                    count,
+                                    start,
+                                    n,
+                                    &mut state,
+                                    dst,
+                                ),
+                                4 => Self::restore_chunk::<4>(
+                                    src.as_ptr(),
+                                    count,
+                                    start,
+                                    n,
+                                    &mut state,
+                                    dst,
+                                ),
+                                5 => Self::restore_chunk::<5>(
+                                    src.as_ptr(),
+                                    count,
+                                    start,
+                                    n,
+                                    &mut state,
+                                    dst,
+                                ),
+                                _ => Self::restore_chunk::<0>(
+                                    src.as_ptr(),
+                                    count,
+                                    start,
+                                    n,
+                                    &mut state,
+                                    dst,
+                                ),
+                            }
+                            dest.set_len(old_len + n * $width);
                         }
                         output.flush()?;
                     }
@@ -657,8 +1235,8 @@ macro_rules! float_codec {
         }
     };
 }
-float_codec!(Float32, u32, f32, 4);
-float_codec!(Float64, u64, f64, 8);
+float_codec!(Float32, u32, i32, f32, 4, WritePlanes4, ReadPlanes4);
+float_codec!(Float64, u64, i64, f64, 8, WritePlanes8, ReadPlanes8);
 
 // In a 65536-value sample there are at most 65535 adjacent pairs.
 // A 16-bit count suffices even if the entire plane is a single byte.
@@ -885,6 +1463,41 @@ mod float_tests {
                 )
                 .is_none());
             }
+        }
+    }
+
+    #[test]
+    fn float_split_matches_reference_hashes() {
+        fn fnv64(bytes: &[u8]) -> u64 {
+            let mut h = 0xcbf29ce484222325u64;
+            for &b in bytes {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+        let input: Vec<u8> = (0..1027).map(|n| (n * 53 + n / 7) as u8).collect();
+        let exp32 = [
+            0xbbea6397530e79dbu64,
+            0xa0a3b6a2afd9fd1e,
+            0x7d21af7da291e80b,
+            0x801f5d3c2183db77,
+            0xd16dc703e3057132,
+            0x1054cf064e42db80,
+        ];
+        let exp64 = [
+            0x1318a0b4527fbdf1u64,
+            0x63d9374542e73662,
+            0x9a22702ace562486,
+            0xf4651932b1a254b5,
+            0xf426d22f2ccec0d7,
+            0x50f1adedf9ef3724,
+        ];
+        let mut planes = Vec::new();
+        for mode in 0..6u8 {
+            Float32::split(&input, mode, &mut planes);
+            assert_eq!(fnv64(&planes), exp32[mode as usize]);
+            Float64::split(&input, mode, &mut planes);
+            assert_eq!(fnv64(&planes), exp64[mode as usize]);
         }
     }
 }

@@ -49,11 +49,28 @@ fn probably_text(s: &[u8]) -> bool {
     controls * 100 < s.len() * 2
 }
 
-fn lines(sample: &[u8]) -> impl Iterator<Item = &[u8]> {
-    sample
-        .split(|&c| c == b'\n')
-        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
-        .filter(|line| !line.is_empty())
+fn lines(mut sample: &[u8]) -> impl Iterator<Item = &[u8]> {
+    core::iter::from_fn(move || {
+        while !sample.is_empty() {
+            let line = match crate::util::find_byte(sample, b'\n') {
+                Some(i) => {
+                    let head = &sample[..i];
+                    sample = &sample[i + 1..];
+                    head
+                }
+                None => {
+                    let head = sample;
+                    sample = &[];
+                    head
+                }
+            };
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if !line.is_empty() {
+                return Some(line);
+            }
+        }
+        None
+    })
 }
 
 fn ndjson(sample: &[u8]) -> bool {
@@ -73,11 +90,14 @@ fn xml(sample: &[u8]) -> bool {
         .position(|c| !matches!(c, b' ' | b'\t'..=b'\r'))
         .unwrap_or(sample.len());
     let s = &sample[start..];
+    if !s.starts_with(b"<") {
+        return false;
+    }
     s.starts_with(b"<?xml")
         || s.starts_with(b"<html")
         || s.starts_with(b"<!DOCTYPE")
         || s.starts_with(b"<svg")
-        || (s.starts_with(b"<") && s.windows(2).filter(|w| *w == b"</").nth(2).is_some())
+        || s.windows(2).filter(|w| *w == b"</").nth(2).is_some()
 }
 
 fn log(sample: &[u8]) -> bool {
@@ -193,4 +213,35 @@ pub(crate) fn detect(extension: &[u8], data: &[u8]) -> i32 {
         _ if csv(sample) => DTYPE_CSV,
         _ => DTYPE_PLAIN_TEXT,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn line_scanner_and_xml_guard_preserve_edge_cases() {
+    for sample in [
+        &b""[..],
+        b"\n",
+        b"\r",
+        b"\r\n",
+        b"a\r\n",
+        b"a\nb",
+        b"a\n\nb\n",
+        b"abc\r",
+        b"\n\r\nx\r\n\r\ny",
+    ] {
+        let actual: alloc::vec::Vec<&[u8]> = lines(sample).collect();
+        let expected: alloc::vec::Vec<&[u8]> = sample
+            .split(|&c| c == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    assert!(xml(b"  \t\r\n<?xml version=\"1.0\"?>"));
+    assert!(xml(b"<html lang=\"en\">"));
+    assert!(xml(b"<!DOCTYPE html>"));
+    assert!(xml(b"<svg viewBox=\"0 0 1 1\">"));
+    assert!(xml(b"<a><b><c></c></b></a>"));
+    assert!(!xml(b"<a><b></b></a>"));
+    assert!(!xml(b"plain text <?xml"));
 }

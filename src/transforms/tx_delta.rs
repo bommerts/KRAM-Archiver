@@ -7,33 +7,9 @@ const MAX_BYTES: usize = 512 << 20;
 const MAX_MATCHES: usize = 16;
 const STRIDE: usize = 128;
 
-#[cfg(target_feature = "avx2")]
-const WIDTH: usize = 32;
-#[cfg(not(target_feature = "avx2"))]
-const WIDTH: usize = 16;
-
-fn newline_mask(bytes: &[u8; WIDTH]) -> u32 {
-    use core::arch::x86_64::*;
-    // WIDTH covers exactly one unaligned load on either baseline.
-    #[cfg(target_feature = "avx2")]
-    unsafe {
-        let block = _mm256_loadu_si256(bytes.as_ptr().cast());
-        _mm256_movemask_epi8(_mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'\n' as i8))) as u32
-    }
-    #[cfg(not(target_feature = "avx2"))]
-    unsafe {
-        let block = _mm_loadu_si128(bytes.as_ptr().cast());
-        _mm_movemask_epi8(_mm_cmpeq_epi8(block, _mm_set1_epi8(b'\n' as i8))) as u32
-    }
-}
-
+#[inline]
 fn breaks(bytes: &[u8]) -> usize {
-    let (blocks, tail) = bytes.as_chunks::<WIDTH>();
-    let count: usize = blocks
-        .iter()
-        .map(|b| newline_mask(b).count_ones() as usize)
-        .sum();
-    count + tail.iter().filter(|&&b| b == b'\n').count()
+    crate::count_byte(bytes, b'\n')
 }
 
 // A final nonempty line without a newline also consumes one line.
@@ -41,46 +17,152 @@ fn skip_lines(bytes: &[u8], mut left: usize) -> Option<usize> {
     if left == 0 {
         return Some(0);
     }
-    let (blocks, tail) = bytes.as_chunks::<WIDTH>();
-    for (i, block) in blocks.iter().enumerate() {
-        let mut mask = newline_mask(block);
-        let n = mask.count_ones() as usize;
-        if n >= left {
-            for _ in 1..left {
-                mask &= mask - 1;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut pos = 0usize;
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let nl = _mm256_set1_epi8(b'\n' as i8);
+        while len - pos >= 64 {
+            let m0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ptr.add(pos).cast()),
+                nl,
+            )) as u32;
+            let m1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ptr.add(pos + 32).cast()),
+                nl,
+            )) as u32;
+            let mut mask = u64::from(m0) | (u64::from(m1) << 32);
+            let n = mask.count_ones() as usize;
+            if n >= left {
+                for _ in 1..left {
+                    mask &= mask - 1;
+                }
+                return Some(pos + mask.trailing_zeros() as usize + 1);
             }
-            return Some(WIDTH * i + mask.trailing_zeros() as usize + 1);
+            left -= n;
+            pos += 64;
         }
-        left -= n;
+        if len - pos >= 32 {
+            let mut mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                _mm256_loadu_si256(ptr.add(pos).cast()),
+                nl,
+            )) as u32;
+            let n = mask.count_ones() as usize;
+            if n >= left {
+                for _ in 1..left {
+                    mask &= mask - 1;
+                }
+                return Some(pos + mask.trailing_zeros() as usize + 1);
+            }
+            left -= n;
+            pos += 32;
+        }
+        if len - pos >= 16 {
+            let nl16 = _mm_set1_epi8(b'\n' as i8);
+            let mut mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(pos).cast()),
+                nl16,
+            )) as u32;
+            let n = mask.count_ones() as usize;
+            if n >= left {
+                for _ in 1..left {
+                    mask &= mask - 1;
+                }
+                return Some(pos + mask.trailing_zeros() as usize + 1);
+            }
+            left -= n;
+            pos += 16;
+        }
     }
-    for (i, &b) in tail.iter().enumerate() {
-        if b == b'\n' {
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let nl = _mm_set1_epi8(b'\n' as i8);
+        while len - pos >= 64 {
+            let m0 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(pos).cast()),
+                nl,
+            )) as u32;
+            let m1 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(pos + 16).cast()),
+                nl,
+            )) as u32;
+            let m2 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(pos + 32).cast()),
+                nl,
+            )) as u32;
+            let m3 = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(pos + 48).cast()),
+                nl,
+            )) as u32;
+            let mut mask = u64::from(m0)
+                | (u64::from(m1) << 16)
+                | (u64::from(m2) << 32)
+                | (u64::from(m3) << 48);
+            let n = mask.count_ones() as usize;
+            if n >= left {
+                for _ in 1..left {
+                    mask &= mask - 1;
+                }
+                return Some(pos + mask.trailing_zeros() as usize + 1);
+            }
+            left -= n;
+            pos += 64;
+        }
+        while len - pos >= 16 {
+            let mut mask = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                _mm_loadu_si128(ptr.add(pos).cast()),
+                nl,
+            )) as u32;
+            let n = mask.count_ones() as usize;
+            if n >= left {
+                for _ in 1..left {
+                    mask &= mask - 1;
+                }
+                return Some(pos + mask.trailing_zeros() as usize + 1);
+            }
+            left -= n;
+            pos += 16;
+        }
+    }
+
+    while pos < len {
+        if bytes[pos] == b'\n' {
             left -= 1;
             if left == 0 {
-                return Some(WIDTH * blocks.len() + i + 1);
+                return Some(pos + 1);
             }
         }
+        pos += 1;
     }
-    (left == 1 && !bytes.is_empty() && !bytes.ends_with(b"\n")).then_some(bytes.len())
+    (left == 1 && !bytes.is_empty() && !bytes.ends_with(b"\n")).then_some(len)
 }
 
 fn enough_lines(bytes: &[u8]) -> bool {
     // Three breaks and at least one byte in the fourth line.
-    bytes[..bytes.len().saturating_sub(1)]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .nth(2)
-        .is_some()
+    if bytes.len() < 4 {
+        return false;
+    }
+    let prefix = &bytes[..bytes.len() - 1];
+    let Some(i0) = crate::find_byte(prefix, b'\n') else {
+        return false;
+    };
+    let rest = &prefix[i0 + 1..];
+    let Some(i1) = crate::find_byte(rest, b'\n') else {
+        return false;
+    };
+    crate::find_byte(&rest[i1 + 1..], b'\n').is_some()
 }
 
+#[inline]
 fn first_line(bytes: &[u8]) -> &[u8] {
-    // The platform memchr is vectorized. It reads only this slice.
-    let newline = unsafe { memchr(bytes.as_ptr().cast_mut().cast(), 10, bytes.len()) };
-    if newline.is_null() {
-        bytes
-    } else {
-        let last = newline as usize - bytes.as_ptr() as usize;
-        &bytes[..=last]
+    match crate::find_byte(bytes, b'\n') {
+        Some(last) => &bytes[..=last],
+        None => bytes,
     }
 }
 
@@ -200,33 +282,18 @@ fn line_matches(base: &[u8], line: &[u8]) -> bool {
 // Return the number of bytes in the longest run of complete matching lines.
 // An unterminated last line must be the last line in both inputs.
 fn shared_lines(base: &[u8], target: &[u8]) -> usize {
-    let stop = base.len().min(target.len());
-    let mut pos = 0;
-    for (x, y) in base
-        .as_chunks::<32>()
-        .0
-        .iter()
-        .zip(target.as_chunks::<32>().0)
-    {
-        if x != y {
-            break;
-        }
-        pos += 32;
-    }
-    while pos < stop && base[pos] == target[pos] {
-        pos += 1;
-    }
+    let pos = crate::common_prefix_len(base, target);
     if pos == base.len() && pos == target.len() {
         return pos;
     }
-    target[..pos]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |i| i + 1)
+    crate::rfind_byte(&target[..pos], b'\n').map_or(0, |i| i + 1)
 }
 
 fn encode(base: &[u8], target: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    if target[..target.len().min(1024)].contains(&0) || !enough_lines(base) || !enough_lines(target)
+    let probe = target.len().min(1024);
+    if crate::find_byte(&target[..probe], 0).is_some()
+        || !enough_lines(base)
+        || !enough_lines(target)
     {
         return None;
     }
@@ -526,5 +593,33 @@ mod tests {
         }
         assert!(decode(b"a\nb", 2, &[1, 2], b"abc", &mut Vec::new()).is_none());
         assert!(decode(b"a\nb", 1, &[0, 0, 1], &[], &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn enough_lines_and_skip_lines_boundary_cases() {
+        assert!(!enough_lines(b""));
+        assert!(!enough_lines(b"\n\n\n"));
+        assert!(enough_lines(b"\n\n\na"));
+        assert!(enough_lines(b"\n\n\n\n"));
+        assert!(!enough_lines(b"a\nb\nc\n"));
+        assert!(enough_lines(b"a\nb\nc\nd"));
+        for len in [31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129] {
+            let mut buf = vec![b'a'; len];
+            for i in (0..len).step_by(7) {
+                buf[i] = b'\n';
+            }
+            let mut expected = vec![0];
+            for (i, &b) in buf.iter().enumerate() {
+                if b == b'\n' {
+                    expected.push(i + 1);
+                }
+            }
+            if expected.last() != Some(&len) {
+                expected.push(len);
+            }
+            for line in 0..=expected.len() {
+                assert_eq!(skip_lines(&buf, line), expected.get(line).copied());
+            }
+        }
     }
 }

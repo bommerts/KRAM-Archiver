@@ -1297,9 +1297,647 @@ fn input_read_rejects_growth_and_truncation() {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(never)]
+pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 32 {
+            let v = _mm256_set1_epi8(needle as i8);
+            let mut i = 0;
+            while i + 32 <= len {
+                let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(ptr.add(i).cast()),
+                    v,
+                )) as u32;
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 32;
+            }
+            if i < len {
+                let tail = len - 32;
+                let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(ptr.add(tail).cast()),
+                    v,
+                )) as u32;
+                if m != 0 {
+                    return Some(tail + m.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+        if len >= 16 {
+            let v = _mm_set1_epi8(needle as i8);
+            let m0 = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast()), v)) as u32;
+            if m0 != 0 {
+                return Some(m0.trailing_zeros() as usize);
+            }
+            let tail = len - 16;
+            let m1 =
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(tail).cast()), v)) as u32;
+            if m1 != 0 {
+                return Some(tail + m1.trailing_zeros() as usize);
+            }
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < len {
+        if unsafe { *ptr.add(i) } == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(never)]
+pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 16 {
+            let v = _mm_set1_epi8(needle as i8);
+            let mut i = 0;
+            while i + 16 <= len {
+                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(i).cast()),
+                    v,
+                )) as u32;
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+            if i < len {
+                let tail = len - 16;
+                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(tail).cast()),
+                    v,
+                )) as u32;
+                if m != 0 {
+                    return Some(tail + m.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < len {
+        if unsafe { *ptr.add(i) } == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    haystack.iter().position(|&b| b == needle)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(never)]
+pub(crate) fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 32 {
+            let va = _mm256_set1_epi8(a as i8);
+            let vb = _mm256_set1_epi8(b as i8);
+            let mut i = 0;
+            while i + 32 <= len {
+                let x = _mm256_loadu_si256(ptr.add(i).cast());
+                let eq = _mm256_or_si256(_mm256_cmpeq_epi8(x, va), _mm256_cmpeq_epi8(x, vb));
+                let m = _mm256_movemask_epi8(eq) as u32;
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 32;
+            }
+            if i < len {
+                let tail = len - 32;
+                let x = _mm256_loadu_si256(ptr.add(tail).cast());
+                let eq = _mm256_or_si256(_mm256_cmpeq_epi8(x, va), _mm256_cmpeq_epi8(x, vb));
+                let m = _mm256_movemask_epi8(eq) as u32;
+                if m != 0 {
+                    return Some(tail + m.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+        if len >= 16 {
+            let va = _mm_set1_epi8(a as i8);
+            let vb = _mm_set1_epi8(b as i8);
+            let x0 = _mm_loadu_si128(ptr.cast());
+            let m0 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(x0, va),
+                _mm_cmpeq_epi8(x0, vb),
+            )) as u32;
+            if m0 != 0 {
+                return Some(m0.trailing_zeros() as usize);
+            }
+            let tail = len - 16;
+            let x1 = _mm_loadu_si128(ptr.add(tail).cast());
+            let m1 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_cmpeq_epi8(x1, va),
+                _mm_cmpeq_epi8(x1, vb),
+            )) as u32;
+            if m1 != 0 {
+                return Some(tail + m1.trailing_zeros() as usize);
+            }
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < len {
+        let ch = unsafe { *ptr.add(i) };
+        if ch == a || ch == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(never)]
+pub(crate) fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 16 {
+            let va = _mm_set1_epi8(a as i8);
+            let vb = _mm_set1_epi8(b as i8);
+            let mut i = 0;
+            while i + 16 <= len {
+                let x = _mm_loadu_si128(ptr.add(i).cast());
+                let m = _mm_movemask_epi8(_mm_or_si128(
+                    _mm_cmpeq_epi8(x, va),
+                    _mm_cmpeq_epi8(x, vb),
+                )) as u32;
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+            if i < len {
+                let tail = len - 16;
+                let x = _mm_loadu_si128(ptr.add(tail).cast());
+                let m = _mm_movemask_epi8(_mm_or_si128(
+                    _mm_cmpeq_epi8(x, va),
+                    _mm_cmpeq_epi8(x, vb),
+                )) as u32;
+                if m != 0 {
+                    return Some(tail + m.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < len {
+        let ch = unsafe { *ptr.add(i) };
+        if ch == a || ch == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    haystack.iter().position(|&ch| ch == a || ch == b)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(never)]
+pub(crate) fn find_byte3(haystack: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 32 {
+            let va = _mm256_set1_epi8(a as i8);
+            let vb = _mm256_set1_epi8(b as i8);
+            let vc = _mm256_set1_epi8(c as i8);
+            let mut i = 0;
+            while i + 32 <= len {
+                let x = _mm256_loadu_si256(ptr.add(i).cast());
+                let eq = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(x, va), _mm256_cmpeq_epi8(x, vb)),
+                    _mm256_cmpeq_epi8(x, vc),
+                );
+                let m = _mm256_movemask_epi8(eq) as u32;
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 32;
+            }
+            if i < len {
+                let tail = len - 32;
+                let x = _mm256_loadu_si256(ptr.add(tail).cast());
+                let eq = _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(x, va), _mm256_cmpeq_epi8(x, vb)),
+                    _mm256_cmpeq_epi8(x, vc),
+                );
+                let m = _mm256_movemask_epi8(eq) as u32;
+                if m != 0 {
+                    return Some(tail + m.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+        if len >= 16 {
+            let va = _mm_set1_epi8(a as i8);
+            let vb = _mm_set1_epi8(b as i8);
+            let vc = _mm_set1_epi8(c as i8);
+            let x0 = _mm_loadu_si128(ptr.cast());
+            let m0 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(x0, va), _mm_cmpeq_epi8(x0, vb)),
+                _mm_cmpeq_epi8(x0, vc),
+            )) as u32;
+            if m0 != 0 {
+                return Some(m0.trailing_zeros() as usize);
+            }
+            let tail = len - 16;
+            let x1 = _mm_loadu_si128(ptr.add(tail).cast());
+            let m1 = _mm_movemask_epi8(_mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi8(x1, va), _mm_cmpeq_epi8(x1, vb)),
+                _mm_cmpeq_epi8(x1, vc),
+            )) as u32;
+            if m1 != 0 {
+                return Some(tail + m1.trailing_zeros() as usize);
+            }
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < len {
+        let ch = unsafe { *ptr.add(i) };
+        if ch == a || ch == b || ch == c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(never)]
+pub(crate) fn find_byte3(haystack: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 16 {
+            let va = _mm_set1_epi8(a as i8);
+            let vb = _mm_set1_epi8(b as i8);
+            let vc = _mm_set1_epi8(c as i8);
+            let mut i = 0;
+            while i + 16 <= len {
+                let x = _mm_loadu_si128(ptr.add(i).cast());
+                let m = _mm_movemask_epi8(_mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(x, va), _mm_cmpeq_epi8(x, vb)),
+                    _mm_cmpeq_epi8(x, vc),
+                )) as u32;
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+            if i < len {
+                let tail = len - 16;
+                let x = _mm_loadu_si128(ptr.add(tail).cast());
+                let m = _mm_movemask_epi8(_mm_or_si128(
+                    _mm_or_si128(_mm_cmpeq_epi8(x, va), _mm_cmpeq_epi8(x, vb)),
+                    _mm_cmpeq_epi8(x, vc),
+                )) as u32;
+                if m != 0 {
+                    return Some(tail + m.trailing_zeros() as usize);
+                }
+            }
+            return None;
+        }
+    }
+    let mut i = 0;
+    while i < len {
+        let ch = unsafe { *ptr.add(i) };
+        if ch == a || ch == b || ch == c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn find_byte3(haystack: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+    haystack.iter().position(|&ch| ch == a || ch == b || ch == c)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(never)]
+pub(crate) fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 32 {
+            let v = _mm256_set1_epi8(needle as i8);
+            let mut i = len;
+            while i >= 32 {
+                i -= 32;
+                let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                    _mm256_loadu_si256(ptr.add(i).cast()),
+                    v,
+                )) as u32;
+                if m != 0 {
+                    return Some(i + (31 - m.leading_zeros() as usize));
+                }
+            }
+            if i > 0 {
+                let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.cast()), v))
+                    as u32;
+                if m != 0 {
+                    return Some(31 - m.leading_zeros() as usize);
+                }
+            }
+            return None;
+        }
+        if len >= 16 {
+            let v = _mm_set1_epi8(needle as i8);
+            let tail = len - 16;
+            let m1 =
+                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(tail).cast()), v)) as u32;
+            if m1 != 0 {
+                return Some(tail + (31 - m1.leading_zeros() as usize));
+            }
+            let m0 = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast()), v)) as u32;
+            if m0 != 0 {
+                return Some(31 - m0.leading_zeros() as usize);
+            }
+            return None;
+        }
+    }
+    let mut i = len;
+    while i > 0 {
+        i -= 1;
+        if unsafe { *ptr.add(i) } == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(never)]
+pub(crate) fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    unsafe {
+        if len >= 16 {
+            let v = _mm_set1_epi8(needle as i8);
+            let mut i = len;
+            while i >= 16 {
+                i -= 16;
+                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(
+                    _mm_loadu_si128(ptr.add(i).cast()),
+                    v,
+                )) as u32;
+                if m != 0 {
+                    return Some(i + (31 - m.leading_zeros() as usize));
+                }
+            }
+            if i > 0 {
+                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast()), v)) as u32;
+                if m != 0 {
+                    return Some(31 - m.leading_zeros() as usize);
+                }
+            }
+            return None;
+        }
+    }
+    let mut i = len;
+    while i > 0 {
+        i -= 1;
+        if unsafe { *ptr.add(i) } == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    haystack.iter().rposition(|&b| b == needle)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(never)]
+pub(crate) fn count_byte(haystack: &[u8], needle: u8) -> usize {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    unsafe {
+        if len >= 32 {
+            let v = _mm256_set1_epi8(needle as i8);
+            let zero = _mm256_setzero_si256();
+            while i + 32 <= len {
+                let mut acc = zero;
+                let blocks = ((len - i) / 32).min(255);
+                let stop = i + blocks * 32;
+                while i + 128 <= stop {
+                    let c0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i).cast()), v);
+                    let c1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i + 32).cast()), v);
+                    let c2 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i + 64).cast()), v);
+                    let c3 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i + 96).cast()), v);
+                    let s01 = _mm256_add_epi8(c0, c1);
+                    let s23 = _mm256_add_epi8(c2, c3);
+                    acc = _mm256_sub_epi8(acc, _mm256_add_epi8(s01, s23));
+                    i += 128;
+                }
+                while i < stop {
+                    let eq = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i).cast()), v);
+                    acc = _mm256_sub_epi8(acc, eq);
+                    i += 32;
+                }
+                let sad = _mm256_sad_epu8(acc, zero);
+                let mut lanes = [0u64; 4];
+                _mm256_storeu_si256(lanes.as_mut_ptr().cast(), sad);
+                total += (lanes[0] + lanes[1] + lanes[2] + lanes[3]) as usize;
+            }
+        }
+        if i + 16 <= len {
+            let v = _mm_set1_epi8(needle as i8);
+            let m = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i).cast()), v)) as u32;
+            total += m.count_ones() as usize;
+            i += 16;
+        }
+    }
+    while i < len {
+        total += usize::from(unsafe { *ptr.add(i) } == needle);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(never)]
+pub(crate) fn count_byte(haystack: &[u8], needle: u8) -> usize {
+    use core::arch::x86_64::*;
+    let len = haystack.len();
+    let ptr = haystack.as_ptr();
+    let mut total = 0usize;
+    let mut i = 0usize;
+    unsafe {
+        if len >= 16 {
+            let v = _mm_set1_epi8(needle as i8);
+            let zero = _mm_setzero_si128();
+            while i + 16 <= len {
+                let mut acc = zero;
+                let blocks = ((len - i) / 16).min(255);
+                let stop = i + blocks * 16;
+                while i < stop {
+                    let eq = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i).cast()), v);
+                    acc = _mm_sub_epi8(acc, eq);
+                    i += 16;
+                }
+                let sad = _mm_sad_epu8(acc, zero);
+                let mut lanes = [0u64; 2];
+                _mm_storeu_si128(lanes.as_mut_ptr().cast(), sad);
+                total += (lanes[0] + lanes[1]) as usize;
+            }
+        }
+    }
+    while i < len {
+        total += usize::from(unsafe { *ptr.add(i) } == needle);
+        i += 1;
+    }
+    total
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn count_byte(haystack: &[u8], needle: u8) -> usize {
+    haystack.iter().filter(|&&b| b == needle).count()
+}
+
+#[inline]
+pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    unsafe {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use core::arch::x86_64::*;
+            while i + 32 <= n {
+                let va = _mm256_loadu_si256(pa.add(i).cast());
+                let vb = _mm256_loadu_si256(pb.add(i).cast());
+                let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32;
+                if m != u32::MAX {
+                    return i + (!m).trailing_zeros() as usize;
+                }
+                i += 32;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        {
+            use core::arch::x86_64::*;
+            while i + 16 <= n {
+                let va = _mm_loadu_si128(pa.add(i).cast());
+                let vb = _mm_loadu_si128(pb.add(i).cast());
+                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) as u32;
+                if m != 0xffff {
+                    return i + (!m).trailing_zeros() as usize;
+                }
+                i += 16;
+            }
+        }
+        kram_match_len(pa, pb, i, n)
+    }
+}
+
 #[cfg(test)]
 mod bit_tests {
     use super::*;
+    #[test]
+    fn simd_byte_helpers_match_scalar() {
+        for len in [0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 129, 257] {
+            let mut buf = alloc::vec![b'.'; len];
+            assert_eq!(find_byte(&buf, b'\n'), None);
+            assert_eq!(find_byte2(&buf, b'\n', b','), None);
+            assert_eq!(find_byte3(&buf, b'\n', b',', b'"'), None);
+            assert_eq!(rfind_byte(&buf, b'\n'), None);
+            assert_eq!(count_byte(&buf, b'\n'), 0);
+            for pos in [0, len / 3, len / 2, len.saturating_sub(1)] {
+                if pos < len {
+                    buf[pos] = b'\n';
+                    assert_eq!(find_byte(&buf, b'\n'), buf.iter().position(|&b| b == b'\n'));
+                    assert_eq!(
+                        find_byte2(&buf, b',', b'\n'),
+                        buf.iter().position(|&b| b == b',' || b == b'\n')
+                    );
+                    assert_eq!(
+                        find_byte3(&buf, b'"', b',', b'\n'),
+                        buf.iter().position(|&b| b == b'"' || b == b',' || b == b'\n')
+                    );
+                    assert_eq!(rfind_byte(&buf, b'\n'), buf.iter().rposition(|&b| b == b'\n'));
+                    assert_eq!(count_byte(&buf, b'\n'), buf.iter().filter(|&&b| b == b'\n').count());
+                    buf[pos] = b'.';
+                }
+            }
+            if len >= 3 {
+                buf[len - 1] = b'"';
+                buf[len / 2] = b',';
+                assert_eq!(find_byte3(&buf, b'\n', b',', b'"'), Some(len / 2));
+                assert_eq!(find_byte2(&buf, b'\n', b'"'), Some(len - 1));
+            }
+            let mut other = buf.clone();
+            assert_eq!(common_prefix_len(&buf, &other), len);
+            if len > 0 {
+                for diff_at in [0, 1, 7, 15, 16, 31, 32, len - 1] {
+                    if diff_at < len {
+                        other[diff_at] ^= 1;
+                        assert_eq!(common_prefix_len(&buf, &other), diff_at);
+                        other[diff_at] ^= 1;
+                    }
+                }
+            }
+        }
+        // Cross the 255 * 32 = 8160-byte AVX2 batch boundary with all-matching bytes.
+        for len in [8159, 8160, 8161, 8192, 17000] {
+            let all = alloc::vec![b'\n'; len];
+            assert_eq!(count_byte(&all, b'\n'), len);
+            let mut sparse = alloc::vec![b'x'; len];
+            for i in (0..len).step_by(37) {
+                sparse[i] = b'\n';
+            }
+            assert_eq!(
+                count_byte(&sparse, b'\n'),
+                sparse.iter().filter(|&&b| b == b'\n').count()
+            );
+        }
+    }
+
     #[test]
     fn encoded_prefix_matches_at_each_capacity() {
         // Cross a word boundary at all offsets and finish on a partial byte.

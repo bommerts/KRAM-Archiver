@@ -143,7 +143,7 @@ struct Prefixes {
 }
 
 impl Prefixes {
-    #[cfg(target_feature = "avx2")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[inline]
     fn possible(bytes: &[u8; 34], x64: bool) -> u32 {
         use core::arch::x86_64::*;
@@ -170,6 +170,36 @@ impl Prefixes {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[inline]
+    fn possible(bytes: &[u8; 34], x64: bool) -> u32 {
+        use core::arch::x86_64::*;
+        #[inline(always)]
+        unsafe fn scan16(p: *const u8, x64: bool) -> u32 {
+            let a = _mm_loadu_si128(p.cast());
+            let b = _mm_loadu_si128(p.add(1).cast());
+            let eq = |v, byte: u8| _mm_cmpeq_epi8(v, _mm_set1_epi8(byte as i8));
+            let masked = |v, mask: u8| _mm_and_si128(v, _mm_set1_epi8(mask as i8));
+            let either = _mm_or_si128;
+            let both = _mm_and_si128;
+            let direct = eq(masked(a, 0xfe), 0xe8);
+            let branch = both(eq(a, 0x0f), eq(masked(b, 0xf0), 0x80));
+            let mut mask = either(direct, branch);
+            if x64 {
+                let c = _mm_loadu_si128(p.add(2).cast());
+                let indirect = both(eq(a, 0xff), either(eq(b, 0x15), eq(b, 0x25)));
+                let relative = both(eq(masked(a, 0xf3), 0x40), eq(masked(c, 0xc7), 5));
+                mask = either(mask, either(indirect, relative));
+            }
+            _mm_movemask_epi8(mask) as u32
+        }
+        // Pair two 16-byte SSE2 scans over bytes 0..18 and 16..34 to cover all 32 positions.
+        unsafe {
+            let p = bytes.as_ptr();
+            scan16(p, x64) | (scan16(p.add(16), x64) << 16)
+        }
+    }
+
     #[inline]
     fn next(
         &mut self,
@@ -178,15 +208,16 @@ impl Prefixes {
         remaining: usize,
         x64: bool,
     ) -> Option<(usize, usize, usize)> {
-        let end = pos
-            .saturating_add(remaining.saturating_sub(4))
-            .min(code.len());
+        if remaining < 5 || pos >= code.len() {
+            return None;
+        }
+        let end = pos.saturating_add(remaining - 4).min(code.len());
         loop {
             if self.mask == 0 {
                 if self.base >= end {
                     return None;
                 }
-                #[cfg(target_feature = "avx2")]
+                #[cfg(target_arch = "x86_64")]
                 if let Some(bytes) = code[self.base..].first_chunk::<34>() {
                     self.mask = Self::possible(bytes, x64);
                     if self.mask == 0 {
@@ -250,7 +281,9 @@ impl Output {
             }
             self.flags += 1;
         }
-        self.streams[CODE].extend_from_slice(&bytes[start..]);
+        if start < bytes.len() {
+            self.streams[CODE].extend_from_slice(&bytes[start..]);
+        }
     }
 }
 
@@ -300,32 +333,40 @@ fn decode(meta: &[u8], streams: [&[u8]; 6], output: &mut Vec<u8>) -> Option<()> 
 
 pub(crate) fn restore_executable(
     meta: &[u8],
-    mut streams: [&[u8]; 6],
+    streams: [&[u8]; 6],
     output: &mut Restored,
 ) -> Option<()> {
     let mut header = Decoder::new(meta);
     let x64 = header.byte()? != 0;
     let parts = header.varint()?;
+    // Each part needs at least 6 bytes in meta (1 kind + 1 varint + 4 address).
+    if parts > (header.remaining() / 6) as u64 {
+        return None;
+    }
+    let [mut code_stream, mut call, mut jump, mut rip, flags, mut data_stream] = streams;
     // A saved target always replaces exactly four bytes. The stream sizes
     // bound allocation even when the header claims a much larger image.
-    let expected = streams
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != FLAGS)
-        .try_fold(0usize, |n, (_, bytes)| n.checked_add(bytes.len()))?;
+    let expected = code_stream
+        .len()
+        .checked_add(call.len())?
+        .checked_add(jump.len())?
+        .checked_add(rip.len())?
+        .checked_add(data_stream.len())?;
     output.reserve(expected)?;
-    let mut flag = 0;
+    let mut flag = 0usize;
     for _ in 0..parts {
         let is_code = header.byte()? != 0;
         let size = usize::try_from(header.varint()?).ok()?;
         let address = word(header.read(4)?);
         if !is_code {
-            let (data, tail) = streams[DATA].split_at_checked(size)?;
-            output.append(data)?;
-            streams[DATA] = tail;
+            let (data, tail) = data_stream.split_at_checked(size)?;
+            if !data.is_empty() {
+                output.append(data)?;
+            }
+            data_stream = tail;
             continue;
         }
-        let code = streams[CODE];
+        let code = code_stream;
         let mut pos = 0;
         let mut start = 0;
         let mut left = size;
@@ -333,27 +374,47 @@ pub(crate) fn restore_executable(
         while let Some((offset, prefix, stream)) = prefixes.next(code, pos, left, x64) {
             left -= offset - pos;
             pos = offset;
-            let Some(bits) = streams[FLAGS].get(flag / 8) else {
-                output.append(&code[start..pos])?;
+            let Some(&bits) = flags.get(flag >> 3) else {
+                if pos > start {
+                    output.append(&code[start..pos])?;
+                }
                 return None;
             };
-            let changed = bits & (1 << (flag % 8)) != 0;
+            let changed = bits & (1 << (flag & 7)) != 0;
             flag += 1;
             if changed {
-                let Some((bytes, tail)) = streams[stream].split_at_checked(4) else {
+                let target_stream = match stream {
+                    CALL => &mut call,
+                    JUMP => &mut jump,
+                    _ => &mut rip,
+                };
+                let Some((bytes, tail)) = target_stream.split_at_checked(4) else {
                     // The original decoder already emitted a one-byte opcode.
-                    output.append(&code[start..pos + usize::from(prefix == 1)])?;
+                    let end = pos + usize::from(prefix == 1);
+                    if end > start {
+                        output.append(&code[start..end])?;
+                    }
                     return None;
                 };
-                streams[stream] = tail;
+                *target_stream = tail;
                 pos += prefix;
                 left -= prefix + 4;
                 let target = u32::from_be_bytes(bytes.try_into().ok()?);
-                let offset = target
+                let disp = target
                     .wrapping_sub(address)
                     .wrapping_sub((size - left) as u32);
-                output.append(&code[start..pos])?;
-                output.append(&offset.to_le_bytes())?;
+                let lit = &code[start..pos];
+                let disp_bytes = disp.to_le_bytes();
+                if lit.len() <= Restored::BLOCK - 4 {
+                    let buf = output.block(lit.len() + 4)?;
+                    if !lit.is_empty() {
+                        buf.extend_from_slice(lit);
+                    }
+                    buf.extend_from_slice(&disp_bytes);
+                } else {
+                    output.append(lit)?;
+                    output.block(4)?.extend_from_slice(&disp_bytes);
+                }
                 start = pos;
                 continue;
             }
@@ -363,17 +424,20 @@ pub(crate) fn restore_executable(
         let tail = left.min(code.len() - pos);
         pos += tail;
         left -= tail;
-        output.append(&code[start..pos])?;
+        if pos > start {
+            output.append(&code[start..pos])?;
+        }
         if left != 0 {
             return None;
         }
-        streams[CODE] = &code[pos..];
+        code_stream = &code[pos..];
     }
-    streams
-        .iter()
-        .enumerate()
-        .all(|(i, s)| i == FLAGS || s.is_empty())
-        .then_some(())
+    (code_stream.is_empty()
+        && call.is_empty()
+        && jump.is_empty()
+        && rip.is_empty()
+        && data_stream.is_empty())
+    .then_some(())
 }
 
 pub(crate) unsafe fn tx_pe_x64_forward(data: *const u8, len: usize, out: *mut KramTxOut) -> bool {

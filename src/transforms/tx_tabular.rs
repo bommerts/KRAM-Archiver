@@ -37,10 +37,19 @@ struct Table<'a> {
     skeleton: Vec<u8>,
 }
 
+#[inline]
+fn cell_span(ends: &[u32], first: usize, col_gap: usize, idx: usize) -> (usize, usize) {
+    let start = if idx == 0 {
+        first
+    } else {
+        ends[idx - 1] as usize + col_gap
+    };
+    (start, ends[idx] as usize)
+}
+
 impl<'a> Table<'a> {
     fn new(data: &'a [u8], cols: usize) -> Option<Self> {
-        let rows =
-            data.iter().filter(|&&c| c == b'\n').count() + usize::from(!data.ends_with(b"\n"));
+        let rows = crate::count_byte(data, b'\n') + usize::from(!data.ends_with(b"\n"));
         if rows < 16 || !dimensions(rows, cols) {
             return None;
         }
@@ -59,26 +68,38 @@ impl<'a> Table<'a> {
 
     #[inline]
     fn cell(&self, row: usize, col: usize) -> &'a [u8] {
-        let i = row * self.cols + col;
-        let start = if i == 0 {
-            self.first
-        } else {
-            self.ends[i - 1] as usize + self.gap[col]
-        };
-        &self.data[start..self.ends[i] as usize]
+        let (start, end) = cell_span(
+            &self.ends,
+            self.first,
+            self.gap[col],
+            row * self.cols + col,
+        );
+        &self.data[start..end]
     }
 
-    #[inline]
-    fn column(&self, col: usize) -> impl Iterator<Item = &'a [u8]> + '_ {
-        (0..self.rows).map(move |r| self.cell(r, col))
+    fn is_constant(&self, col: usize, first: &[u8]) -> bool {
+        let data = self.data;
+        let ends = self.ends.as_slice();
+        let cols = self.cols;
+        let col_gap = self.gap[col];
+        let mut idx = col + cols;
+        for _ in 1..self.rows {
+            let start = ends[idx - 1] as usize + col_gap;
+            let end = ends[idx] as usize;
+            if &data[start..end] != first {
+                return false;
+            }
+            idx += cols;
+        }
+        true
     }
 
     fn delimited(data: &'a [u8], csv: bool) -> Option<Self> {
-        let first = &data[..=data.iter().position(|&c| c == b'\n')?];
+        let first = &data[..=crate::find_byte(data, b'\n')?];
         let crlf = first.ends_with(b"\r\n");
-        let count = |sep| first.iter().filter(|&&b| b == sep).count();
         let (delimiter, cols, body) = if csv {
-            let (tabs, commas) = (count(b'\t'), count(b','));
+            let tabs = crate::count_byte(first, b'\t');
+            let commas = crate::count_byte(first, b',');
             let cols = tabs.max(commas) + 1;
             if !(2..=MAX_COLS).contains(&cols) {
                 return None;
@@ -89,7 +110,7 @@ impl<'a> Table<'a> {
                 &data[first.len()..],
             )
         } else {
-            let cols = count(b' ') + 1;
+            let cols = crate::count_byte(first, b' ') + 1;
             if !(3..=64).contains(&cols) {
                 return None;
             }
@@ -101,27 +122,54 @@ impl<'a> Table<'a> {
 
         let mut line_start = 0;
         let mut fields = 1;
-        for (i, &b) in body.iter().enumerate() {
-            if b == delimiter {
-                fields += 1;
-                if fields > cols {
+        let mut scan = 0;
+        if csv {
+            while let Some(rel) = crate::find_byte3(&body[scan..], delimiter, b'\n', b'"') {
+                let i = scan + rel;
+                let b = body[i];
+                if b == delimiter {
+                    fields += 1;
+                    if fields > cols {
+                        return None;
+                    }
+                    table.ends.push(i as u32);
+                } else if b == b'\n' {
+                    let has_cr = i > line_start && body[i - 1] == b'\r';
+                    if has_cr != crlf || fields != cols {
+                        return None;
+                    }
+                    let end = i - has_cr as usize;
+                    table.ends.push(end as u32);
+                    line_start = i + 1;
+                    fields = 1;
+                } else {
                     return None;
                 }
-                table.ends.push(i as u32);
-            } else if b == b'\n' {
-                let has_cr = i > line_start && body[i - 1] == b'\r';
-                if has_cr != crlf || fields != cols {
-                    return None;
+                scan = i + 1;
+            }
+        } else {
+            while let Some(rel) = crate::find_byte2(&body[scan..], b' ', b'\n') {
+                let i = scan + rel;
+                if body[i] == b' ' {
+                    fields += 1;
+                    if fields > cols {
+                        return None;
+                    }
+                    table.ends.push(i as u32);
+                } else {
+                    let has_cr = i > line_start && body[i - 1] == b'\r';
+                    if has_cr != crlf || fields != cols {
+                        return None;
+                    }
+                    let end = i - has_cr as usize;
+                    if end > line_start && body[end - 1] == b' ' {
+                        return None;
+                    }
+                    table.ends.push(end as u32);
+                    line_start = i + 1;
+                    fields = 1;
                 }
-                let end = i - has_cr as usize;
-                if !csv && end > line_start && body[end - 1] == b' ' {
-                    return None;
-                }
-                table.ends.push(end as u32);
-                line_start = i + 1;
-                fields = 1;
-            } else if csv && b == b'"' {
-                return None;
+                scan = i + 1;
             }
         }
         if !terminated {
@@ -141,18 +189,19 @@ impl<'a> Table<'a> {
     }
 
     fn json(data: &'a [u8]) -> Option<Self> {
-        let mut lines = data.split_inclusive(|&b| b == b'\n');
-        let first = lines.next()?;
-        if !first.starts_with(b"{") {
+        if !data.starts_with(b"{") {
             return None;
         }
-        let mut schema = Vec::new();
+        let first_end = crate::find_byte(data, b'\n').map_or(data.len(), |i| i + 1);
+        let first = &data[..first_end];
+        let mut schema: [(&'a [u8], bool); MAX_COLS] = [(&[], false); MAX_COLS];
+        let mut ncols = 0usize;
         let mut ends = [0u32; MAX_COLS];
         let mut line = first;
         // Only the first record needs a key parser. Other records must use
         // exactly the same whitespace, key bytes and quotation marks.
         loop {
-            if schema.len() == MAX_COLS {
+            if ncols == MAX_COLS {
                 return None;
             }
             let key = whitespace(&line[1..]).strip_prefix(b"\"")?;
@@ -164,8 +213,9 @@ impl<'a> Table<'a> {
             }
             let prefix = &line[..line.len() - value.len()];
             let n = json_value_len(value, quoted)?;
-            ends[schema.len()] = (first.len() - value.len() + n) as u32;
-            schema.push((prefix, quoted));
+            ends[ncols] = (first.len() - value.len() + n) as u32;
+            schema[ncols] = (prefix, quoted);
+            ncols += 1;
             line = &value[n + quoted as usize..];
             match line.first()? {
                 b'}' => break,
@@ -173,11 +223,12 @@ impl<'a> Table<'a> {
                 _ => return None,
             }
         }
+        let schema = &schema[..ncols];
         let tail = line;
-        let mut table = Self::new(data, schema.len())?;
+        let mut table = Self::new(data, ncols)?;
         table.first = schema[0].0.len();
-        table.ends.extend_from_slice(&ends[..schema.len()]);
-        table.skeleton.put_size(schema.len());
+        table.ends.extend_from_slice(&ends[..ncols]);
+        table.skeleton.put_size(ncols);
         let mut previous = schema.last()?.1 as usize + tail.len();
         for (col, &(prefix, quoted)) in schema.iter().enumerate() {
             table.gap[col] = previous + prefix.len();
@@ -185,20 +236,23 @@ impl<'a> Table<'a> {
             table.skeleton.push(quoted as u8);
             table.skeleton.put_field(prefix);
         }
-        let mut end = first.len();
+        let mut rec_start = first_end;
         let mut last = tail;
-        for mut record in lines {
-            end += record.len();
-            for &(prefix, quoted) in &schema {
+        while rec_start < data.len() {
+            let rec_end = crate::find_byte(&data[rec_start..], b'\n')
+                .map_or(data.len(), |i| rec_start + i + 1);
+            let mut record = &data[rec_start..rec_end];
+            for &(prefix, quoted) in schema {
                 let value = record.strip_prefix(prefix)?;
                 let n = json_value_len(value, quoted)?;
-                table.ends.push((end - value.len() + n) as u32);
+                table.ends.push((rec_end - value.len() + n) as u32);
                 record = &value[n + quoted as usize..];
             }
-            if !record.starts_with(b"}") || (end < data.len() && record != tail) {
+            if !record.starts_with(b"}") || (rec_end < data.len() && record != tail) {
                 return None;
             }
             last = record;
+            rec_start = rec_end;
         }
         table.skeleton.put_field(tail);
         table.skeleton.put_field(last);
@@ -213,18 +267,20 @@ fn whitespace(mut s: &[u8]) -> &[u8] {
     s
 }
 
+#[inline]
 fn quoted_end(s: &[u8]) -> Option<usize> {
     let mut i = 0;
     while i < s.len() {
-        match s[i] {
-            b'"' => return Some(i),
-            b'\\' => i += 2,
-            _ => i += 1,
+        let hit = i + crate::find_byte2(&s[i..], b'"', b'\\')?;
+        if s[hit] == b'"' {
+            return Some(hit);
         }
+        i = hit + 2;
     }
     None
 }
 
+#[inline]
 fn json_value_len(s: &[u8], quoted: bool) -> Option<usize> {
     if quoted {
         return quoted_end(s);
@@ -232,7 +288,7 @@ fn json_value_len(s: &[u8], quoted: bool) -> Option<usize> {
     if matches!(s.first()?, b' ' | b'\t' | b'"' | b'{' | b'[') {
         return None;
     }
-    s.iter().position(|&b| matches!(b, b',' | b'}'))
+    crate::find_byte2(s, b',', b'}')
 }
 
 // A numeric column is usable only if its spelling can be recovered from
@@ -246,7 +302,13 @@ struct NumberFormat<'a> {
 
 impl<'a> NumberFormat<'a> {
     fn detect(table: &Table<'a>, col: usize) -> Option<(Self, bool)> {
-        let first = table.cell(0, col);
+        let data = table.data;
+        let ends = table.ends.as_slice();
+        let cols = table.cols;
+        let col_gap = table.gap[col];
+        let first_off = table.first;
+        let (cs0, ce0) = cell_span(ends, first_off, col_gap, col);
+        let first = &data[cs0..ce0];
         if !matches!(first.first(), Some(b'-' | b'0'..=b'9')) {
             return None;
         }
@@ -260,12 +322,13 @@ impl<'a> NumberFormat<'a> {
         }
         let mut min = usize::MAX;
         let mut max = 0;
-        for cell in table.column(col).take(256) {
-            let number = cell.strip_suffix(suffix)?;
-            let digits = number
-                .iter()
-                .position(|&b| b == b'.')
-                .map_or(0, |dot| number.len() - dot - 1);
+        let sample = table.rows.min(256);
+        let mut idx = col;
+        for _ in 0..sample {
+            let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+            idx += cols;
+            let number = data[cs..ce].strip_suffix(suffix)?;
+            let digits = crate::find_byte(number, b'.').map_or(0, |dot| number.len() - dot - 1);
             if digits > 6 {
                 return None;
             }
@@ -367,7 +430,9 @@ impl<'a> NumberFormat<'a> {
             bytes[n] = b'-';
         }
         out.extend_from_slice(&bytes[n..end]);
-        out.extend_from_slice(self.suffix);
+        if !self.suffix.is_empty() {
+            out.extend_from_slice(self.suffix);
+        }
     }
 }
 
@@ -422,25 +487,43 @@ fn timestamp(s: &[u8]) -> Option<i64> {
     Some(days * 86400 + h * 3600 + min * 60 + sec)
 }
 
+#[inline]
 fn write_timestamp(seconds: i64, out: &mut Vec<u8>) -> Option<()> {
     let (year, month, day) = civil_from_days(seconds.div_euclid(86400));
     if !(0..=9999).contains(&year) {
         return None;
     }
-    let time = seconds.rem_euclid(86400);
-    let mut text = *b"0000-00-00T00:00:00Z";
-    for (at, v) in [
-        (0, year / 100),
-        (2, year % 100),
-        (5, month),
-        (8, day),
-        (11, time / 3600),
-        (14, time % 3600 / 60),
-        (17, time % 60),
-    ] {
-        text[at] += v as u8 / 10;
-        text[at + 1] += v as u8 % 10;
-    }
+    let time = seconds.rem_euclid(86400) as u32;
+    let yhi = (year / 100) as u8;
+    let ylo = (year % 100) as u8;
+    let mo = month as u8;
+    let da = day as u8;
+    let hr = (time / 3600) as u8;
+    let rem = time % 3600;
+    let mi = (rem / 60) as u8;
+    let sc = (rem % 60) as u8;
+    let text = [
+        b'0' + yhi / 10,
+        b'0' + yhi % 10,
+        b'0' + ylo / 10,
+        b'0' + ylo % 10,
+        b'-',
+        b'0' + mo / 10,
+        b'0' + mo % 10,
+        b'-',
+        b'0' + da / 10,
+        b'0' + da % 10,
+        b'T',
+        b'0' + hr / 10,
+        b'0' + hr % 10,
+        b':',
+        b'0' + mi / 10,
+        b'0' + mi % 10,
+        b':',
+        b'0' + sc / 10,
+        b'0' + sc % 10,
+        b'Z',
+    ];
     out.extend_from_slice(&text);
     Some(())
 }
@@ -513,7 +596,7 @@ impl Columns {
         for c in 0..table.cols {
             let first = table.cell(0, c);
             let mut reference = Reference::None;
-            if table.column(c).skip(1).all(|cell| cell == first) {
+            if table.is_constant(c, first) {
                 out.meta.push(CONSTANT);
                 out.meta.put_field(first);
             } else if timestamp(first).is_some() && out.times(table, c, &mut scratch)? {
@@ -549,9 +632,20 @@ impl Columns {
             } else {
                 let lengths = out.numbers.len();
                 let bytes = out.strings.len();
-                for field in table.column(c) {
+                let data = table.data;
+                let ends = table.ends.as_slice();
+                let cols = table.cols;
+                let col_gap = table.gap[c];
+                let first_off = table.first;
+                let mut idx = c;
+                for _ in 0..table.rows {
+                    let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+                    idx += cols;
+                    let field = &data[cs..ce];
                     out.numbers.put_size(field.len());
-                    out.strings.extend_from_slice(field);
+                    if !field.is_empty() {
+                        out.strings.extend_from_slice(field);
+                    }
                 }
                 out.meta.push(RAW);
                 out.meta.put_size(out.numbers.len() - lengths);
@@ -570,9 +664,17 @@ impl Columns {
     fn times(&self, table: &Table, col: usize, deltas: &mut Vec<i64>) -> Option<bool> {
         deltas.clear();
         deltas.try_reserve_exact(table.rows).ok()?;
+        let data = table.data;
+        let ends = table.ends.as_slice();
+        let cols = table.cols;
+        let col_gap = table.gap[col];
+        let first_off = table.first;
         let mut previous = 0;
-        for value in table.column(col) {
-            let Some(time) = timestamp(value) else {
+        let mut idx = col;
+        for _ in 0..table.rows {
+            let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+            idx += cols;
+            let Some(time) = timestamp(&data[cs..ce]) else {
                 return Some(false);
             };
             deltas.push(time - previous);
@@ -582,18 +684,38 @@ impl Columns {
     }
 
     fn addresses(&mut self, table: &Table, col: usize) -> bool {
+        let rows = table.rows;
         let start = self.ids.len();
-        self.ids.resize(start + 4 * table.rows, 0);
-        for (row, field) in table.column(col).enumerate() {
-            let Some(octets) = ipv4(field) else {
-                self.ids.truncate(start);
-                return false;
-            };
-            for (k, octet) in octets.into_iter().enumerate() {
-                self.ids[start + k * table.rows + row] = octet;
+        self.ids.resize(start + 4 * rows, 0);
+        let ok = {
+            let (p0, rest) = self.ids[start..].split_at_mut(rows);
+            let (p1, rest) = rest.split_at_mut(rows);
+            let (p2, p3) = rest.split_at_mut(rows);
+            let data = table.data;
+            let ends = table.ends.as_slice();
+            let cols = table.cols;
+            let col_gap = table.gap[col];
+            let first_off = table.first;
+            let mut idx = col;
+            let mut all_ok = true;
+            for row in 0..rows {
+                let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+                idx += cols;
+                let Some(octets) = ipv4(&data[cs..ce]) else {
+                    all_ok = false;
+                    break;
+                };
+                p0[row] = octets[0];
+                p1[row] = octets[1];
+                p2[row] = octets[2];
+                p3[row] = octets[3];
             }
+            all_ok
+        };
+        if !ok {
+            self.ids.truncate(start);
         }
-        true
+        ok
     }
 
     fn hex(&mut self, table: &Table, col: usize, width: usize) -> bool {
@@ -602,8 +724,18 @@ impl Columns {
         }
         // Pure decimal IDs belong in a numeric column. Resolve case once,
         // and reject mixed-case hex since one bit describes the whole column.
+        let data = table.data;
+        let ends = table.ends.as_slice();
+        let rows = table.rows;
+        let cols = table.cols;
+        let col_gap = table.gap[col];
+        let first_off = table.first;
         let mut case = 0;
-        for field in table.column(col) {
+        let mut idx = col;
+        for _ in 0..rows {
+            let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+            idx += cols;
+            let field = &data[cs..ce];
             if field.len() != width {
                 return false;
             }
@@ -621,10 +753,13 @@ impl Columns {
         }
         self.meta.extend_from_slice(&[HEX, (case == 2) as u8]);
         self.meta.put_size(width / 2);
-        self.binary.reserve(table.rows * (width / 2));
+        self.binary.reserve(rows * (width / 2));
         let nibble = |b: u8| (b & 15) + (b >> 6) * 9;
-        for field in table.column(col) {
-            for pair in field.as_chunks::<2>().0 {
+        idx = col;
+        for _ in 0..rows {
+            let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+            idx += cols;
+            for pair in data[cs..ce].as_chunks::<2>().0 {
                 self.binary.push((nibble(pair[0]) << 4) | nibble(pair[1]));
             }
         }
@@ -632,16 +767,32 @@ impl Columns {
     }
 
     fn dictionary(&mut self, table: &Table, col: usize) -> Option<usize> {
-        let numeric = matches!(table.cell(0, col).first(), Some(b'-' | b'0'..=b'9'));
-        let limit = ((table.rows - 1) / 8).min(if numeric { 24 } else { 128 });
+        let data = table.data;
+        let ends = table.ends.as_slice();
+        let rows = table.rows;
+        let cols = table.cols;
+        let col_gap = table.gap[col];
+        let first_off = table.first;
+        let (cs0, ce0) = cell_span(ends, first_off, col_gap, col);
+        let numeric = matches!(data[cs0..ce0].first(), Some(b'-' | b'0'..=b'9'));
+        let limit = ((rows - 1) / 8).min(if numeric { 24 } else { 128 });
         if limit < 2 {
             return None;
         }
         let start = self.ids.len();
+        self.ids.reserve(rows.min(4096));
         let mut slots = [u8::MAX; 256];
-        let mut words: [&[u8]; 128] = [&[]; 128];
-        let mut total = 0;
-        for field in table.column(col) {
+        let mut word_starts = [0u32; 128];
+        let mut word_ends = [0u32; 128];
+        let mut total = 0usize;
+        let mut idx = col;
+        for r in 0..rows {
+            if r == 256 && rows > 4096 {
+                self.ids.reserve(rows - r);
+            }
+            let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+            idx += cols;
+            let field = &data[cs..ce];
             // Hashing only picks a starting slot. Full byte comparison and
             // insertion order define the dictionary stored in the archive.
             let mut hash = field.len() as u32;
@@ -657,19 +808,26 @@ impl Columns {
                         return None;
                     }
                     *slot = total as u8;
-                    words[total] = field;
+                    word_starts[total] = cs as u32;
+                    word_ends[total] = ce as u32;
                     total += 1;
-                } else if words[*slot as usize] != field {
-                    index = index.wrapping_add(1);
-                    continue;
+                } else {
+                    let s = *slot as usize;
+                    let ws = word_starts[s] as usize;
+                    let we = word_ends[s] as usize;
+                    if &data[ws..we] != field {
+                        index = index.wrapping_add(1);
+                        continue;
+                    }
                 }
                 self.ids.push(*slot);
                 break;
             }
         }
         self.meta.extend_from_slice(&[DICTIONARY, total as u8]);
-        for word in &words[..total] {
-            self.meta.put_field(word);
+        for w in 0..total {
+            self.meta
+                .put_field(&data[word_starts[w] as usize..word_ends[w] as usize]);
         }
         Some(start)
     }
@@ -680,9 +838,18 @@ fn parse_numbers<'a>(table: &Table<'a>, col: usize) -> Option<(NumberFormat<'a>,
     let limit = i64::MAX / SCALE[format.digits] - 2;
     let mut values = Vec::new();
     values.try_reserve_exact(table.rows).ok()?;
+    let data = table.data;
+    let ends = table.ends.as_slice();
+    let rows = table.rows;
+    let cols = table.cols;
+    let col_gap = table.gap[col];
+    let first_off = table.first;
     'attempt: loop {
-        for field in table.column(col) {
-            if let Some(value) = format.parse(field, limit) {
+        let mut idx = col;
+        for _ in 0..rows {
+            let (cs, ce) = cell_span(ends, first_off, col_gap, idx);
+            idx += cols;
+            if let Some(value) = format.parse(&data[cs..ce], limit) {
                 values.push(value);
             } else if retry {
                 format.trimmed = true;
@@ -759,11 +926,14 @@ fn predict(
             if *digits != scale {
                 continue;
             }
-            let score: u32 = values
-                .iter()
-                .zip(base)
-                .map(|(&v, &b)| price(v.wrapping_sub(b)))
-                .sum();
+            // price(v) is in 1..=65 and rows <= 16M, so score + penalty <= 1.044e9 < u32::MAX.
+            let mut score = 0u32;
+            for (&v, &b) in values.iter().zip(base) {
+                score += price(v.wrapping_sub(b));
+                if score + penalty >= best {
+                    break;
+                }
+            }
             if score + penalty < best {
                 best = score;
                 method = DIFFERENCE;
@@ -843,7 +1013,8 @@ pub(crate) unsafe fn encode_table(data: &[u8], kind: i32, out: *mut KramTxOut) -
 enum Column<'a> {
     Constant(&'a [u8]),
     Dictionary {
-        words: Vec<&'a [u8]>,
+        words_start: usize,
+        words_len: usize,
         ids: &'a [u8],
     },
     Integer(NumberFormat<'a>, Vec<i64>),
@@ -870,27 +1041,47 @@ struct Sources<'a> {
 
 impl<'a> Sources<'a> {
     fn integers(&mut self, rows: usize) -> Option<Vec<i64>> {
-        let len = self.meta.varint()? as usize;
+        let len = usize::try_from(self.meta.varint()?).ok()?;
         if len == 0 {
             return None;
         }
         decode_integers(self.numbers.read(len)?, rows)
     }
 
-    fn column(&mut self, rows: usize, previous: &[Column<'a>]) -> Option<Column<'a>> {
+    fn column(
+        &mut self,
+        rows: usize,
+        previous: &[Column<'a>],
+        dict_words: &mut Vec<&'a [u8]>,
+    ) -> Option<(Column<'a>, usize)> {
         Some(match self.meta.byte()? as u8 {
-            CONSTANT => Column::Constant(self.meta.field()?),
+            CONSTANT => {
+                let bytes = self.meta.field()?;
+                let max_len = bytes.len();
+                (Column::Constant(bytes), max_len)
+            }
             DICTIONARY => {
                 let count = self.meta.byte()? as usize;
                 let ids = self.ids.read(rows)?;
                 if count == 0 || ids.iter().any(|&id| id as usize >= count) {
                     return None;
                 }
-                let mut words = Vec::with_capacity(count);
+                let words_start = dict_words.len();
+                dict_words.reserve(count);
+                let mut max_len = 0;
                 for _ in 0..count {
-                    words.push(self.meta.field()?);
+                    let word = self.meta.field()?;
+                    max_len = max_len.max(word.len());
+                    dict_words.push(word);
                 }
-                Column::Dictionary { words, ids }
+                (
+                    Column::Dictionary {
+                        words_start,
+                        words_len: count,
+                        ids,
+                    },
+                    max_len,
+                )
             }
             INTEGER => {
                 let head = self.meta.read(5)?;
@@ -902,19 +1093,20 @@ impl<'a> Sources<'a> {
                     trimmed: head[1] != 0,
                     suffix: self.meta.read(head[4] as usize)?,
                 };
+                let max_len = 24 + format.suffix.len();
                 let mut values = self.integers(rows)?;
                 restore(&mut values, head[2], previous.get(head[3] as usize))?;
-                Column::Integer(format, values)
+                (Column::Integer(format, values), max_len)
             }
             TIMESTAMP => {
                 let mut values = self.integers(rows)?;
                 restore(&mut values, DELTA, None)?;
-                Column::Timestamp(values)
+                (Column::Timestamp(values), 20)
             }
-            IPV4 => Column::Ipv4(self.ids.read(rows * 4)?),
+            IPV4 => (Column::Ipv4(self.ids.read(rows * 4)?), 15),
             HEX => {
                 let upper = self.meta.byte()? != 0;
-                let width = self.meta.varint()? as usize;
+                let width = usize::try_from(self.meta.varint()?).ok()?;
                 if width == 0 || width > self.binary.remaining() / rows {
                     return None;
                 }
@@ -923,14 +1115,18 @@ impl<'a> Sources<'a> {
                 } else {
                     b"0123456789abcdef"
                 };
-                Column::Hex {
-                    bytes: self.binary.read(width * rows)?,
-                    width,
-                    alphabet,
-                }
+                let max_len = width.saturating_mul(2);
+                (
+                    Column::Hex {
+                        bytes: self.binary.read(width * rows)?,
+                        width,
+                        alphabet,
+                    },
+                    max_len,
+                )
             }
             RAW => {
-                let size = self.meta.varint()? as usize;
+                let size = usize::try_from(self.meta.varint()?).ok()?;
                 let len = u32::try_from(self.meta.varint()?).ok()?;
                 if size < rows {
                     return None;
@@ -940,17 +1136,20 @@ impl<'a> Sources<'a> {
                 let mut ends = Vec::new();
                 ends.try_reserve_exact(rows).ok()?;
                 let mut end = 0u32;
+                let mut max_len = 0usize;
                 for _ in 0..rows {
-                    end = end.checked_add(u32::try_from(lengths.varint()?).ok()?)?;
+                    let clen = u32::try_from(lengths.varint()?).ok()?;
+                    end = end.checked_add(clen)?;
                     if end > len {
                         return None;
                     }
+                    max_len = max_len.max(clen as usize);
                     ends.push(end);
                 }
                 if end != len || lengths.remaining() != 0 {
                     return None;
                 }
-                Column::Raw { text, ends }
+                (Column::Raw { text, ends }, max_len)
             }
             _ => return None,
         })
@@ -1000,32 +1199,149 @@ fn restore(values: &mut [i64], method: u8, base: Option<&Column>) -> Option<()> 
     Some(())
 }
 
+#[inline]
+fn write_hex_direct(part: &[u8], alphabet: &[u8; 16], buf: &mut Vec<u8>) {
+    let out_len = 2 * part.len();
+    buf.reserve(out_len);
+    let new_len = buf.len() + out_len;
+    let dst = &mut buf.spare_capacity_mut()[..out_len];
+    for (&b, pair) in part.iter().zip(dst.chunks_exact_mut(2)) {
+        pair[0].write(alphabet[(b >> 4) as usize]);
+        pair[1].write(alphabet[(b & 15) as usize]);
+    }
+    // SAFETY: Every pair in `dst[..out_len]` was initialized in the loop above.
+    unsafe {
+        buf.set_len(new_len);
+    }
+}
+
+#[inline]
+fn write_slice_streaming(slice: &[u8], sep: Option<u8>, out: &mut Restored) -> Option<()> {
+    if let Some(b) = sep {
+        if slice.len() < Restored::BLOCK {
+            let buf = out.block(slice.len() + 1)?;
+            buf.push(b);
+            if !slice.is_empty() {
+                buf.extend_from_slice(slice);
+            }
+        } else {
+            out.block(1)?.push(b);
+            out.append(slice)?;
+        }
+    } else if !slice.is_empty() {
+        out.append(slice)?;
+    }
+    Some(())
+}
+
 impl Column<'_> {
-    fn write(&self, row: usize, rows: usize, out: &mut Restored) -> Option<()> {
+    #[inline]
+    fn write_direct(
+        &self,
+        row: usize,
+        rows: usize,
+        dict_words: &[&[u8]],
+        buf: &mut Vec<u8>,
+    ) -> Option<()> {
         match self {
-            Self::Constant(bytes) => out.append(bytes)?,
-            Self::Dictionary { words, ids } => out.append(words[ids[row] as usize])?,
-            // Up to 24 numeric characters and an eight-byte suffix.
-            Self::Integer(format, values) => format.write(values[row], out.block(32)?),
-            Self::Timestamp(values) => write_timestamp(values[row], out.block(20)?)?,
-            Self::Ipv4(planes) => write_ipv4(planes, rows, row, out.block(15)?),
+            Self::Constant(bytes) => {
+                if !bytes.is_empty() {
+                    buf.extend_from_slice(bytes);
+                }
+            }
+            Self::Dictionary {
+                words_start,
+                words_len,
+                ids,
+            } => {
+                let word = dict_words[*words_start..*words_start + *words_len][ids[row] as usize];
+                if !word.is_empty() {
+                    buf.extend_from_slice(word);
+                }
+            }
+            Self::Integer(format, values) => format.write(values[row], buf),
+            Self::Timestamp(values) => write_timestamp(values[row], buf)?,
+            Self::Ipv4(planes) => write_ipv4(planes, rows, row, buf),
+            Self::Hex {
+                bytes,
+                width,
+                alphabet,
+            } => write_hex_direct(&bytes[row * width..(row + 1) * width], alphabet, buf),
+            Self::Raw { text, ends } => {
+                let start = if row == 0 { 0 } else { ends[row - 1] as usize };
+                let cell = &text[start..ends[row] as usize];
+                if !cell.is_empty() {
+                    buf.extend_from_slice(cell);
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn write_streaming(
+        &self,
+        row: usize,
+        rows: usize,
+        dict_words: &[&[u8]],
+        sep: Option<u8>,
+        out: &mut Restored,
+    ) -> Option<()> {
+        match self {
+            Self::Constant(bytes) => write_slice_streaming(bytes, sep, out)?,
+            Self::Dictionary {
+                words_start,
+                words_len,
+                ids,
+            } => {
+                let word = dict_words[*words_start..*words_start + *words_len][ids[row] as usize];
+                write_slice_streaming(word, sep, out)?;
+            }
+            // Up to 24 numeric characters, an eight-byte suffix, and an optional delimiter.
+            Self::Integer(format, values) => {
+                let buf = out.block(33)?;
+                if let Some(b) = sep {
+                    buf.push(b);
+                }
+                format.write(values[row], buf);
+            }
+            Self::Timestamp(values) => {
+                let buf = out.block(21)?;
+                if let Some(b) = sep {
+                    buf.push(b);
+                }
+                write_timestamp(values[row], buf)?;
+            }
+            Self::Ipv4(planes) => {
+                let buf = out.block(16)?;
+                if let Some(b) = sep {
+                    buf.push(b);
+                }
+                write_ipv4(planes, rows, row, buf);
+            }
             Self::Hex {
                 bytes,
                 width,
                 alphabet,
             } => {
-                for part in bytes[row * width..(row + 1) * width].chunks(Restored::BLOCK / 2) {
-                    let buf = out.block(2 * part.len())?;
-                    buf.reserve(2 * part.len());
-                    for &b in part {
-                        buf.push(alphabet[(b >> 4) as usize]);
-                        buf.push(alphabet[(b & 15) as usize]);
+                let data = &bytes[row * width..(row + 1) * width];
+                if let Some(b) = sep {
+                    if *width < Restored::BLOCK / 2 {
+                        let buf = out.block(2 * width + 1)?;
+                        buf.push(b);
+                        write_hex_direct(data, alphabet, buf);
+                        return Some(());
                     }
+                    out.block(1)?.push(b);
+                }
+                for part in data.chunks(Restored::BLOCK / 2) {
+                    let buf = out.block(2 * part.len())?;
+                    write_hex_direct(part, alphabet, buf);
                 }
             }
             Self::Raw { text, ends } => {
                 let start = if row == 0 { 0 } else { ends[row - 1] as usize };
-                out.append(&text[start..ends[row] as usize])?;
+                write_slice_streaming(&text[start..ends[row] as usize], sep, out)?;
             }
         }
         Some(())
@@ -1041,8 +1357,7 @@ pub(crate) fn expand_table(
     if meta.is_empty() || meta.len() > u32::MAX as usize {
         return None;
     }
-    let [skeleton, ids, numbers, binary, strings] = streams.map(Decoder::new);
-    let mut sk = skeleton;
+    let [mut sk, ids, numbers, binary, strings] = streams.map(Decoder::new);
     let mut input = Sources {
         meta: Decoder::new(meta),
         ids,
@@ -1050,14 +1365,18 @@ pub(crate) fn expand_table(
         binary,
         strings,
     };
-    let rows = input.meta.varint()? as usize;
-    let cols = input.meta.varint()? as usize;
-    if !dimensions(rows, cols) || meta.len() > u32::MAX as usize {
+    let rows = usize::try_from(input.meta.varint()?).ok()?;
+    let cols = usize::try_from(input.meta.varint()?).ok()?;
+    if !dimensions(rows, cols) {
         return None;
     }
     let mut columns = Vec::with_capacity(cols);
+    let mut dict_words = Vec::new();
+    let mut cols_max = 0usize;
     for _ in 0..cols {
-        columns.push(input.column(rows, &columns)?);
+        let (col, max_len) = input.column(rows, &columns, &mut dict_words)?;
+        cols_max = cols_max.saturating_add(max_len);
+        columns.push(col);
     }
 
     if kind == TX_JSON_COL {
@@ -1065,21 +1384,51 @@ pub(crate) fn expand_table(
             return None;
         }
         let mut schema = Vec::with_capacity(cols);
+        let mut frame_max = 0usize;
         for _ in 0..cols {
             let quoted = sk.byte()? != 0;
-            schema.push((sk.field()?, quoted));
+            let prefix = sk.field()?;
+            frame_max = frame_max.saturating_add(prefix.len() + usize::from(quoted));
+            schema.push((prefix, quoted));
         }
         let tail = sk.field()?;
         let last = sk.field()?;
-        for row in 0..rows {
-            for (column, &(prefix, quoted)) in columns.iter().zip(&schema) {
-                out.append(prefix)?;
-                column.write(row, rows, out)?;
-                if quoted {
-                    out.block(1)?.push(b'"');
+        let row_max = cols_max
+            .saturating_add(frame_max)
+            .saturating_add(tail.len().max(last.len()));
+        if row_max <= Restored::BLOCK {
+            for row in 0..rows {
+                let buf = out.block(row_max)?;
+                for (column, &(prefix, quoted)) in columns.iter().zip(&schema) {
+                    if !prefix.is_empty() {
+                        buf.extend_from_slice(prefix);
+                    }
+                    column.write_direct(row, rows, &dict_words, buf)?;
+                    if quoted {
+                        buf.push(b'"');
+                    }
+                }
+                let end = if row + 1 < rows { tail } else { last };
+                if !end.is_empty() {
+                    buf.extend_from_slice(end);
                 }
             }
-            out.append(if row + 1 < rows { tail } else { last })?;
+        } else {
+            for row in 0..rows {
+                for (column, &(prefix, quoted)) in columns.iter().zip(&schema) {
+                    if !prefix.is_empty() {
+                        out.append(prefix)?;
+                    }
+                    column.write_streaming(row, rows, &dict_words, None, out)?;
+                    if quoted {
+                        out.block(1)?.push(b'"');
+                    }
+                }
+                let end = if row + 1 < rows { tail } else { last };
+                if !end.is_empty() {
+                    out.append(end)?;
+                }
+            }
         }
     } else {
         let delimiter = if kind == TX_CSV_COL {
@@ -1089,18 +1438,38 @@ pub(crate) fn expand_table(
         };
         let flags = sk.byte()?;
         if kind == TX_CSV_COL {
-            out.append(sk.field()?)?;
+            let header = sk.field()?;
+            if !header.is_empty() {
+                out.append(header)?;
+            }
         }
         let newline: &[u8] = if flags & 1 != 0 { b"\r\n" } else { b"\n" };
-        for row in 0..rows {
-            for (col, column) in columns.iter().enumerate() {
-                if col != 0 {
-                    out.block(1)?.push(delimiter);
+        let terminated = flags & 2 != 0;
+        let row_max = cols_max
+            .saturating_add(cols - 1)
+            .saturating_add(newline.len());
+        if row_max <= Restored::BLOCK {
+            for row in 0..rows {
+                let buf = out.block(row_max)?;
+                for (col, column) in columns.iter().enumerate() {
+                    if col != 0 {
+                        buf.push(delimiter);
+                    }
+                    column.write_direct(row, rows, &dict_words, buf)?;
                 }
-                column.write(row, rows, out)?;
+                if row + 1 < rows || terminated {
+                    buf.extend_from_slice(newline);
+                }
             }
-            if row + 1 < rows || flags & 2 != 0 {
-                out.append(newline)?;
+        } else {
+            for row in 0..rows {
+                for (col, column) in columns.iter().enumerate() {
+                    let sep = (col != 0).then_some(delimiter);
+                    column.write_streaming(row, rows, &dict_words, sep, out)?;
+                }
+                if row + 1 < rows || terminated {
+                    out.append(newline)?;
+                }
             }
         }
     }
@@ -1258,5 +1627,51 @@ mod tests {
         rows.push_str("1,2\n");
         assert!(Table::delimited(rows.as_bytes(), true).is_none());
         assert!(Table::delimited(&b"1 2 3 \n".repeat(16), false).is_none());
+    }
+
+    #[test]
+    fn tables_stream_bounded_rows() {
+        let mut csv = String::from("id,group,ip,hex,note\r\n");
+        let mut json = String::new();
+        let mut log = String::new();
+        for i in 0..6000 {
+            csv.push_str(&format!(
+                "{i},g{},10.0.0.{},{:08x},row-{i}\r\n",
+                i % 4,
+                i % 256,
+                0xabc00000u32 + i
+            ));
+            json.push_str(&format!(
+                "{{\"id\":{i},\"group\":\"g{}\",\"text\":\"row-{i}\"}}\n",
+                i % 4
+            ));
+            log.push_str(&format!(
+                "2024-03-01T00:00:{:02}Z g{} {i} row-{i}\n",
+                i % 60,
+                i % 4
+            ));
+        }
+        for (data, kind) in [
+            (csv, TX_CSV_COL),
+            (json, TX_JSON_COL),
+            (log, TX_LOG_TEMPLATE),
+        ] {
+            let bytes = data.as_bytes();
+            let table = if kind == TX_JSON_COL {
+                Table::json(bytes)
+            } else {
+                Table::delimited(bytes, kind == TX_CSV_COL)
+            }
+            .unwrap();
+            let c = Columns::encode(&table).unwrap();
+            check_streaming(bytes, |out| {
+                expand_table(
+                    kind,
+                    &c.meta,
+                    [&table.skeleton, &c.ids, &c.numbers, &c.binary, &c.strings],
+                    out,
+                )
+            });
+        }
     }
 }

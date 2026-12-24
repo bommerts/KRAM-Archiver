@@ -26,15 +26,16 @@ fn cut_chunk(data: &[u8]) -> usize {
     let middle = end.min(16384);
     let mut hash = 0u64;
     // A stricter mask up to the target length favors 16 KiB chunks.
-    for (start, tail, mask) in [
-        (4096, middle, 238606963900416),
-        (middle, end, 238594078998528),
-    ] {
-        for (index, &byte) in data[start..tail].iter().enumerate() {
-            hash = (hash << 1).wrapping_add(GEAR[byte as usize]);
-            if hash & mask == 0 {
-                return start + index + 1;
-            }
+    for (index, &byte) in data[4096..middle].iter().enumerate() {
+        hash = (hash << 1).wrapping_add(GEAR[byte as usize]);
+        if hash & 238606963900416 == 0 {
+            return 4096 + index + 1;
+        }
+    }
+    for (index, &byte) in data[middle..end].iter().enumerate() {
+        hash = (hash << 1).wrapping_add(GEAR[byte as usize]);
+        if hash & 238594078998528 == 0 {
+            return middle + index + 1;
         }
     }
     end
@@ -858,6 +859,44 @@ mod tests {
                 slots[..used].iter().map(|s| s.raw.len as u64).sum::<u64>() + m.total_dedup_saved,
                 m.total_raw_bytes
             );
+        }
+    }
+
+    #[test]
+    fn flattened_cut_chunk_matches_two_stage_reference() {
+        let reference = |data: &[u8]| -> usize {
+            let end = data.len().min(65536);
+            if end <= 4096 {
+                return end;
+            }
+            let middle = end.min(16384);
+            let mut hash = 0u64;
+            for (start, tail, mask) in [
+                (4096, middle, 238606963900416u64),
+                (middle, end, 238594078998528u64),
+            ] {
+                for (index, &byte) in data[start..tail].iter().enumerate() {
+                    hash = (hash << 1).wrapping_add(GEAR[byte as usize]);
+                    if hash & mask == 0 {
+                        return start + index + 1;
+                    }
+                }
+            }
+            end
+        };
+        let mut buf = alloc::vec![0u8; 70000];
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        for b in &mut buf {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (seed >> 56) as u8;
+        }
+        for len in [0usize, 1, 4095, 4096, 4097, 16383, 16384, 16385, 65535, 65536, 70000] {
+            assert_eq!(cut_chunk(&buf[..len]), reference(&buf[..len]));
+        }
+        for start in (0..buf.len() - 65536).step_by(257) {
+            assert_eq!(cut_chunk(&buf[start..]), reference(&buf[start..]));
         }
     }
 }

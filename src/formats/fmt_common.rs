@@ -5,10 +5,10 @@ const KRAM_PATH_CAP: i32 = 4096;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct HuffNode {
-    pub(crate) weight: u64,
-    pub(crate) left: i32,
-    pub(crate) right: i32,
-    pub(crate) sym: i32,
+    pub(crate) weight: u32,
+    pub(crate) left: i16,
+    pub(crate) right: i16,
+    pub(crate) sym: i16,
 }
 
 pub(crate) unsafe fn kram_input_open(input: *mut KramInput, path: *mut i8) -> bool {
@@ -719,264 +719,323 @@ pub(crate) unsafe fn kram_safe_out_path(
     true
 }
 
-unsafe fn compute_depths(nodes: *mut HuffNode, idx: i32, depth: i32, lens: *mut u8) {
-    if (*nodes.wrapping_offset(idx as isize)).sym >= 0 {
-        *lens.wrapping_offset((*nodes.wrapping_offset(idx as isize)).sym as isize) =
-            (if depth > 255 { 255 } else { depth }) as u8;
+fn compute_depths(nodes: &[HuffNode], idx: i16, depth: u32, lens: &mut [u8]) {
+    let n = nodes[idx as usize];
+    if n.sym >= 0 {
+        lens[n.sym as usize] = depth.min(255) as u8;
         return;
     }
-    compute_depths(
-        nodes,
-        (*nodes.wrapping_offset(idx as isize)).left,
-        depth + 1,
-        lens,
-    );
-    compute_depths(
-        nodes,
-        (*nodes.wrapping_offset(idx as isize)).right,
-        depth + 1,
-        lens,
-    );
+    compute_depths(nodes, n.left, depth + 1, lens);
+    compute_depths(nodes, n.right, depth + 1, lens);
 }
 
-pub(crate) unsafe fn kram_huff_build_lengths(
-    freqs: *mut u32,
-    n: usize,
-    max_bits: i32,
-    lens_out: *mut u8,
+fn huff_build_core(
+    freqs: &[u32],
+    max_bits: u32,
+    lens_out: &mut [u8],
     force_two_syms: bool,
+    active: &mut [core::mem::MaybeUninit<u16>],
+    nodes: &mut [core::mem::MaybeUninit<HuffNode>],
+    pool: &mut [core::mem::MaybeUninit<i16>],
 ) {
-    memset(lens_out.cast::<c_void>(), 0, n);
-    if n == 0usize {
-        return;
-    }
-    let mut active: [usize; 512] = [0; 512];
-    let mut k: usize = 0;
-    {
-        let mut i: usize = 0;
-        while i < n && i < 512usize {
-            if *freqs.wrapping_add(i) > 0u32 {
-                *(active.as_mut_ptr()).wrapping_add({
-                    let before = k;
-                    k += 1;
-                    before
-                }) = i;
-            }
-            i += 1usize;
+    let n = freqs.len();
+    let cap = n.min(active.len());
+    let mut k = 0usize;
+    for i in 0..cap {
+        if freqs[i] > 0 {
+            active[k].write(i as u16);
+            k += 1;
         }
     }
-    if k == 0usize {
-        if force_two_syms && n >= 2usize {
-            *lens_out = 1u8;
-            *lens_out.wrapping_add(1) = 1u8;
+    // Safety: active[0..k] were initialized in the loop above.
+    let active_init = unsafe { core::slice::from_raw_parts(active.as_ptr().cast::<u16>(), k) };
+    if k == 0 {
+        if force_two_syms && n >= 2 {
+            lens_out[0] = 1;
+            lens_out[1] = 1;
         }
         return;
     }
-    if k == 1usize {
-        *lens_out.wrapping_add(active[0]) = 1u8;
-        if force_two_syms && n >= 2usize {
-            let other: usize = (if active[0] == 0usize { 1 } else { 0 }) as usize;
-            *lens_out.wrapping_add(other) = 1u8;
+    if k == 1 {
+        let s0 = active_init[0] as usize;
+        lens_out[s0] = 1;
+        if force_two_syms && n >= 2 {
+            let other = if s0 == 0 { 1 } else { 0 };
+            lens_out[other] = 1;
         }
         return;
     }
-    // Build optimal Huffman tree using simple O(k^2) min-extraction (k <= 510 -> < 0.05 ms!)
-    let mut nodes: [HuffNode; 1024] = [unsafe { core::mem::zeroed() }; 1024];
-    let mut pool: [i32; 512] = [0; 512];
-    let mut pool_n: i32 = k as i32;
-    {
-        let mut i: usize = 0;
-        while i < k {
-            (*(&raw mut nodes as *mut HuffNode).wrapping_add(i)).weight =
-                *freqs.wrapping_add(*(active.as_mut_ptr()).wrapping_add(i)) as u64;
-            (*(&raw mut nodes as *mut HuffNode).wrapping_add(i)).left = {
-                let slot = &raw mut (*(&raw mut nodes as *mut HuffNode).wrapping_add(i)).right;
-                *slot = -1;
-                *slot
-            };
-            (*(&raw mut nodes as *mut HuffNode).wrapping_add(i)).sym =
-                *(active.as_mut_ptr()).wrapping_add(i) as i32;
-            *(pool.as_mut_ptr()).wrapping_add(i) = i as i32;
-            i += 1usize;
-        }
+    // Build optimal Huffman tree using O(k^2) min-2 extraction (k <= 512).
+    let mut pool_n = k;
+    for i in 0..k {
+        let s = active_init[i] as usize;
+        nodes[i].write(HuffNode {
+            weight: freqs[s],
+            left: -1,
+            right: -1,
+            sym: s as i16,
+        });
+        pool[i].write(i as i16);
     }
-    let mut next_node: i32 = k as i32;
+    // Safety: pool[0..k] were initialized in the loop above.
+    let pool_s = unsafe { core::slice::from_raw_parts_mut(pool.as_mut_ptr().cast::<i16>(), k) };
+    let mut next_node = k as i16;
     while pool_n > 1 {
-        // Find 2 smallest weight nodes in pool
-        let mut i1: i32 = 0;
-        let mut i2: i32 = 1;
-        if ((*(&raw mut nodes as *mut HuffNode)
-            .wrapping_offset(*(pool.as_mut_ptr()).wrapping_offset(i2 as isize) as isize))
-        .weight)
-            < (*(&raw mut nodes as *mut HuffNode)
-                .wrapping_offset(*(pool.as_mut_ptr()).wrapping_offset(i1 as isize) as isize))
-            .weight
-        {
-            core::mem::swap(&mut i1, &mut i2);
+        let mut i1 = 0usize;
+        let mut i2 = 1usize;
+        // Safety: every index stored in pool_s[0..pool_n] is < next_node and initialized.
+        let mut w1 = unsafe { nodes[pool_s[0] as usize].assume_init_ref().weight };
+        let mut w2 = unsafe { nodes[pool_s[1] as usize].assume_init_ref().weight };
+        if w2 < w1 {
+            i1 = 1;
+            i2 = 0;
+            core::mem::swap(&mut w1, &mut w2);
         }
-        {
-            let mut i: i32 = 2;
-            while i < pool_n {
-                let w: u64 = (*(&raw mut nodes as *mut HuffNode)
-                    .wrapping_offset(*(pool.as_mut_ptr()).wrapping_offset(i as isize) as isize))
-                .weight;
-                if w < (*(&raw mut nodes as *mut HuffNode)
-                    .wrapping_offset(*(pool.as_mut_ptr()).wrapping_offset(i1 as isize) as isize))
-                .weight
-                {
-                    i2 = i1;
-                    i1 = i;
-                } else if w < (*(&raw mut nodes as *mut HuffNode)
-                    .wrapping_offset(*(pool.as_mut_ptr()).wrapping_offset(i2 as isize) as isize))
-                .weight
-                {
-                    i2 = i;
-                }
-                i += 1;
+        for i in 2..pool_n {
+            let w = unsafe { nodes[pool_s[i] as usize].assume_init_ref().weight };
+            if w < w1 {
+                i2 = i1;
+                w2 = w1;
+                i1 = i;
+                w1 = w;
+            } else if w < w2 {
+                i2 = i;
+                w2 = w;
             }
         }
-        let n1: i32 = *(pool.as_mut_ptr()).wrapping_offset(i1 as isize);
-        let n2: i32 = *(pool.as_mut_ptr()).wrapping_offset(i2 as isize);
-        let parent: i32 = {
-            let before = next_node;
-            next_node += 1;
-            before
-        };
-        (*(&raw mut nodes as *mut HuffNode).wrapping_offset(parent as isize)).weight =
-            (*(&raw mut nodes as *mut HuffNode).wrapping_offset(n1 as isize)).weight
-                + (*(&raw mut nodes as *mut HuffNode).wrapping_offset(n2 as isize)).weight;
-        (*(&raw mut nodes as *mut HuffNode).wrapping_offset(parent as isize)).left = n1;
-        (*(&raw mut nodes as *mut HuffNode).wrapping_offset(parent as isize)).right = n2;
-        (*(&raw mut nodes as *mut HuffNode).wrapping_offset(parent as isize)).sym = -1;
-        // Replace i1 with parent, remove i2
-        *(pool.as_mut_ptr()).wrapping_offset(i1 as isize) = parent;
-        *(pool.as_mut_ptr()).wrapping_offset(i2 as isize) = *(pool.as_mut_ptr()).wrapping_offset(
-            ({
-                pool_n -= 1;
-                pool_n
-            }) as isize,
-        );
+        let n1 = pool_s[i1];
+        let n2 = pool_s[i2];
+        let parent = next_node;
+        next_node += 1;
+        nodes[parent as usize].write(HuffNode {
+            weight: w1.saturating_add(w2),
+            left: n1,
+            right: n2,
+            sym: -1,
+        });
+        pool_s[i1] = parent;
+        pool_n -= 1;
+        pool_s[i2] = pool_s[pool_n];
     }
-    compute_depths(&raw mut nodes as *mut HuffNode, pool[0], 0, lens_out);
-    let mut overflow: bool = false;
-    {
-        let mut i: usize = 0;
-        while i < k {
-            if *lens_out.wrapping_add(*(active.as_mut_ptr()).wrapping_add(i)) as i32 > max_bits {
-                *lens_out.wrapping_add(*(active.as_mut_ptr()).wrapping_add(i)) = max_bits as u8;
-                overflow = true;
-            }
-            i += 1usize;
+    // Safety: nodes[0..next_node] hold all k leaves and k - 1 merged internal nodes.
+    let nodes_init = unsafe {
+        core::slice::from_raw_parts(nodes.as_ptr().cast::<HuffNode>(), next_node as usize)
+    };
+    compute_depths(nodes_init, pool_s[0], 0, lens_out);
+    let mut overflow = false;
+    for &s_u16 in active_init {
+        let s = s_u16 as usize;
+        if u32::from(lens_out[s]) > max_bits {
+            lens_out[s] = max_bits as u8;
+            overflow = true;
         }
     }
     if !overflow {
         return;
     }
-    let target: u64 = 1u64 << max_bits;
-    let mut kraft: u64 = 0;
-    {
-        let mut i: usize = 0;
-        while i < k {
-            kraft += 1u64
-                << (max_bits
-                    - *lens_out.wrapping_add(*(active.as_mut_ptr()).wrapping_add(i)) as i32);
-            i += 1usize;
-        }
+    let target = 1u64 << max_bits;
+    let mut kraft = 0u64;
+    for &s_u16 in active_init {
+        let s = s_u16 as usize;
+        kraft += 1u64 << (max_bits - u32::from(lens_out[s]));
     }
     // Step B: reduce kraft <= target by incrementing deepest < max_bits (tiebreak: lowest freq)
-    'cycle7: while kraft > target {
-        let mut best: i32 = -1;
-        {
-            let mut i: usize = 0;
-            while i < k {
-                let s: usize = *(active.as_mut_ptr()).wrapping_add(i);
-                if (*lens_out.wrapping_add(s) as i32) < max_bits
-                    && (best < 0
-                        || *lens_out.wrapping_add(s) as i32
-                            > *lens_out.wrapping_offset(best as isize) as i32
-                        || *lens_out.wrapping_add(s) as i32
-                            == *lens_out.wrapping_offset(best as isize) as i32
-                            && *freqs.wrapping_add(s) < *freqs.wrapping_offset(best as isize))
-                {
+    while kraft > target {
+        let mut best = -1i32;
+        let mut best_len = 0u8;
+        let mut best_freq = 0u32;
+        for &s_u16 in active_init {
+            let s = s_u16 as usize;
+            let sl = lens_out[s];
+            if u32::from(sl) < max_bits {
+                let sf = freqs[s];
+                if best < 0 || sl > best_len || (sl == best_len && sf < best_freq) {
                     best = s as i32;
+                    best_len = sl;
+                    best_freq = sf;
                 }
-                i += 1usize;
             }
         }
         if best < 0 {
-            break 'cycle7;
+            break;
         }
-        *lens_out.wrapping_offset(best as isize) += 1u8;
-        kraft -= 1u64 << (max_bits - *lens_out.wrapping_offset(best as isize) as i32);
+        let bs = best as usize;
+        let nl = lens_out[bs] + 1;
+        lens_out[bs] = nl;
+        kraft -= 1u64 << (max_bits - u32::from(nl));
     }
     // Step C: fill slack up to exact target by decrementing highest-freq eligible symbol
-    'cycle9: while kraft < target {
-        let rem: u64 = target - kraft;
-        let mut best: i32 = -1;
-        {
-            let mut i: usize = 0;
-            while i < k {
-                let s: usize = *(active.as_mut_ptr()).wrapping_add(i);
-                if *lens_out.wrapping_add(s) as i32 > 1 {
-                    let add: u64 = 1u64 << (max_bits - *lens_out.wrapping_add(s) as i32);
-                    if add <= rem
-                        && (best < 0
-                            || *freqs.wrapping_add(s) > *freqs.wrapping_offset(best as isize)
-                            || *freqs.wrapping_add(s) == *freqs.wrapping_offset(best as isize)
-                                && *lens_out.wrapping_add(s) as i32
-                                    > *lens_out.wrapping_offset(best as isize) as i32)
-                    {
+    while kraft < target {
+        let rem = target - kraft;
+        let mut best = -1i32;
+        let mut best_len = 0u8;
+        let mut best_freq = 0u32;
+        for &s_u16 in active_init {
+            let s = s_u16 as usize;
+            let sl = lens_out[s];
+            if sl > 1 {
+                let add = 1u64 << (max_bits - u32::from(sl));
+                if add <= rem {
+                    let sf = freqs[s];
+                    if best < 0 || sf > best_freq || (sf == best_freq && sl > best_len) {
                         best = s as i32;
+                        best_len = sl;
+                        best_freq = sf;
                     }
                 }
-                i += 1usize;
             }
         }
         if best < 0 {
-            break 'cycle9;
+            break;
         }
-        kraft += 1u64 << (max_bits - *lens_out.wrapping_offset(best as isize) as i32);
-        *lens_out.wrapping_offset(best as isize) -= 1u8;
+        let bs = best as usize;
+        let old_l = lens_out[bs];
+        kraft += 1u64 << (max_bits - u32::from(old_l));
+        lens_out[bs] = old_l - 1;
     }
 }
 
-pub(crate) unsafe fn kram_huff_build_codes(
-    lens: *mut u8,
-    n: usize,
-    max_bits: i32,
-    codes_out: *mut u32,
+#[inline(never)]
+fn huff_build_large(freqs: &[u32], max_bits: u32, lens_out: &mut [u8], force_two_syms: bool) {
+    let mut active = [core::mem::MaybeUninit::<u16>::uninit(); 512];
+    let mut nodes = [core::mem::MaybeUninit::<HuffNode>::uninit(); 1024];
+    let mut pool = [core::mem::MaybeUninit::<i16>::uninit(); 512];
+    huff_build_core(
+        freqs,
+        max_bits,
+        lens_out,
+        force_two_syms,
+        &mut active,
+        &mut nodes,
+        &mut pool,
+    );
+}
+
+#[inline(never)]
+pub(crate) fn kram_huff_build_lengths(
+    freqs: &[u32],
+    max_bits: u32,
+    lens_out: &mut [u8],
+    force_two_syms: bool,
 ) {
-    let mut bl_count: [u32; 18] = [0; 18];
+    let n = freqs.len().min(lens_out.len());
+    lens_out[..n].fill(0);
+    if n == 0 {
+        return;
+    }
+    if n <= 64 {
+        let mut active = [core::mem::MaybeUninit::<u16>::uninit(); 64];
+        let mut nodes = [core::mem::MaybeUninit::<HuffNode>::uninit(); 128];
+        let mut pool = [core::mem::MaybeUninit::<i16>::uninit(); 64];
+        huff_build_core(
+            &freqs[..n],
+            max_bits,
+            &mut lens_out[..n],
+            force_two_syms,
+            &mut active,
+            &mut nodes,
+            &mut pool,
+        );
+    } else {
+        huff_build_large(&freqs[..n], max_bits, &mut lens_out[..n], force_two_syms);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn kram_huff_build_codes(lens: &[u8], max_bits: u32, codes_out: &mut [u32]) {
+    let n = lens.len().min(codes_out.len());
+    let mut bl_count = [0u32; 18];
     for i in 0..n {
-        *codes_out.wrapping_add(i) = 0u32;
-        if *lens.wrapping_add(i) as i32 > 0 && (*lens.wrapping_add(i) as i32) <= max_bits {
-            *(bl_count.as_mut_ptr()).wrapping_add(*lens.wrapping_add(i) as usize) += 1u32;
+        codes_out[i] = 0;
+        let l = u32::from(lens[i]);
+        if l > 0 && l <= max_bits {
+            bl_count[l as usize] += 1;
         }
     }
-    let mut next_code: [u32; 18] = [0; 18];
-    let mut code: u32 = 0;
-    {
-        let mut b: i32 = 1;
-        while b <= max_bits {
-            code = (code + *(bl_count.as_mut_ptr()).wrapping_offset((b - 1) as isize)) << 1;
-            *(next_code.as_mut_ptr()).wrapping_offset(b as isize) = code;
-            b += 1;
-        }
+    let mut next_code = [0u32; 18];
+    let mut code = 0u32;
+    for b in 1..=max_bits as usize {
+        code = (code + bl_count[b - 1]) << 1;
+        next_code[b] = code;
     }
     for i in 0..n {
-        if *lens.wrapping_add(i) as i32 > 0 && (*lens.wrapping_add(i) as i32) <= max_bits {
-            *codes_out.wrapping_add(i) = {
-                let slot = (next_code.as_mut_ptr()).wrapping_add(*lens.wrapping_add(i) as usize);
-                let prev = *slot;
-                *slot = prev + 1u32;
-                prev
-            };
+        let l = u32::from(lens[i]);
+        if l > 0 && l <= max_bits {
+            let c = next_code[l as usize];
+            codes_out[i] = c;
+            next_code[l as usize] = c + 1;
         }
     }
 }
 
-// RAR and ARJ share canonical MSB-first codes. Cache the first twelve
-// bits and use the canonical ranges for the remaining long symbols.
+// RAR and ARJ share canonical MSB-first codes. Main alphabets use a 10-bit
+// fast table; compact alphabets (distances, repeats, bit-lengths) use an 8-bit
+// table to keep decoder state inside L1 cache.
+fn huff_dec_build_core(
+    fast: &mut [u16],
+    fast_bits: usize,
+    first_code: &mut [i32; 18],
+    max_code: &mut [i32; 18],
+    sym_off: &mut [u16; 18],
+    syms: &mut [u16],
+    lens: &[u8],
+    max_bits: usize,
+) -> Option<(i32, u16, bool)> {
+    if lens.len() > syms.len() || max_bits > 16 {
+        return None;
+    }
+    let mut max_len = 0i32;
+    let mut single_sym = 0u16;
+    let mut count = [0u16; 18];
+    let mut used = 0u32;
+    for (symbol, &len) in lens.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        if usize::from(len) > max_bits {
+            return None;
+        }
+        count[len as usize] += 1;
+        max_len = max_len.max(i32::from(len));
+        used += 1;
+        single_sym = symbol as u16;
+    }
+    let is_single = used <= 1;
+    if used == 0 {
+        return Some((0, 0, true));
+    }
+    let mut next = [0u32; 18];
+    let (mut code, mut offset) = (0u32, 0u16);
+    for bits in 1..=max_bits {
+        code = (code + u32::from(count[bits - 1])) << 1;
+        let end = code + u32::from(count[bits]);
+        if end > (1u32 << bits) {
+            return None;
+        }
+        next[bits] = code;
+        first_code[bits] = code as i32;
+        max_code[bits] = end as i32;
+        sym_off[bits] = offset;
+        offset += count[bits];
+    }
+    let mut positions = *sym_off;
+    for (symbol, &len) in lens.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let bits = usize::from(len);
+        syms[positions[bits] as usize] = symbol as u16;
+        positions[bits] += 1;
+        if bits <= fast_bits {
+            let span = 1 << (fast_bits - bits);
+            let start = next[bits] as usize * span;
+            next[bits] += 1;
+            fast[start..start + span].fill(((symbol << 5) | bits) as u16);
+        }
+    }
+    Some((max_len, single_sym, is_single))
+}
+
 impl KramHuffDec {
     pub(crate) const EMPTY: Self = Self {
         fast: [0; 4096],
@@ -989,71 +1048,135 @@ impl KramHuffDec {
         is_single: false,
     };
 
-    pub(crate) fn build(&mut self, lens: &[u8], max_bits: usize) -> bool {
-        if lens.len() > self.syms.len() || max_bits > 16 {
-            return false;
+    fn build_zeroed(&mut self, lens: &[u8], max_bits: usize) -> bool {
+        if let Some((max_len, single_sym, is_single)) = huff_dec_build_core(
+            &mut self.fast,
+            12,
+            &mut self.first_code,
+            &mut self.max_code,
+            &mut self.sym_off,
+            &mut self.syms,
+            lens,
+            max_bits,
+        ) {
+            self.max_len = max_len;
+            self.single_sym = single_sym;
+            self.is_single = is_single;
+            true
+        } else {
+            self.max_len = 0;
+            self.single_sym = 0;
+            self.is_single = false;
+            false
         }
-        self.fast.fill(0);
-        self.max_len = 0;
-        self.single_sym = 0;
-        self.is_single = false;
-        let mut count = [0u16; 18];
-        let mut used = 0;
-        for (symbol, &len) in lens.iter().enumerate() {
-            if len == 0 {
-                continue;
-            }
-            if usize::from(len) > max_bits {
-                return false;
-            }
-            count[len as usize] += 1;
-            self.max_len = self.max_len.max(i32::from(len));
-            used += 1;
-            self.single_sym = symbol as u16;
-        }
-        self.is_single = used <= 1;
-        if used == 0 {
-            return true;
-        }
-        let mut next = [0u32; 18];
-        let (mut code, mut offset) = (0u32, 0u16);
-        for bits in 1..=max_bits {
-            code = (code + u32::from(count[bits - 1])) << 1;
-            let end = code + u32::from(count[bits]);
-            if end > 1 << bits {
-                return false;
-            }
-            next[bits] = code;
-            self.first_code[bits] = code as i32;
-            self.max_code[bits] = end as i32;
-            self.sym_off[bits] = offset;
-            offset += count[bits];
-        }
-        let mut positions = self.sym_off;
-        for (symbol, &len) in lens.iter().enumerate() {
-            if len == 0 {
-                continue;
-            }
-            let bits = usize::from(len);
-            self.syms[positions[bits] as usize] = symbol as u16;
-            positions[bits] += 1;
-            if bits <= 12 {
-                let span = 1 << (12 - bits);
-                let start = next[bits] as usize * span;
-                next[bits] += 1;
-                self.fast[start..start + span].fill(((symbol << 5) | bits) as u16);
-            }
-        }
-        true
     }
 
-    #[inline]
+    pub(crate) fn build(&mut self, lens: &[u8], max_bits: usize) -> bool {
+        self.fast.fill(0);
+        self.build_zeroed(lens, max_bits)
+    }
+
+    pub(crate) fn build_uninit(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        lens: &[u8],
+        max_bits: usize,
+    ) -> bool {
+        let p = slot.as_mut_ptr();
+        unsafe {
+            ptr::write_bytes(p, 0, 1);
+            (*p).build_zeroed(lens, max_bits)
+        }
+    }
+
+    #[inline(always)]
     pub(crate) fn lookup(&self, prefix: u16) -> Option<(u16, u32)> {
         let entry = self.fast[usize::from(prefix >> 4)];
         if entry != 0 {
             return Some((entry >> 5, u32::from(entry & 31)));
         }
+        self.lookup_slow(prefix)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_slow(&self, prefix: u16) -> Option<(u16, u32)> {
         for bits in 13..=self.max_len as usize {
+            let code = i32::from(prefix >> (16 - bits));
+            if code < self.max_code[bits] {
+                let slot =
+                    usize::from(self.sym_off[bits]) + (code - self.first_code[bits]) as usize;
+                return Some((*self.syms.get(slot)?, bits as u32));
+            }
+        }
+        None
+    }
+}
+
+impl KramHuffDecSmall {
+    pub(crate) const EMPTY: Self = Self {
+        fast: [0; 256],
+        first_code: [0; 18],
+        max_code: [0; 18],
+        sym_off: [0; 18],
+        syms: [0; 64],
+        max_len: 0,
+        single_sym: 0,
+        is_single: false,
+    };
+
+    fn build_zeroed(&mut self, lens: &[u8], max_bits: usize) -> bool {
+        if let Some((max_len, single_sym, is_single)) = huff_dec_build_core(
+            &mut self.fast,
+            8,
+            &mut self.first_code,
+            &mut self.max_code,
+            &mut self.sym_off,
+            &mut self.syms,
+            lens,
+            max_bits,
+        ) {
+            self.max_len = max_len;
+            self.single_sym = single_sym;
+            self.is_single = is_single;
+            true
+        } else {
+            self.max_len = 0;
+            self.single_sym = 0;
+            self.is_single = false;
+            false
+        }
+    }
+
+    pub(crate) fn build(&mut self, lens: &[u8], max_bits: usize) -> bool {
+        self.fast.fill(0);
+        self.build_zeroed(lens, max_bits)
+    }
+
+    pub(crate) fn build_uninit(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        lens: &[u8],
+        max_bits: usize,
+    ) -> bool {
+        let p = slot.as_mut_ptr();
+        unsafe {
+            ptr::write_bytes(p, 0, 1);
+            (*p).build_zeroed(lens, max_bits)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup(&self, prefix: u16) -> Option<(u16, u32)> {
+        let entry = self.fast[usize::from(prefix >> 8)];
+        if entry != 0 {
+            return Some((entry >> 5, u32::from(entry & 31)));
+        }
+        self.lookup_slow(prefix)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_slow(&self, prefix: u16) -> Option<(u16, u32)> {
+        for bits in 9..=self.max_len as usize {
             let code = i32::from(prefix >> (16 - bits));
             if code < self.max_code[bits] {
                 let slot =
@@ -1072,17 +1195,18 @@ mod huffman_tests {
     #[test]
     fn lookup_including_the_longest_code_and_reuse() {
         let mut table = KramHuffDec::EMPTY;
+        let mut small = KramHuffDecSmall::EMPTY;
         let mut lens = [0u8; 17];
         for (i, len) in lens.iter_mut().enumerate() {
             *len = (i + 1).min(16) as u8;
         }
         assert!(table.build(&lens, 16));
+        assert!(small.build(&lens, 16));
         for prefix in 0..=u16::MAX {
             let leading = prefix.leading_ones();
-            assert_eq!(
-                table.lookup(prefix),
-                Some((leading as u16, (leading + 1).min(16)))
-            );
+            let expected = Some((leading as u16, (leading + 1).min(16)));
+            assert_eq!(table.lookup(prefix), expected);
+            assert_eq!(small.lookup(prefix), expected);
         }
         assert!(!table.build(&[1, 1, 1], 16));
         assert!(!table.build(&[1, 16], 15));
@@ -1091,6 +1215,71 @@ mod huffman_tests {
         assert_eq!(table.lookup(0xffff), None);
         assert!(table.is_single);
         assert_eq!(table.single_sym, 1);
+
+        assert!(!small.build(&[1, 1, 1], 16));
+        assert!(!small.build(&[1, 16], 15));
+        assert!(!small.build(&[1; 65], 16));
+        assert!(small.build(&[0, 1, 0], 15));
+        assert_eq!(small.lookup(0), Some((1, 1)));
+        assert_eq!(small.lookup(0xffff), None);
+        assert!(small.is_single);
+        assert_eq!(small.single_sym, 1);
+    }
+
+    #[test]
+    fn builder_kraft_clamping_and_build_uninit() {
+        let mut freqs = [0u32; 20];
+        let mut lens = [0u8; 20];
+        let mut codes = [0u32; 20];
+        freqs[0] = 1;
+        freqs[1] = 1;
+        for i in 2..20 {
+            freqs[i] = freqs[i - 1] + freqs[i - 2];
+        }
+        kram_huff_build_lengths(&freqs, 14, &mut lens, true);
+        let mut kraft = 0u64;
+        for &l in &lens {
+            assert!((1..=14).contains(&l));
+            kraft += 1u64 << (14 - u32::from(l));
+        }
+        assert_eq!(kraft, 1u64 << 14);
+        kram_huff_build_codes(&lens, 14, &mut codes);
+
+        let mut uninit_big = core::mem::MaybeUninit::<KramHuffDec>::uninit();
+        let mut uninit_small = core::mem::MaybeUninit::<KramHuffDecSmall>::uninit();
+        assert!(KramHuffDec::build_uninit(&mut uninit_big, &lens, 14));
+        assert!(KramHuffDecSmall::build_uninit(&mut uninit_small, &lens, 14));
+        let big = unsafe { uninit_big.assume_init_ref() };
+        let small = unsafe { uninit_small.assume_init_ref() };
+        for i in 0..20 {
+            let l = u32::from(lens[i]);
+            let prefix = (codes[i] << (16 - l)) as u16;
+            assert_eq!(big.lookup(prefix), Some((i as u16, l)));
+            assert_eq!(small.lookup(prefix), Some((i as u16, l)));
+        }
+
+        // Exercise the large (> 64) stack tier too.
+        let mut big_freqs = [0u32; 306];
+        for (i, f) in big_freqs.iter_mut().enumerate() {
+            *f = ((i * 7) % 19) as u32 + 1;
+        }
+        let mut big_lens = [0u8; 306];
+        let mut big_codes = [0u32; 306];
+        kram_huff_build_lengths(&big_freqs, 15, &mut big_lens, true);
+        let mut big_kraft = 0u64;
+        for &l in &big_lens {
+            assert!((1..=15).contains(&l));
+            big_kraft += 1u64 << (15 - u32::from(l));
+        }
+        assert_eq!(big_kraft, 1u64 << 15);
+        kram_huff_build_codes(&big_lens, 15, &mut big_codes);
+        let mut dec = KramHuffDec::EMPTY;
+        assert!(dec.build(&big_lens, 15));
+        for i in 0..306 {
+            let l = u32::from(big_lens[i]);
+            let prefix = (big_codes[i] << (16 - l)) as u16;
+            assert_eq!(dec.lookup(prefix), Some((i as u16, l)));
+        }
     }
 }
 
@@ -1487,29 +1676,74 @@ unsafe fn unix_to_dos(mut t: i64) -> u32 {
 // An independent RAR member can refer to the zeroed initial dictionary.
 // ARJ validates its distance against the prefix and never needs padding.
 #[inline]
-pub(crate) unsafe fn copy_match(out: &mut KramBuf, distance: usize, len: usize) {
-    debug_assert!(distance != 0 && len <= out.cap - out.len);
-    let mut dst = out.data.add(out.len);
-    let mut left = len;
-    if distance > out.len {
-        let zeros = left.min(distance - out.len);
-        ptr::write_bytes(dst, 0, zeros);
-        dst = dst.add(zeros);
-        left -= zeros;
-    }
-    out.len += len;
-    if left == 0 {
+pub(crate) unsafe fn copy_match_raw(
+    data: *mut u8,
+    out_pos: usize,
+    distance: usize,
+    len: usize,
+) {
+    if len == 0 {
         return;
     }
+    let mut dst = data.add(out_pos);
+    let mut left = len;
+    if distance > out_pos {
+        let zeros = left.min(distance - out_pos);
+        let mut z = 0usize;
+        while z + 8 <= zeros {
+            dst.add(z).cast::<u64>().write_unaligned(0);
+            z += 8;
+        }
+        while z < zeros {
+            *dst.add(z) = 0;
+            z += 1;
+        }
+        dst = dst.add(zeros);
+        left -= zeros;
+        if left == 0 {
+            return;
+        }
+    }
     let src = dst.sub(distance);
-    if left <= distance {
-        ptr::copy_nonoverlapping(src, dst, left);
+    if distance >= 8 {
+        // Safe even when 8 <= distance < left because each 8-byte read stays
+        // at least 8 bytes behind the write cursor.
+        let mut i = 0usize;
+        while i + 8 <= left {
+            let w = src.add(i).cast::<u64>().read_unaligned();
+            dst.add(i).cast::<u64>().write_unaligned(w);
+            i += 8;
+        }
+        while i < left {
+            *dst.add(i) = *src.add(i);
+            i += 1;
+        }
     } else if distance == 1 {
-        ptr::write_bytes(dst, *src, left);
+        let b = *src;
+        let fill = u64::from(b).wrapping_mul(0x0101_0101_0101_0101);
+        let mut i = 0usize;
+        while i + 8 <= left {
+            dst.add(i).cast::<u64>().write_unaligned(fill);
+            i += 8;
+        }
+        while i < left {
+            *dst.add(i) = b;
+            i += 1;
+        }
+    } else if left <= 32 {
+        for i in 0..left {
+            *dst.add(i) = *src.add(i);
+        }
     } else {
-        // Only copy bytes already written. Reusing the same pattern
-        // start doubles the initialized span on each full iteration.
         let mut span = distance;
+        while span < 8 && left > span {
+            for i in 0..span {
+                *dst.add(i) = *src.add(i);
+            }
+            dst = dst.add(span);
+            left -= span;
+            span *= 2;
+        }
         while left > span {
             ptr::copy_nonoverlapping(src, dst, span);
             dst = dst.add(span);
@@ -1518,6 +1752,13 @@ pub(crate) unsafe fn copy_match(out: &mut KramBuf, distance: usize, len: usize) 
         }
         ptr::copy_nonoverlapping(src, dst, left);
     }
+}
+
+#[inline]
+pub(crate) unsafe fn copy_match(out: &mut KramBuf, distance: usize, len: usize) {
+    debug_assert!(distance != 0 && len <= out.cap - out.len);
+    copy_match_raw(out.data, out.len, distance, len);
+    out.len += len;
 }
 
 #[cfg(test)]

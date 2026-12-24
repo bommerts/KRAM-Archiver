@@ -1,16 +1,15 @@
 use crate::*;
-use alloc::{vec, vec::Vec};
-const ARJ_DDICSIZ: u32 = 26624;
+use alloc::vec::Vec;
+const ARJ_DDICSIZ: usize = 26624;
+const ARJ_M1_RING: usize = 32768;
+const ARJ_M1_MASK: usize = 32767;
+const ARJ_M1_BLK_CAP: usize = 16384;
+const ARJ_M4_WIN: usize = 15872;
+const ARJ_M4_RING: usize = 16384;
+const ARJ_M4_MASK: usize = 16383;
 const ARJ_HASH_BITS: i32 = 15;
-const ARJ_MAXMATCH: u32 = 256;
+const ARJ_MAXMATCH: usize = 256;
 const KRAM_MAX_FILES: u32 = 500000;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct ArjTok {
-    pub(crate) sym: u16,
-    pub(crate) offset: u16,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -74,73 +73,161 @@ struct ArjBits {
     input: *mut KramInput,
     offset: usize,
     left: usize,
-    words: Vec<u32>,
-    next: usize,
+    storage: Vec<u8>,
+    ptr: *const u8,
+    pos: usize,
     end: usize,
     bits: u64,
     count: u32,
+    pad_bits: usize,
+    overread: bool,
 }
 
 impl ArjBits {
-    // The reader borrows the already-open archive for one worker, which
-    // joins before the archive is closed or the header window is reused.
-    unsafe fn new(input: *mut KramInput, entry: &ArjEntry) -> Self {
+    // Borrow the immutable prefetched archive slice when the whole entry
+    // is already cached; otherwise stream through one uninitialized 64 KiB buffer.
+    unsafe fn new(input: *mut KramInput, entry: &ArjEntry) -> Option<Self> {
+        let offset = entry.data_offset;
         let left = entry.comp_size as usize;
-        Self {
+        if left == 0 {
+            return Some(Self {
+                input,
+                offset,
+                left: 0,
+                storage: Vec::new(),
+                ptr: core::ptr::NonNull::<u8>::dangling().as_ptr().cast_const(),
+                pos: 0,
+                end: 0,
+                bits: 0,
+                count: 0,
+                pad_bits: 0,
+                overread: false,
+            });
+        }
+        if !input.is_null() {
+            let source = &*input;
+            if offset >= source.first && left <= source.end.saturating_sub(offset) {
+                return Some(Self {
+                    input,
+                    offset,
+                    left: 0,
+                    storage: Vec::new(),
+                    ptr: source.cache.add(offset - source.first),
+                    pos: 0,
+                    end: left,
+                    bits: 0,
+                    count: 0,
+                    pad_bits: 0,
+                    overread: false,
+                });
+            }
+        }
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(left.min(READ_SIZE)).ok()?;
+        Some(Self {
             input,
-            offset: entry.data_offset,
+            offset,
             left,
-            words: vec![0; left.min(READ_SIZE).div_ceil(4)],
-            next: 0,
+            storage,
+            ptr: core::ptr::NonNull::<u8>::dangling().as_ptr().cast_const(),
+            pos: 0,
             end: 0,
             bits: 0,
             count: 0,
+            pad_bits: 0,
+            overread: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_slice(src: &[u8]) -> Self {
+        Self {
+            input: ptr::null_mut(),
+            offset: 0,
+            left: 0,
+            storage: Vec::new(),
+            ptr: src.as_ptr(),
+            pos: 0,
+            end: src.len(),
+            bits: 0,
+            count: 0,
+            pad_bits: 0,
+            overread: false,
         }
     }
 
+    #[cold]
     #[inline(never)]
-    fn refill(&mut self) -> Option<u32> {
-        // A 16-bit lookup may need zero padding after the last code.
-        if self.left == 0 {
-            return Some(0);
+    fn refill_slow(&mut self) -> Option<u32> {
+        if self.pos == self.end && self.left > 0 {
+            let n = self.left.min(READ_SIZE);
+            let dst = self.storage.as_mut_ptr();
+            if !unsafe { kram_input_read(self.input, self.offset, dst.cast(), n) } {
+                self.overread = true;
+                return None;
+            }
+            self.ptr = dst;
+            self.pos = 0;
+            self.end = n;
+            self.offset += n;
+            self.left -= n;
+            if self.end >= 4 {
+                let w = unsafe { rd_u32be(self.ptr) };
+                self.pos = 4;
+                self.bits = (self.bits << 32) | u64::from(w);
+                self.count += 32;
+                return Some((self.bits >> (self.count - 32)) as u32);
+            }
         }
-        let n = self.left.min(READ_SIZE);
-        self.end = n.div_ceil(4);
-        self.words[self.end - 1] = 0;
-        if !unsafe { kram_input_read(self.input, self.offset, self.words.as_mut_ptr().cast(), n) } {
+        if self.overread || self.pad_bits > self.count as usize {
+            self.overread = true;
             return None;
         }
-        self.next = 1;
-        self.left -= n;
-        self.offset += n;
-        Some(self.words[0])
+        let rem = self.end - self.pos;
+        let mut w = 0u32;
+        unsafe {
+            if rem >= 1 {
+                w |= u32::from(*self.ptr.add(self.pos)) << 24;
+            }
+            if rem >= 2 {
+                w |= u32::from(*self.ptr.add(self.pos + 1)) << 16;
+            }
+            if rem >= 3 {
+                w |= u32::from(*self.ptr.add(self.pos + 2)) << 8;
+            }
+        }
+        self.pos = self.end;
+        self.pad_bits += (4 - rem) * 8;
+        self.bits = (self.bits << 32) | u64::from(w);
+        self.count += 32;
+        Some((self.bits >> (self.count - 32)) as u32)
     }
 
     #[inline]
     fn peek32(&mut self) -> Option<u32> {
         if self.count < 32 {
-            let word = if self.next < self.end {
-                let word = self.words[self.next];
-                self.next += 1;
-                word
+            if self.pos + 4 <= self.end {
+                let w = unsafe { rd_u32be(self.ptr.add(self.pos)) };
+                self.pos += 4;
+                self.bits = (self.bits << 32) | u64::from(w);
+                self.count += 32;
             } else {
-                self.refill()?
-            };
-            self.bits = (self.bits << 32) | u64::from(u32::from_be(word));
-            self.count += 32;
+                return self.refill_slow();
+            }
         }
         Some((self.bits >> (self.count - 32)) as u32)
     }
 
     #[inline]
-    fn peek(&mut self) -> Option<u16> {
-        Some((self.peek32()? >> 16) as u16)
-    }
-    #[inline]
     fn get(&mut self, n: u32) -> Option<usize> {
-        let value = u32::from(self.peek()?) >> (16 - n);
+        let value = self.peek32()? >> (32 - n);
         self.count -= n;
         Some(value as usize)
+    }
+
+    #[inline]
+    fn eof_ok(&self) -> bool {
+        !self.overread && (self.count as usize) >= self.pad_bits
     }
 
     // In Method 4 the leading one bits select the binary suffix
@@ -156,42 +243,53 @@ impl ArjBits {
     }
 }
 
-struct ArjTable {
-    tree: KramHuffDec,
-    constant: Option<u16>,
+fn arj_table_header(
+    constant: &mut Option<u16>,
+    bits: &mut ArjBits,
+    symbols: usize,
+    width: u32,
+) -> Option<usize> {
+    let n = bits.get(width)?;
+    *constant = None;
+    if n == 0 {
+        let symbol = bits.get(width)?;
+        if symbol >= symbols {
+            return None;
+        }
+        *constant = Some(symbol as u16);
+    }
+    (n <= symbols).then_some(n)
 }
 
-impl ArjTable {
-    const EMPTY: Self = Self {
-        tree: KramHuffDec::EMPTY,
-        constant: None,
-    };
+struct ArjSmallTable {
+    tree: core::mem::MaybeUninit<KramHuffDecSmall>,
+    constant: Option<u16>,
+    init: bool,
+}
+
+impl ArjSmallTable {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            tree: core::mem::MaybeUninit::uninit(),
+            constant: None,
+            init: false,
+        }
+    }
 
     #[inline]
     fn decode(&self, bits: &mut ArjBits) -> Option<usize> {
         if let Some(symbol) = self.constant {
             return Some(usize::from(symbol));
         }
-        let (symbol, width) = self.tree.lookup(bits.peek()?)?;
+        let prefix = (bits.peek32()? >> 16) as u16;
+        let (symbol, width) = unsafe { self.tree.assume_init_ref() }.lookup(prefix)?;
         bits.count -= width;
         Some(usize::from(symbol))
     }
 
-    fn header(&mut self, bits: &mut ArjBits, symbols: usize, width: u32) -> Option<usize> {
-        let n = bits.get(width)?;
-        self.constant = None;
-        if n == 0 {
-            let symbol = bits.get(width)?;
-            if symbol >= symbols {
-                return None;
-            }
-            self.constant = Some(symbol as u16);
-        }
-        (n <= symbols).then_some(n)
-    }
-
     fn read_lengths(&mut self, bits: &mut ArjBits, symbols: usize, special: bool) -> Option<()> {
-        let n = self.header(bits, symbols, 5)?;
+        let n = arj_table_header(&mut self.constant, bits, symbols, 5)?;
         if n == 0 {
             return Some(());
         }
@@ -213,18 +311,45 @@ impl ArjTable {
                 i += bits.get(2)?;
             }
         }
-        self.tree.build(&lengths[..symbols], 16).then_some(())
+        let ok = if self.init {
+            unsafe { self.tree.assume_init_mut() }.build(&lengths[..symbols], 16)
+        } else {
+            KramHuffDecSmall::build_uninit(&mut self.tree, &lengths[..symbols], 16)
+        };
+        if ok {
+            self.init = true;
+            Some(())
+        } else {
+            None
+        }
+    }
+}
+
+struct ArjTable {
+    tree: core::mem::MaybeUninit<KramHuffDec>,
+    constant: Option<u16>,
+    init: bool,
+}
+
+impl ArjTable {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            tree: core::mem::MaybeUninit::uninit(),
+            constant: None,
+            init: false,
+        }
     }
 
-    fn read_symbols(&mut self, bits: &mut ArjBits, table: &Self) -> Option<()> {
-        let n = self.header(bits, 510, 9)?;
+    fn read_symbols(&mut self, bits: &mut ArjBits, pt: &ArjSmallTable) -> Option<()> {
+        let n = arj_table_header(&mut self.constant, bits, 510, 9)?;
         if n == 0 {
             return Some(());
         }
         let mut lengths = [0u8; 510];
         let mut i = 0;
         while i < n {
-            match table.decode(bits)? {
+            match pt.decode(bits)? {
                 0 => i += 1,
                 1 => i += bits.get(4)? + 3,
                 2 => i += bits.get(9)? + 20,
@@ -234,232 +359,425 @@ impl ArjTable {
                 }
             }
         }
-        self.tree.build(&lengths, 16).then_some(())
-    }
-}
-
-// A match may straddle a flush boundary. Reserve enough for the full
-// match and move history only between tokens. Only an explicit preview
-// needs to retain the whole result.
-struct ArjOutput {
-    data: Vec<u8>,
-    first: usize,
-    remaining: usize,
-    crc: u32,
-    file: *mut _iobuf,
-    preview: bool,
-}
-
-impl ArjOutput {
-    unsafe fn new(len: usize, file: *mut _iobuf, preview: bool) -> Option<Self> {
-        let mut data = Vec::new();
-        let limit = if preview {
-            len
+        let ok = if self.init {
+            unsafe { self.tree.assume_init_mut() }.build(&lengths, 16)
         } else {
-            len.min(2 * HISTORY + ARJ_MAXMATCH as usize)
+            KramHuffDec::build_uninit(&mut self.tree, &lengths, 16)
         };
-        data.try_reserve_exact(limit).ok()?;
-        Some(Self {
-            data,
-            first: 0,
-            remaining: len,
-            crc: 0,
-            file,
-            preview,
-        })
+        if ok {
+            self.init = true;
+            Some(())
+        } else {
+            None
+        }
     }
+}
 
-    fn write_pending(&mut self) -> Option<()> {
-        let pending = &mut self.data[self.first..];
-        if !pending.is_empty() {
-            unsafe {
-                self.crc = kram_crc32_update(self.crc, pending.as_mut_ptr(), pending.len());
-                if !self.file.is_null()
-                    && fwrite(
-                        pending.as_ptr().cast_mut().cast(),
-                        1,
-                        pending.len(),
-                        self.file,
-                    ) != pending.len()
-                {
+#[inline]
+unsafe fn arj_copy_match(dst: *mut u8, out_pos: usize, dist: usize, length: usize) {
+    let src = dst.add(out_pos - dist);
+    let out = dst.add(out_pos);
+    if dist >= 8 {
+        // Safe even when 8 <= dist < length because each 8-byte read stays at
+        // least 8 bytes behind the write cursor.
+        let mut i = 0usize;
+        while i + 8 <= length {
+            let w = src.add(i).cast::<u64>().read_unaligned();
+            out.add(i).cast::<u64>().write_unaligned(w);
+            i += 8;
+        }
+        while i < length {
+            *out.add(i) = *src.add(i);
+            i += 1;
+        }
+    } else if dist == 1 {
+        let b = *src;
+        let fill = u64::from(b).wrapping_mul(0x0101_0101_0101_0101);
+        let mut i = 0usize;
+        while i + 8 <= length {
+            out.add(i).cast::<u64>().write_unaligned(fill);
+            i += 8;
+        }
+        while i < length {
+            *out.add(i) = b;
+            i += 1;
+        }
+    } else {
+        for i in 0..length {
+            *out.add(i) = *src.add(i);
+        }
+    }
+}
+
+// Decode directly into an exact-sized contiguous buffer (used for previews,
+// Windows buffered small files, and entries <= 64 KiB that never wrap).
+unsafe fn arj_decode_contiguous(
+    input: &mut ArjBits,
+    method: u8,
+    size: usize,
+) -> Option<(Vec<u8>, u32)> {
+    if size == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let mut data = Vec::<u8>::new();
+    data.try_reserve_exact(size).ok()?;
+    let dst = data.as_mut_ptr();
+    let mut out_pos = 0usize;
+    if method == 4 {
+        while out_pos < size {
+            let bits = input.peek32()?;
+            let rem = size - out_pos;
+            // Each literal is a zero flag and eight data bits.
+            // Three consecutive literals fit in one 32-bit peek.
+            if bits & 0x8040_2000 == 0 && rem >= 3 {
+                input.count -= 27;
+                *dst.add(out_pos) = (bits >> 23) as u8;
+                *dst.add(out_pos + 1) = (bits >> 14) as u8;
+                *dst.add(out_pos + 2) = (bits >> 5) as u8;
+                out_pos += 3;
+            } else if bits >> 31 == 0 {
+                input.count -= 9;
+                *dst.add(out_pos) = (bits >> 23) as u8;
+                out_pos += 1;
+            } else {
+                let n = input.variable(bits, 0, 7);
+                let off_bits = input.peek32()?;
+                let dist = input.variable(off_bits, 9, 13) + 1;
+                let mlen = n + 2;
+                if dist > out_pos || mlen > rem {
+                    return None;
+                }
+                arj_copy_match(dst, out_pos, dist, mlen);
+                out_pos += mlen;
+            }
+        }
+    } else {
+        let mut pt = ArjSmallTable::new();
+        let mut c_tab = ArjTable::new();
+        let mut p_tab = ArjSmallTable::new();
+        let mut block = 0usize;
+        while out_pos < size {
+            if block == 0 {
+                block = input.get(16)?;
+                if block == 0 {
+                    return None;
+                }
+                pt.read_lengths(input, 19, true)?;
+                c_tab.read_symbols(input, &pt)?;
+                p_tab.read_lengths(input, 17, false)?;
+                if !input.eof_ok() {
                     return None;
                 }
             }
-        }
-        Some(())
-    }
-
-    #[inline(never)]
-    fn flush(&mut self) -> Option<()> {
-        self.write_pending()?;
-        let start = self.data.len() - HISTORY;
-        self.data.copy_within(start.., 0);
-        self.data.truncate(HISTORY);
-        self.first = HISTORY;
-        Some(())
-    }
-
-    #[inline]
-    fn literal(&mut self, b: u8) {
-        self.data.push(b);
-        self.remaining -= 1;
-    }
-
-    #[inline]
-    fn repeat(&mut self, distance: usize, n: usize) -> Option<()> {
-        let pos = self.data.len();
-        if distance > pos || n > self.remaining || distance == 0 {
-            return None;
-        }
-        let start = pos - distance;
-        if distance >= n {
-            self.data.extend_from_within(start..start + n);
-        } else if distance == 1 {
-            self.data.resize(pos + n, self.data[start]);
-        } else {
-            // The newly copied bytes form the next part of the match.
-            let mut left = n;
-            while left != 0 {
-                let width = left.min(self.data.len() - start);
-                self.data.extend_from_within(start..start + width);
-                left -= width;
-            }
-        }
-        self.remaining -= n;
-        Some(())
-    }
-
-    fn decode(&mut self, input: &mut ArjBits, method: u8) -> Option<u32> {
-        let mut lengths = ArjTable::EMPTY;
-        let mut symbols = ArjTable::EMPTY;
-        let mut distances = ArjTable::EMPTY;
-        let mut block = 0;
-        while self.remaining > 0 {
-            if !self.preview && self.data.len() >= 2 * HISTORY {
-                self.flush()?;
-            }
-            if method == 4 {
+            block -= 1;
+            let rem = size - out_pos;
+            // Both codes fit in a single 32-bit lookahead.
+            let symbol = if let Some(value) = c_tab.constant {
+                usize::from(value)
+            } else {
+                let tree = c_tab.tree.assume_init_ref();
                 let bits = input.peek32()?;
-                // Each literal is a zero flag and eight data bits.
-                // Three consecutive literals fit in one 32-bit peek.
-                if bits & 0x8040_2000 == 0 && self.remaining >= 3 {
-                    input.count -= 27;
-                    self.data.extend_from_slice(&[
-                        (bits >> 23) as u8,
-                        (bits >> 14) as u8,
-                        (bits >> 5) as u8,
-                    ]);
-                    self.remaining -= 3;
-                } else if bits >> 31 == 0 {
-                    input.count -= 9;
-                    self.literal((bits >> 23) as u8);
+                let (first, width) = tree.lookup((bits >> 16) as u16)?;
+                input.count -= width;
+                if first < 256 && rem >= 2 && block != 0 {
+                    *dst.add(out_pos) = first as u8;
+                    out_pos += 1;
+                    block -= 1;
+                    let (second, w2) = tree.lookup(((bits << width) >> 16) as u16)?;
+                    input.count -= w2;
+                    usize::from(second)
                 } else {
-                    let n = input.variable(bits, 0, 7);
-                    let offset = input.peek32()?;
-                    self.repeat(input.variable(offset, 9, 13) + 1, n + 2)?;
+                    usize::from(first)
+                }
+            };
+            if symbol < 256 {
+                *dst.add(out_pos) = symbol as u8;
+                out_pos += 1;
+            } else {
+                // A distance needs at most 16 code bits and 15 extra bits.
+                let bits = input.peek32()?;
+                let (slot, width) = if let Some(sym) = p_tab.constant {
+                    (sym, 0)
+                } else {
+                    p_tab.tree.assume_init_ref().lookup((bits >> 16) as u16)?
+                };
+                input.count -= width;
+                let slot = usize::from(slot);
+                let offset = if slot < 2 {
+                    slot
+                } else {
+                    let eb = slot as u32 - 1;
+                    input.count -= eb;
+                    (1 << eb) + ((bits << width) >> (32 - eb)) as usize
+                };
+                let dist = offset + 1;
+                let mlen = symbol - 253;
+                if dist > out_pos || mlen > size - out_pos {
+                    return None;
+                }
+                arj_copy_match(dst, out_pos, dist, mlen);
+                out_pos += mlen;
+            }
+        }
+    }
+    if !input.eof_ok() {
+        return None;
+    }
+    data.set_len(size);
+    let crc = kram_crc32(data.as_mut_ptr(), data.len());
+    Some((data, crc))
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn arj_flush_ring(win: *mut u8, len: usize, crc: u32, file: *mut _iobuf) -> Option<u32> {
+    let crc = kram_crc32_update(crc, win, len);
+    if !file.is_null() && fwrite(win.cast(), 1, len, file) != len {
+        return None;
+    }
+    Some(crc)
+}
+
+#[inline]
+unsafe fn arj_ring_copy_match(
+    win: *mut u8,
+    wpos: &mut usize,
+    total: &mut usize,
+    dist: usize,
+    mlen: usize,
+    crc: &mut u32,
+    file: *mut _iobuf,
+) -> Option<()> {
+    let wp = *wpos;
+    let sp = wp.wrapping_sub(dist) & (HISTORY - 1);
+    if wp + mlen <= HISTORY && sp + mlen <= HISTORY && (wp >= sp + 8 || sp >= wp + mlen) {
+        let src = win.add(sp);
+        let dst = win.add(wp);
+        let mut i = 0usize;
+        while i + 8 <= mlen {
+            let w = src.add(i).cast::<u64>().read_unaligned();
+            dst.add(i).cast::<u64>().write_unaligned(w);
+            i += 8;
+        }
+        while i < mlen {
+            *dst.add(i) = *src.add(i);
+            i += 1;
+        }
+        let next_wp = wp + mlen;
+        *total += mlen;
+        if next_wp == HISTORY {
+            *crc = arj_flush_ring(win, HISTORY, *crc, file)?;
+            *wpos = 0;
+        } else {
+            *wpos = next_wp;
+        }
+        return Some(());
+    }
+    if dist == 1 && wp + mlen <= HISTORY {
+        let b = *win.add(sp);
+        let fill = u64::from(b).wrapping_mul(0x0101_0101_0101_0101);
+        let dst = win.add(wp);
+        let mut i = 0usize;
+        while i + 8 <= mlen {
+            dst.add(i).cast::<u64>().write_unaligned(fill);
+            i += 8;
+        }
+        while i < mlen {
+            *dst.add(i) = b;
+            i += 1;
+        }
+        let next_wp = wp + mlen;
+        *total += mlen;
+        if next_wp == HISTORY {
+            *crc = arj_flush_ring(win, HISTORY, *crc, file)?;
+            *wpos = 0;
+        } else {
+            *wpos = next_wp;
+        }
+        return Some(());
+    }
+    let mut cur = wp;
+    for _ in 0..mlen {
+        *win.add(cur) = *win.add(cur.wrapping_sub(dist) & (HISTORY - 1));
+        cur += 1;
+        *total += 1;
+        if cur == HISTORY {
+            *crc = arj_flush_ring(win, HISTORY, *crc, file)?;
+            cur = 0;
+        }
+    }
+    *wpos = cur;
+    Some(())
+}
+
+// Streaming 64 KiB circular ring decoder for large-file verify and extract.
+// Zero memmove on wrap: flush CRC32 + optional fwrite when wpos hits 65536.
+unsafe fn arj_decode_ring(
+    input: &mut ArjBits,
+    method: u8,
+    size: usize,
+    file: *mut _iobuf,
+) -> Option<u32> {
+    if size == 0 {
+        return Some(0);
+    }
+    let mut win_buf = Vec::<u8>::new();
+    win_buf.try_reserve_exact(HISTORY).ok()?;
+    let win = win_buf.as_mut_ptr();
+    let mut crc = 0u32;
+    let mut total = 0usize;
+    let mut wpos = 0usize;
+    if method == 4 {
+        while total < size {
+            let bits = input.peek32()?;
+            let rem = size - total;
+            if bits & 0x8040_2000 == 0 && rem >= 3 && wpos + 3 <= HISTORY {
+                input.count -= 27;
+                *win.add(wpos) = (bits >> 23) as u8;
+                *win.add(wpos + 1) = (bits >> 14) as u8;
+                *win.add(wpos + 2) = (bits >> 5) as u8;
+                wpos += 3;
+                total += 3;
+                if wpos == HISTORY {
+                    crc = arj_flush_ring(win, HISTORY, crc, file)?;
+                    wpos = 0;
+                }
+            } else if bits >> 31 == 0 {
+                input.count -= 9;
+                *win.add(wpos) = (bits >> 23) as u8;
+                wpos += 1;
+                total += 1;
+                if wpos == HISTORY {
+                    crc = arj_flush_ring(win, HISTORY, crc, file)?;
+                    wpos = 0;
                 }
             } else {
-                if block == 0 {
-                    block = input.get(16)?;
-                    if block == 0 {
-                        return None;
-                    }
-                    lengths.read_lengths(input, 19, true)?;
-                    symbols.read_symbols(input, &lengths)?;
-                    distances.read_lengths(input, 17, false)?;
+                let n = input.variable(bits, 0, 7);
+                let off_bits = input.peek32()?;
+                let dist = input.variable(off_bits, 9, 13) + 1;
+                let mlen = n + 2;
+                if dist > total || mlen > rem {
+                    return None;
                 }
-                block -= 1;
-                // Both codes fit in a single 32-bit lookahead. Only
-                // consume the second when there is a second token and room.
-                // With the first literal at 2 * HISTORY - 1, even a full
-                // second match fits in the extra ARJ_MAXMATCH bytes.
-                let symbol = if let Some(value) = symbols.constant {
-                    value as usize
-                } else {
-                    let bits = input.peek32()?;
-                    let (first, width) = symbols.tree.lookup((bits >> 16) as u16)?;
-                    input.count -= width;
-                    if first < 256 && self.remaining >= 2 && block != 0 {
-                        self.literal(first as u8);
-                        block -= 1;
-                        let (second, width) =
-                            symbols.tree.lookup(((bits << width) >> 16) as u16)?;
-                        input.count -= width;
-                        second as usize
-                    } else {
-                        first as usize
-                    }
-                };
-                if symbol < 256 {
-                    self.literal(symbol as u8);
-                } else {
-                    // A distance needs at most 16 code bits and 15 extra bits.
-                    let bits = input.peek32()?;
-                    let (slot, width) = if let Some(symbol) = distances.constant {
-                        (symbol, 0)
-                    } else {
-                        distances.tree.lookup((bits >> 16) as u16)?
-                    };
-                    input.count -= width;
-                    let slot = slot as usize;
-                    let offset = if slot < 2 {
-                        slot
-                    } else {
-                        input.count -= slot as u32 - 1;
-                        (1 << (slot - 1)) + ((bits << width) >> (33 - slot)) as usize
-                    };
-                    self.repeat(offset + 1, symbol - 253)?;
-                }
+                arj_ring_copy_match(win, &mut wpos, &mut total, dist, mlen, &mut crc, file)?;
             }
         }
-        self.write_pending()?;
-        Some(self.crc)
+    } else {
+        let mut pt = ArjSmallTable::new();
+        let mut c_tab = ArjTable::new();
+        let mut p_tab = ArjSmallTable::new();
+        let mut block = 0usize;
+        while total < size {
+            if block == 0 {
+                block = input.get(16)?;
+                if block == 0 {
+                    return None;
+                }
+                pt.read_lengths(input, 19, true)?;
+                c_tab.read_symbols(input, &pt)?;
+                p_tab.read_lengths(input, 17, false)?;
+                if !input.eof_ok() {
+                    return None;
+                }
+            }
+            block -= 1;
+            let rem = size - total;
+            let symbol = if let Some(value) = c_tab.constant {
+                usize::from(value)
+            } else {
+                let tree = c_tab.tree.assume_init_ref();
+                let bits = input.peek32()?;
+                let (first, width) = tree.lookup((bits >> 16) as u16)?;
+                input.count -= width;
+                if first < 256 && rem >= 2 && block != 0 && wpos + 1 < HISTORY {
+                    *win.add(wpos) = first as u8;
+                    wpos += 1;
+                    total += 1;
+                    block -= 1;
+                    let (second, w2) = tree.lookup(((bits << width) >> 16) as u16)?;
+                    input.count -= w2;
+                    usize::from(second)
+                } else {
+                    usize::from(first)
+                }
+            };
+            if symbol < 256 {
+                *win.add(wpos) = symbol as u8;
+                wpos += 1;
+                total += 1;
+                if wpos == HISTORY {
+                    crc = arj_flush_ring(win, HISTORY, crc, file)?;
+                    wpos = 0;
+                }
+            } else {
+                let bits = input.peek32()?;
+                let (slot, width) = if let Some(sym) = p_tab.constant {
+                    (sym, 0)
+                } else {
+                    p_tab.tree.assume_init_ref().lookup((bits >> 16) as u16)?
+                };
+                input.count -= width;
+                let slot = usize::from(slot);
+                let offset = if slot < 2 {
+                    slot
+                } else {
+                    let eb = slot as u32 - 1;
+                    input.count -= eb;
+                    (1 << eb) + ((bits << width) >> (32 - eb)) as usize
+                };
+                let dist = offset + 1;
+                let mlen = symbol - 253;
+                if dist > total || mlen > size - total {
+                    return None;
+                }
+                arj_ring_copy_match(win, &mut wpos, &mut total, dist, mlen, &mut crc, file)?;
+            }
+        }
     }
+    if !input.eof_ok() {
+        return None;
+    }
+    if wpos > 0 {
+        crc = arj_flush_ring(win, wpos, crc, file)?;
+    }
+    Some(crc)
 }
 
 #[inline(always)]
 unsafe fn arj_hash3(p: *mut u8) -> u32 {
-    let v: u32 = *p as u32 | (*p.wrapping_add(1) as u32) << 8 | (*p.wrapping_add(2) as u32) << 16;
+    let v: u32 = u32::from(rd_u16le(p)) | (u32::from(*p.add(2)) << 16);
     (v.wrapping_mul(2_654_435_761) >> (32 - ARJ_HASH_BITS)) & ((1u32 << 15) - 1u32)
 }
 
 // ARJ Method 4 Encoder (Fastest LZSS, max window 15872, max match 256)
-unsafe fn arj_m4_encode_len(bw: &mut BitWriter<'_>, val: u32) {
-    // val in 0..254
-    let mut plus: u32 = 0;
-    let mut pwr: u32 = 1;
-    for width in 0u32..7u32 {
-        if val < plus + pwr {
-            bw.write_code(1, 0u32);
-            if width > 0u32 {
-                bw.write_code(width as i32, val - plus);
-            }
-            return;
-        }
-        bw.write_code(1, 1u32);
-        plus += pwr;
-        pwr <<= 1u32;
+#[inline]
+fn arj_m4_encode_len(bw: &mut BitWriter<'_>, val: u32) {
+    // val in 1..=254; literals are written directly as 9 bits (0 + byte).
+    let width = 31 - (val + 1).leading_zeros();
+    let plus = (1u32 << width) - 1;
+    let rem = val - plus;
+    if width < 7 {
+        let code = (plus << (width + 1)) | rem;
+        bw.put(code, width * 2 + 1);
+    } else {
+        bw.put((127u32 << 7) | rem, 14);
     }
-    // width == 7: no trailing 0 bit!
-    bw.write_code(7, val - plus);
 }
 
-unsafe fn arj_m4_encode_ptr(bw: &mut BitWriter<'_>, offset: u32) {
-    // offset in 0..15871
-    let mut plus: u32 = 0;
-    let mut pwr: u32 = 1u32 << 9;
-    for width in 9u32..13u32 {
-        if offset < plus + pwr {
-            bw.write_code(1, 0u32);
-            bw.write_code(width as i32, offset - plus);
-            return;
-        }
-        bw.write_code(1, 1u32);
-        plus += pwr;
-        pwr <<= 1u32;
+#[inline]
+fn arj_m4_encode_ptr(bw: &mut BitWriter<'_>, offset: u32) {
+    // offset in 0..=15871
+    if offset < 512 {
+        bw.put(offset, 10);
+    } else if offset < 1536 {
+        bw.put((2u32 << 10) | (offset - 512), 12);
+    } else if offset < 3584 {
+        bw.put((6u32 << 11) | (offset - 1536), 14);
+    } else if offset < 7680 {
+        bw.put((14u32 << 12) | (offset - 3584), 16);
+    } else {
+        bw.put((15u32 << 13) | (offset - 7680), 17);
     }
-    // width == 13: no trailing 0 bit!
-    bw.write_code(13, offset - plus);
 }
 
 unsafe fn arj_compress_m4(
@@ -468,24 +786,21 @@ unsafe fn arj_compress_m4(
     bytes: &mut Vec<u8>,
     span: *mut KramProgSpan,
 ) -> bool {
-    let max_win: usize = 15872;
     let max_chain: i32 = 16;
+    let prev_len = if len <= ARJ_M4_WIN {
+        len
+    } else {
+        ARJ_M4_RING
+    };
     // Each chain link is written before its position becomes a head.
-    let head: *mut i32 = malloc(
-        (((1u32 << 15) as usize + (if len < max_win { len } else { max_win })) as u64
-            * size_of::<i32>() as u64) as usize,
-    )
-    .cast::<i32>();
+    let head: *mut i32 =
+        malloc(((1usize << 15) + prev_len) * size_of::<i32>()).cast::<i32>();
     if head.is_null() {
         return false;
     }
-    let prev: *mut i32 = head.wrapping_add((1u32 << 15) as usize);
-    {
-        let mut i: usize = 0;
-        while i < (1u32 << 15) as usize {
-            *head.wrapping_add(i) = -1;
-            i += 1usize;
-        }
+    let prev: *mut i32 = head.add(1usize << 15);
+    for i in 0..(1usize << 15) {
+        *head.add(i) = -1;
     }
     let mut bw = BitWriter::bounded(bytes, len);
     let mut pos: usize = 0;
@@ -494,69 +809,60 @@ unsafe fn arj_compress_m4(
         let mut best_len: usize = 0;
         let mut best_dist: usize = 0;
         if pos + 3usize <= len {
-            let h: u32 = arj_hash3(src.wrapping_add(pos));
-            let mut cur: i32 = *head.wrapping_add(h as usize);
-            let mut max_l: usize = len - pos;
-            if max_l > ARJ_MAXMATCH as usize {
-                max_l = ARJ_MAXMATCH as usize;
-            }
-            let mut steps: i32 = 0;
-            'cycle3: while cur >= 0
-                && ({
-                    let before = steps;
-                    steps += 1;
-                    before
-                }) < max_chain
-            {
-                let dist: usize = pos - cur as usize;
-                if dist > max_win {
-                    break 'cycle3;
+            let b = src.add(pos);
+            let h = arj_hash3(b) as usize;
+            let old_head = *head.add(h);
+            let mut cur = old_head;
+            let max_l = (len - pos).min(ARJ_MAXMATCH);
+            let b01 = rd_u16le(b);
+            let b2 = *b.add(2);
+            let mut tail_b = *b;
+            let mut steps = 0;
+            while cur >= 0 && steps < max_chain {
+                steps += 1;
+                let cur_u = cur as usize;
+                let dist = pos - cur_u;
+                if dist > ARJ_M4_WIN {
+                    break;
                 }
-                let a: *mut u8 = src.wrapping_offset(cur as isize);
-                let b: *mut u8 = src.wrapping_add(pos);
-                if *a.add(best_len) == *b.add(best_len)
-                    && rd_u16le(a) == rd_u16le(b)
-                    && *a.add(2) == *b.add(2)
-                {
-                    let ml: usize = kram_match_len(a, b, 3usize, max_l);
+                let a = src.add(cur_u);
+                if *a.add(best_len) == tail_b && rd_u16le(a) == b01 && *a.add(2) == b2 {
+                    let ml = kram_match_len(a, b, 3usize, max_l);
                     if ml > best_len {
                         best_len = ml;
                         best_dist = dist;
                         if ml == max_l {
-                            break 'cycle3;
+                            break;
                         }
+                        tail_b = *b.add(best_len);
                     }
                 }
-                cur = *prev.wrapping_add(cur as usize % max_win);
+                cur = *prev.add(cur_u & ARJ_M4_MASK);
             }
-            *prev.wrapping_add(pos % max_win) = *head.wrapping_add(h as usize);
-            *head.wrapping_add(h as usize) = pos as i32;
+            *prev.add(pos & ARJ_M4_MASK) = old_head;
+            *head.add(h) = pos as i32;
         }
         if best_len >= 3usize {
-            arj_m4_encode_len(&mut bw, (best_len - 3usize + 1usize) as u32);
-            arj_m4_encode_ptr(&mut bw, (best_dist - 1usize) as u32);
-            {
-                let mut k: usize = 1;
-                while k < best_len && pos + k + 3usize <= len {
-                    let h: u32 = arj_hash3(src.wrapping_add(pos).wrapping_add(k));
-                    *prev.wrapping_add((pos + k) % max_win) = *head.wrapping_add(h as usize);
-                    *head.wrapping_add(h as usize) = (pos + k) as i32;
-                    k += 1usize;
-                }
+            arj_m4_encode_len(&mut bw, (best_len - 2) as u32);
+            arj_m4_encode_ptr(&mut bw, (best_dist - 1) as u32);
+            let mut k: usize = 1;
+            while k < best_len && pos + k + 3usize <= len {
+                let pk = pos + k;
+                let h = arj_hash3(src.add(pk)) as usize;
+                *prev.add(pk & ARJ_M4_MASK) = *head.add(h);
+                *head.add(h) = pk as i32;
+                k += 1;
             }
             pos += best_len;
         } else {
-            arj_m4_encode_len(&mut bw, 0u32);
-            bw.write_code(8, *src.wrapping_add(pos) as u32);
+            bw.put(u32::from(*src.add(pos)), 9);
             pos += 1usize;
         }
-        if pos - last_rep >= 131072 {
-            if bw.full() {
-                break;
-            }
-            if !span.is_null() {
-                kram_prog_span_add(span, (pos - last_rep) as u64);
-            }
+        if bw.full() {
+            break;
+        }
+        if !span.is_null() && pos - last_rep >= 131072 {
+            kram_prog_span_add(span, (pos - last_rep) as u64);
             last_rep = pos;
         }
     }
@@ -568,319 +874,202 @@ unsafe fn arj_compress_m4(
     true
 }
 
-unsafe fn arj_offset_to_psym(offset: u32, out_ebits: *mut i32, out_extra: *mut u32) -> i32 {
-    if offset == 0u32 {
-        *out_ebits = 0;
-        *out_extra = 0u32;
-        return 0;
+#[inline]
+fn arj_offset_psym(offset: u32) -> usize {
+    if offset < 2 {
+        offset as usize
+    } else {
+        (32 - offset.leading_zeros()) as usize
     }
-    if offset == 1u32 {
-        *out_ebits = 0;
-        *out_extra = 0u32;
-        return 1;
-    }
-    let mut eb: i32 = 0;
-    let mut v: u32 = offset;
-    while ({
-        v >>= 1;
-        v
-    }) != 0
-    {
-        eb += 1;
-    }
-    *out_ebits = eb;
-    *out_extra = offset - (1u32 << eb);
-    eb + 1
 }
 
-unsafe fn arj_write_pt_len(
+fn arj_write_pt_len(
     bw: &mut BitWriter<'_>,
-    lens: *mut u8,
-    nn: i32,
-    nbit: i32,
-    i_special: i32,
+    lens: &[u8],
+    nn: usize,
+    nbit: u32,
+    i_special: usize,
     const_sym: i32,
 ) {
     if const_sym >= 0 {
-        bw.write_code(nbit, 0u32);
-        bw.write_code(nbit, const_sym as u32);
+        bw.put(0, nbit);
+        bw.put(const_sym as u32, nbit);
         return;
     }
-    let mut n: i32 = nn;
-    while n > 0 && *lens.wrapping_offset((n - 1) as isize) == 0 {
+    let mut n = nn;
+    while n > 0 && lens[n - 1] == 0 {
         n -= 1;
     }
-    bw.write_code(nbit, n as u32);
-    let mut i: i32 = 0;
+    bw.put(n as u32, nbit);
+    let mut i = 0usize;
     while i < n {
-        let c: i32 = *lens.wrapping_offset(
-            ({
-                let before = i;
-                i += 1;
-                before
-            }) as isize,
-        ) as i32;
+        let c = u32::from(lens[i]);
+        i += 1;
         if c < 7 {
-            bw.write_code(3, c as u32);
+            bw.put(c, 3);
         } else {
-            bw.write_code(3, 7u32);
-            {
-                let mut k: i32 = 0;
-                while k < c - 7 {
-                    bw.write_code(1, 1u32);
-                    k += 1;
-                }
-            }
-            bw.write_code(1, 0u32);
+            let ones = c - 7;
+            let code = ((1u32 << (ones + 3)) - 1) << 1;
+            bw.put(code, ones + 4);
         }
         if i == i_special {
-            let mut z: i32 = 0;
-            while z < 3 && i < n && *lens.wrapping_offset(i as isize) == 0 {
+            let mut z = 0u32;
+            while z < 3 && i < n && lens[i] == 0 {
                 z += 1;
                 i += 1;
             }
-            bw.write_code(2, z as u32);
+            bw.put(z, 2);
         }
     }
 }
 
-unsafe fn arj_emit_m1_block(bw: &mut BitWriter<'_>, toks: *mut ArjTok, ntoks: usize) {
-    let mut c_freq: [u32; 510] = [0; 510];
-    let mut p_freq: [u32; 17] = [0; 17];
-    let mut c_active: i32 = 0;
-    let mut c_only: i32 = -1;
-    let mut p_active: i32 = 0;
-    let mut p_only: i32 = -1;
-    for i in 0..ntoks {
-        *(c_freq.as_mut_ptr()).wrapping_add((*toks.wrapping_add(i)).sym as usize) += 1u32;
-        if (*toks.wrapping_add(i)).sym as i32 >= 256 {
-            let mut eb: i32 = 0;
-            let mut ex: u32 = 0;
-            let ps: i32 = arj_offset_to_psym(
-                (*toks.wrapping_add(i)).offset as u32,
-                &raw mut eb,
-                &raw mut ex,
-            );
-            *(p_freq.as_mut_ptr()).wrapping_offset(ps as isize) += 1u32;
+fn arj_emit_m1_block(bw: &mut BitWriter<'_>, toks: &[u32]) {
+    let mut c_freq = [0u32; 510];
+    let mut p_freq = [0u32; 17];
+    for &tok in toks {
+        let s = (tok & 0xffff) as usize;
+        c_freq[s] += 1;
+        if s >= 256 {
+            let ps = arj_offset_psym(tok >> 16);
+            p_freq[ps] += 1;
         }
     }
-    for i in 0..510usize {
-        if *(c_freq.as_mut_ptr()).wrapping_add(i) != 0 {
+    let mut c_active = 0u32;
+    let mut c_only = -1i32;
+    for (i, &f) in c_freq.iter().enumerate() {
+        if f != 0 {
             c_active += 1;
             c_only = i as i32;
         }
     }
-    for i in 0..17usize {
-        if *(p_freq.as_mut_ptr()).wrapping_add(i) != 0 {
+    let mut p_active = 0u32;
+    let mut p_only = -1i32;
+    for (i, &f) in p_freq.iter().enumerate() {
+        if f != 0 {
             p_active += 1;
             p_only = i as i32;
         }
     }
-    let mut c_len: [u8; 510] = [0; 510];
-    let mut c_code: [u32; 510] = [0; 510];
-    let mut p_len: [u8; 17] = [0; 17];
-    let mut p_code: [u32; 17] = [0; 17];
-    memset(c_len.as_mut_ptr() as *mut c_void, 0, size_of::<[u8; 510]>());
-    memset(
-        c_code.as_mut_ptr() as *mut c_void,
-        0,
-        size_of::<[u32; 510]>(),
-    );
-    memset(p_len.as_mut_ptr() as *mut c_void, 0, size_of::<[u8; 17]>());
-    memset(
-        p_code.as_mut_ptr() as *mut c_void,
-        0,
-        size_of::<[u32; 17]>(),
-    );
-    let c_const: i32 = if c_active <= 1 {
-        if c_only >= 0 {
-            c_only
-        } else {
-            0
-        }
-    } else {
-        -1
-    };
-    let p_const: i32 = if p_active <= 1 {
-        if p_only >= 0 {
-            p_only
-        } else {
-            0
-        }
-    } else {
-        -1
-    };
+    let mut c_len = [0u8; 510];
+    let mut c_code = [0u32; 510];
+    let mut p_len = [0u8; 17];
+    let mut p_code = [0u32; 17];
+    let c_const = if c_active <= 1 { c_only.max(0) } else { -1 };
+    let p_const = if p_active <= 1 { p_only.max(0) } else { -1 };
     if c_const < 0 {
-        kram_huff_build_lengths(c_freq.as_mut_ptr(), 510usize, 16, c_len.as_mut_ptr(), false);
-        kram_huff_build_codes(c_len.as_mut_ptr(), 510usize, 16, c_code.as_mut_ptr());
+        kram_huff_build_lengths(&c_freq, 16, &mut c_len, false);
+        kram_huff_build_codes(&c_len, 16, &mut c_code);
     }
     if p_const < 0 {
-        kram_huff_build_lengths(p_freq.as_mut_ptr(), 17usize, 16, p_len.as_mut_ptr(), false);
-        kram_huff_build_codes(p_len.as_mut_ptr(), 17usize, 16, p_code.as_mut_ptr());
+        kram_huff_build_lengths(&p_freq, 16, &mut p_len, false);
+        kram_huff_build_codes(&p_len, 16, &mut p_code);
     }
     // Block size (16 bits)
-    bw.write_code(16, ntoks as u32);
+    bw.put(toks.len() as u32, 16);
     // Encode pt_len + c_len
     if c_const >= 0 {
         // Empty dummy pt_len (const 0) + const c_len
-        arj_write_pt_len(bw, ptr::null_mut::<u8>(), 19, 5, 3, 0);
-        bw.write_code(9, 0u32);
-        bw.write_code(9, c_const as u32);
+        arj_write_pt_len(bw, &[], 19, 5, 3, 0);
+        bw.put(0, 9);
+        bw.put(c_const as u32, 9);
     } else {
-        let mut cn: i32 = 510;
-        while cn > 0 && *(&raw mut c_len as *mut u8).wrapping_offset((cn - 1) as isize) == 0 {
+        let mut cn = 510usize;
+        while cn > 0 && c_len[cn - 1] == 0 {
             cn -= 1;
         }
-        // RLE-encode c_len[0..cn-1] into pt tokens
-        let mut rle_sym: [u8; 510] = [0; 510];
-        let mut rle_ex: [u16; 510] = [0; 510];
-        let mut nrle: usize = 0;
-        let mut pt_freq: [u32; 19] = [0; 19];
-        let mut i: i32 = 0;
+        // RLE-encode c_len[0..cn] into pt tokens
+        let mut rle_sym = [0u8; 510];
+        let mut rle_ex = [0u16; 510];
+        let mut nrle = 0usize;
+        let mut pt_freq = [0u32; 19];
+        let mut i = 0usize;
         while i < cn {
-            if *(&raw mut c_len as *mut u8).wrapping_offset(i as isize) == 0 {
-                let mut z: i32 = 0;
-                while i + z < cn
-                    && *(&raw mut c_len as *mut u8).wrapping_offset((i + z) as isize) == 0
-                {
+            if c_len[i] == 0 {
+                let mut z = 0usize;
+                while i + z < cn && c_len[i + z] == 0 {
                     z += 1;
                 }
-                while z > 0 {
-                    if z >= 20 {
-                        let run: i32 = if z > 531 { 531 } else { z };
-                        *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 2u8;
-                        *(rle_ex.as_mut_ptr()).wrapping_add({
-                            let before = nrle;
-                            nrle += 1;
-                            before
-                        }) = (run - 20) as u16;
-                        pt_freq[2] += 1u32;
-                        z -= run;
-                    } else if z >= 3 {
-                        let run: i32 = if z > 18 { 18 } else { z };
-                        *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 1u8;
-                        *(rle_ex.as_mut_ptr()).wrapping_add({
-                            let before = nrle;
-                            nrle += 1;
-                            before
-                        }) = (run - 3) as u16;
-                        pt_freq[1] += 1u32;
-                        z -= run;
+                let mut rem = z;
+                while rem > 0 {
+                    if rem >= 20 {
+                        let run = rem.min(531);
+                        rle_sym[nrle] = 2;
+                        rle_ex[nrle] = (run - 20) as u16;
+                        nrle += 1;
+                        pt_freq[2] += 1;
+                        rem -= run;
+                    } else if rem >= 3 {
+                        let run = rem.min(18);
+                        rle_sym[nrle] = 1;
+                        rle_ex[nrle] = (run - 3) as u16;
+                        nrle += 1;
+                        pt_freq[1] += 1;
+                        rem -= run;
                     } else {
-                        *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 0u8;
-                        *(rle_ex.as_mut_ptr()).wrapping_add({
-                            let before = nrle;
-                            nrle += 1;
-                            before
-                        }) = 0u16;
-                        pt_freq[0] += 1u32;
-                        z -= 1;
+                        rle_sym[nrle] = 0;
+                        rle_ex[nrle] = 0;
+                        nrle += 1;
+                        pt_freq[0] += 1;
+                        rem -= 1;
                     }
                 }
-                while i < cn && *(&raw mut c_len as *mut u8).wrapping_offset(i as isize) == 0 {
-                    i += 1;
-                }
+                i += z;
             } else {
-                let s: u8 = (*(c_len.as_mut_ptr()).wrapping_offset(
-                    ({
-                        let before = i;
-                        i += 1;
-                        before
-                    }) as isize,
-                ) as i32
-                    + 2) as u8;
-                *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = s;
-                *(rle_ex.as_mut_ptr()).wrapping_add({
-                    let before = nrle;
-                    nrle += 1;
-                    before
-                }) = 0u16;
-                *(pt_freq.as_mut_ptr()).wrapping_add(s as usize) += 1u32;
+                let s = c_len[i] + 2;
+                i += 1;
+                rle_sym[nrle] = s;
+                rle_ex[nrle] = 0;
+                nrle += 1;
+                pt_freq[usize::from(s)] += 1;
             }
         }
-        let mut pt_active: i32 = 0;
-        let mut pt_only: i32 = -1;
-        for k in 0..19usize {
-            if *(pt_freq.as_mut_ptr()).wrapping_add(k) != 0 {
+        let mut pt_active = 0u32;
+        let mut pt_only = -1i32;
+        for (k, &f) in pt_freq.iter().enumerate() {
+            if f != 0 {
                 pt_active += 1;
                 pt_only = k as i32;
             }
         }
-        let pt_const: i32 = if pt_active <= 1 {
-            if pt_only >= 0 {
-                pt_only
-            } else {
-                0
-            }
-        } else {
-            -1
-        };
-        let mut pt_len: [u8; 19] = [0; 19];
-        let mut pt_code: [u32; 19] = [0; 19];
-        memset(pt_len.as_mut_ptr() as *mut c_void, 0, size_of::<[u8; 19]>());
-        memset(
-            pt_code.as_mut_ptr() as *mut c_void,
-            0,
-            size_of::<[u32; 19]>(),
-        );
+        let pt_const = if pt_active <= 1 { pt_only.max(0) } else { -1 };
+        let mut pt_len = [0u8; 19];
+        let mut pt_code = [0u32; 19];
         if pt_const < 0 {
-            kram_huff_build_lengths(
-                pt_freq.as_mut_ptr(),
-                19usize,
-                16,
-                pt_len.as_mut_ptr(),
-                false,
-            );
-            kram_huff_build_codes(pt_len.as_mut_ptr(), 19usize, 16, pt_code.as_mut_ptr());
+            kram_huff_build_lengths(&pt_freq, 16, &mut pt_len, false);
+            kram_huff_build_codes(&pt_len, 16, &mut pt_code);
         }
-        arj_write_pt_len(bw, pt_len.as_mut_ptr(), 19, 5, 3, pt_const);
-        bw.write_code(9, cn as u32);
-        {
-            let mut k: usize = 0;
-            while k < nrle {
-                let s: u8 = *(rle_sym.as_mut_ptr()).wrapping_add(k);
-                if pt_const < 0 {
-                    bw.write_code(
-                        *(pt_len.as_mut_ptr()).wrapping_add(s as usize) as i32,
-                        *(pt_code.as_mut_ptr()).wrapping_add(s as usize),
-                    );
-                }
-                if s as i32 == 1 {
-                    bw.write_code(4, *(rle_ex.as_mut_ptr()).wrapping_add(k) as u32);
-                } else if s as i32 == 2 {
-                    bw.write_code(9, *(rle_ex.as_mut_ptr()).wrapping_add(k) as u32);
-                }
-                k += 1usize;
+        arj_write_pt_len(bw, &pt_len, 19, 5, 3, pt_const);
+        bw.put(cn as u32, 9);
+        for k in 0..nrle {
+            let s = usize::from(rle_sym[k]);
+            if pt_const < 0 {
+                bw.put(pt_code[s], u32::from(pt_len[s]));
+            }
+            if s == 1 {
+                bw.put(u32::from(rle_ex[k]), 4);
+            } else if s == 2 {
+                bw.put(u32::from(rle_ex[k]), 9);
             }
         }
     }
     // Encode p_len
-    arj_write_pt_len(bw, p_len.as_mut_ptr(), 17, 5, -1, p_const);
+    arj_write_pt_len(bw, &p_len, 17, 5, usize::MAX, p_const);
     // Emit block tokens
-    for i in 0..ntoks {
-        let s: u16 = (*toks.wrapping_add(i)).sym;
+    for &tok in toks {
+        let s = (tok & 0xffff) as usize;
         if c_const < 0 {
-            bw.write_code(
-                *(c_len.as_mut_ptr()).wrapping_add(s as usize) as i32,
-                *(c_code.as_mut_ptr()).wrapping_add(s as usize),
-            );
+            bw.put(c_code[s], u32::from(c_len[s]));
         }
-        if s as i32 >= 256 {
-            let mut eb: i32 = 0;
-            let mut ex: u32 = 0;
-            let ps: i32 = arj_offset_to_psym(
-                (*toks.wrapping_add(i)).offset as u32,
-                &raw mut eb,
-                &raw mut ex,
-            );
+        if s >= 256 {
+            let off = tok >> 16;
+            let ps = arj_offset_psym(off);
             if p_const < 0 {
-                bw.write_code(
-                    *(p_len.as_mut_ptr()).wrapping_offset(ps as isize) as i32,
-                    *(p_code.as_mut_ptr()).wrapping_offset(ps as isize),
-                );
+                bw.put(p_code[ps], u32::from(p_len[ps]));
             }
-            if eb > 0 {
-                bw.write_code(eb, ex);
+            if ps >= 2 {
+                let eb = (ps - 1) as u32;
+                let ex = off - (1u32 << eb);
+                bw.put(ex, eb);
             }
         }
     }
@@ -893,101 +1082,92 @@ unsafe fn arj_compress_m1(
     bytes: &mut Vec<u8>,
     span: *mut KramProgSpan,
 ) -> bool {
-    let max_win: usize = ARJ_DDICSIZ as usize;
-    let blk_cap: usize = 16384;
-    let head: *mut i32 = malloc(
-        (((1u32 << 15) as usize + (if len < max_win { len } else { max_win })) as u64
-            * size_of::<i32>() as u64) as usize,
-    )
-    .cast::<i32>();
-    let toks: *mut ArjTok = malloc(
-        ((if len < blk_cap { len } else { blk_cap }) as u64 * size_of::<ArjTok>() as u64) as usize,
-    )
-    .cast::<ArjTok>();
-    if head.is_null() || toks.is_null() {
+    let prev_len = if len <= ARJ_DDICSIZ { len } else { ARJ_M1_RING };
+    let mut tok_cap = if len >= 131_072 {
+        ARJ_M1_BLK_CAP
+    } else {
+        len.min(4096)
+    };
+    let head: *mut i32 =
+        malloc(((1usize << 15) + prev_len) * size_of::<i32>()).cast::<i32>();
+    let mut toks = Vec::<u32>::new();
+    if head.is_null() || toks.try_reserve_exact(tok_cap).is_err() {
         free(head.cast::<c_void>());
-        free(toks.cast::<c_void>());
         return false;
     }
-    let prev: *mut i32 = head.wrapping_add((1u32 << 15) as usize);
-    {
-        let mut i: usize = 0;
-        while i < (1u32 << 15) as usize {
-            *head.wrapping_add(i) = -1;
-            i += 1usize;
-        }
+    let prev: *mut i32 = head.add(1usize << 15);
+    for i in 0..(1usize << 15) {
+        *head.add(i) = -1;
     }
     let mut bw = BitWriter::bounded(bytes, len);
-    let mut ntoks: usize = 0;
     let mut pos: usize = 0;
     let mut last_rep: usize = 0;
     while pos < len {
         let mut best_len: usize = 0;
         let mut best_dist: usize = 0;
         if pos + 3usize <= len {
-            let h: u32 = arj_hash3(src.wrapping_add(pos));
-            let mut cur: i32 = *head.wrapping_add(h as usize);
-            let mut max_l: usize = len - pos;
-            if max_l > ARJ_MAXMATCH as usize {
-                max_l = ARJ_MAXMATCH as usize;
-            }
-            let mut steps: i32 = 0;
-            'cycle3: while cur >= 0
-                && ({
-                    let before = steps;
-                    steps += 1;
-                    before
-                }) < max_chain
-            {
-                let dist: usize = pos - cur as usize;
-                if dist > max_win {
-                    break 'cycle3;
+            let b = src.add(pos);
+            let h = arj_hash3(b) as usize;
+            let old_head = *head.add(h);
+            let mut cur = old_head;
+            let max_l = (len - pos).min(ARJ_MAXMATCH);
+            let b01 = rd_u16le(b);
+            let b2 = *b.add(2);
+            let mut tail_b = *b;
+            let mut steps = 0;
+            while cur >= 0 && steps < max_chain {
+                steps += 1;
+                let cur_u = cur as usize;
+                let dist = pos - cur_u;
+                if dist > ARJ_DDICSIZ {
+                    break;
                 }
-                let a: *mut u8 = src.wrapping_offset(cur as isize);
-                let b: *mut u8 = src.wrapping_add(pos);
-                if *a.add(best_len) == *b.add(best_len)
-                    && rd_u16le(a) == rd_u16le(b)
-                    && *a.add(2) == *b.add(2)
-                {
-                    let ml: usize = kram_match_len(a, b, 3usize, max_l);
+                let a = src.add(cur_u);
+                if *a.add(best_len) == tail_b && rd_u16le(a) == b01 && *a.add(2) == b2 {
+                    let ml = kram_match_len(a, b, 3usize, max_l);
                     if ml > best_len {
                         best_len = ml;
                         best_dist = dist;
                         if ml == max_l {
-                            break 'cycle3;
+                            break;
                         }
+                        tail_b = *b.add(best_len);
                     }
                 }
-                cur = *prev.wrapping_add(cur as usize % max_win);
+                cur = *prev.add(cur_u & ARJ_M1_MASK);
             }
-            *prev.wrapping_add(pos % max_win) = *head.wrapping_add(h as usize);
-            *head.wrapping_add(h as usize) = pos as i32;
+            *prev.add(pos & ARJ_M1_MASK) = old_head;
+            *head.add(h) = pos as i32;
         }
         if best_len >= 3usize {
-            (*toks.wrapping_add(ntoks)).sym = (best_len + (256u32 - 3u32) as usize) as u16;
-            (*toks.wrapping_add(ntoks)).offset = (best_dist - 1usize) as u16;
-            ntoks += 1usize;
-            {
-                let mut k: usize = 1;
-                while k < best_len && pos + k + 3usize <= len {
-                    let h: u32 = arj_hash3(src.wrapping_add(pos).wrapping_add(k));
-                    *prev.wrapping_add((pos + k) % max_win) = *head.wrapping_add(h as usize);
-                    *head.wrapping_add(h as usize) = (pos + k) as i32;
-                    k += 1usize;
-                }
+            toks.push((((best_dist - 1) as u32) << 16) | ((best_len + 253) as u32));
+            let mut k: usize = 1;
+            while k < best_len && pos + k + 3usize <= len {
+                let pk = pos + k;
+                let h = arj_hash3(src.add(pk)) as usize;
+                *prev.add(pk & ARJ_M1_MASK) = *head.add(h);
+                *head.add(h) = pk as i32;
+                k += 1;
             }
             pos += best_len;
         } else {
-            (*toks.wrapping_add(ntoks)).sym = *src.wrapping_add(pos) as u16;
-            (*toks.wrapping_add(ntoks)).offset = 0u16;
-            ntoks += 1usize;
+            toks.push(u32::from(*src.add(pos)));
             pos += 1usize;
         }
-        if ntoks == blk_cap {
-            arj_emit_m1_block(&mut bw, toks, ntoks);
-            ntoks = 0;
-            if bw.full() {
-                break;
+        if toks.len() == tok_cap {
+            if tok_cap == ARJ_M1_BLK_CAP {
+                arj_emit_m1_block(&mut bw, &toks);
+                toks.clear();
+                if bw.full() {
+                    break;
+                }
+            } else if pos < len {
+                let next_cap = (tok_cap * 2).min(ARJ_M1_BLK_CAP);
+                if toks.try_reserve_exact(next_cap - toks.len()).is_err() {
+                    free(head.cast::<c_void>());
+                    return false;
+                }
+                tok_cap = next_cap;
             }
         }
         if !span.is_null() && pos - last_rep >= 131072usize {
@@ -995,14 +1175,13 @@ unsafe fn arj_compress_m1(
             last_rep = pos;
         }
     }
-    if ntoks > 0usize {
-        arj_emit_m1_block(&mut bw, toks, ntoks);
+    if !toks.is_empty() && !bw.full() {
+        arj_emit_m1_block(&mut bw, &toks);
     }
     if !span.is_null() && len > last_rep {
         kram_prog_span_add(span, (len - last_rep) as u64);
     }
     bw.finish();
-    free(toks.cast::<c_void>());
     free(head.cast::<c_void>());
     true
 }
@@ -1621,30 +1800,46 @@ unsafe fn arj_read_entry(
     if !dir.is_null() && !buffered && !kram_output_open(&mut file, dst.as_mut_ptr()) {
         return false;
     }
-    let mut bits = ArjBits::new(r#in, &*e);
-    let result =
-        ArjOutput::new(size, file.fp, buffered || !preview.is_null()).and_then(|mut buffer| {
-            let crc = buffer.decode(&mut bits, (*e).method)?;
-            Some((buffer.data, crc))
-        });
-    let ok = if let Some((data, crc)) = result {
-        if arj_crc_matches(e, crc) {
-            if buffered {
-                return write_verified(dst.as_mut_ptr(), &data);
-            } else if !preview.is_null() {
-                *preview = KramBuf::from_vec(data);
+    let need_buf = buffered || !preview.is_null();
+    let ok = if let Some(mut bits) = ArjBits::new(r#in, &*e) {
+        if need_buf || size <= HISTORY {
+            if let Some((data, crc)) = arj_decode_contiguous(&mut bits, (*e).method, size) {
+                if arj_crc_matches(e, crc) {
+                    if buffered {
+                        return write_verified(dst.as_mut_ptr(), &data);
+                    } else if !preview.is_null() {
+                        *preview = KramBuf::from_vec(data);
+                        true
+                    } else if !file.fp.is_null() {
+                        data.is_empty()
+                            || fwrite(data.as_ptr().cast(), 1, data.len(), file.fp) == data.len()
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            } else {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Error: ARJ decompress failed (method %u) on %s\n"),
+                    (*e).method as i32,
+                    (*e).name
+                );
+                false
             }
-            true
+        } else if let Some(crc) = arj_decode_ring(&mut bits, (*e).method, size, file.fp) {
+            arj_crc_matches(e, crc)
         } else {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: ARJ decompress failed (method %u) on %s\n"),
+                (*e).method as i32,
+                (*e).name
+            );
             false
         }
     } else {
-        fprintf!(
-            error_stream(),
-            cstr!("Error: ARJ decompress failed (method %u) on %s\n"),
-            (*e).method as i32,
-            (*e).name
-        );
         false
     };
     if dir.is_null() || buffered {
@@ -1689,9 +1884,8 @@ pub(crate) unsafe fn arj_arc_unpack(
         arj_close(&raw mut r);
         return false;
     }
-    // A reader holds at most 64 KiB of input, 128 KiB plus one
-    // match of output, and three Huffman tables. A large file no longer
-    // takes the entire worker budget.
+    // A reader holds at most 64 KiB of input, a 64 KiB ring buffer, and
+    // ~4.8 KiB of Huffman tables. A large file no longer takes the whole budget.
     let limit = (kram_format_budget(8) / (256 * 1024)).clamp(1, 32) as i32;
     let lanes = limit.min(16).min(kram_cpu_count().max(1)) as usize;
     // Only verification can reorder these records in place. Stored files
@@ -1941,21 +2135,26 @@ pub(crate) unsafe fn arj_arc_extract_one(
 mod tests {
     use super::*;
 
+    #[inline]
+    fn tok(sym: u16, offset: u16) -> u32 {
+        (u32::from(offset) << 16) | u32::from(sym)
+    }
+
     // Assemble the reference output one byte at a time, independently of
-    // the reader's combined lookups and sliding history.
-    fn block(bits: &mut BitWriter<'_>, tokens: &mut [ArjTok], plain: &mut Vec<u8>) {
-        for token in &*tokens {
-            if token.sym < 256 {
-                plain.push(token.sym as u8);
+    // the reader's combined lookups and 64 KiB circular ring buffer.
+    fn block(bits: &mut BitWriter<'_>, tokens: &[u32], plain: &mut Vec<u8>) {
+        for &token in tokens {
+            let sym = (token & 0xffff) as u16;
+            let offset = (token >> 16) as usize;
+            if sym < 256 {
+                plain.push(sym as u8);
             } else {
-                for _ in 0..token.sym - 253 {
-                    plain.push(plain[plain.len() - 1 - token.offset as usize]);
+                for _ in 0..sym - 253 {
+                    plain.push(plain[plain.len() - 1 - offset]);
                 }
             }
         }
-        unsafe {
-            arj_emit_m1_block(bits, tokens.as_mut_ptr(), tokens.len());
-        }
+        arj_emit_m1_block(bits, tokens);
     }
 
     #[test]
@@ -1963,76 +2162,86 @@ mod tests {
         let mut plain = Vec::new();
         let mut packed = Vec::new();
         let mut bits = BitWriter::new(&mut packed);
-        let mut literals: Vec<_> = (0..16384)
-            .map(|i| ArjTok {
-                sym: ((i * 77) % 251) as u16,
-                offset: 0,
-            })
+        let literals: Vec<u32> = (0..16384)
+            .map(|i| tok(((i * 77) % 251) as u16, 0))
             .collect();
         for _ in 0..7 {
-            block(&mut bits, &mut literals, &mut plain);
+            block(&mut bits, &literals, &mut plain);
         }
-        block(&mut bits, &mut literals[..16383], &mut plain);
+        block(&mut bits, &literals[..16383], &mut plain);
         assert_eq!(plain.len(), 2 * HISTORY - 1);
         // Decode a literal and a maximum-length, maximum-distance match
-        // together just as the output becomes ready to flush.
-        block(
-            &mut bits,
-            &mut [
-                ArjTok { sym: 97, offset: 0 },
-                ArjTok {
-                    sym: 509,
-                    offset: 65535,
-                },
-            ],
-            &mut plain,
-        );
+        // together just as the ring buffer wraps across 65536.
+        block(&mut bits, &[tok(97, 0), tok(509, 65535)], &mut plain);
         let mut matches = Vec::new();
-        for bit in 0..=16 {
-            for n in [3, 4, 17, 255, 256] {
-                matches.push(ArjTok {
-                    sym: bit,
-                    offset: 0,
-                });
-                matches.push(ArjTok {
-                    sym: n + 253,
-                    offset: ((1u32 << bit) - 1) as u16,
-                });
+        for bit in 0..=16u16 {
+            for n in [3u16, 4, 17, 255, 256] {
+                matches.push(tok(bit, 0));
+                matches.push(tok(n + 253, ((1u32 << bit) - 1) as u16));
             }
         }
-        block(&mut bits, &mut matches, &mut plain);
-        block(
-            &mut bits,
-            &mut [ArjTok { sym: 97, offset: 0 }; 3],
-            &mut plain,
-        );
-        block(&mut bits, &mut literals[..9], &mut plain);
+        block(&mut bits, &matches, &mut plain);
+        block(&mut bits, &[tok(97, 0); 3], &mut plain);
+        block(&mut bits, &literals[..9], &mut plain);
         bits.finish();
-        packed.resize(packed.len().next_multiple_of(4), 0);
         let expected = unsafe { kram_crc32(plain.as_mut_ptr(), plain.len()) };
-        for preview in [false, true] {
-            let mut input = ArjBits {
-                input: ptr::null_mut(),
-                offset: 0,
-                left: 0,
-                words: packed
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u32::from_ne_bytes)
-                    .collect(),
-                next: 0,
-                end: packed.len() / 4,
-                bits: 0,
-                count: 0,
+
+        let mut input = ArjBits::from_slice(&packed);
+        let (decoded, crc) =
+            unsafe { arj_decode_contiguous(&mut input, 1, plain.len()).unwrap() };
+        assert_eq!(crc, expected);
+        assert_eq!(decoded, plain);
+
+        let mut ring_input = ArjBits::from_slice(&packed);
+        let ring_crc =
+            unsafe { arj_decode_ring(&mut ring_input, 1, plain.len(), ptr::null_mut()).unwrap() };
+        assert_eq!(ring_crc, expected);
+
+        // Truncation by 1 byte must be rejected cleanly by pad_bits tracking.
+        let mut trunc_input = ArjBits::from_slice(&packed[..packed.len() - 1]);
+        assert!(unsafe { arj_decode_ring(&mut trunc_input, 1, plain.len(), ptr::null_mut()) }.is_none());
+    }
+
+    #[test]
+    fn m1_and_m4_roundtrip_across_window_and_ring_wrap() {
+        let n = 75_000usize;
+        let mut src = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = if (i / 17) % 5 == 0 {
+                65 + (i % 7)
+            } else if i >= 26600 && i < 26700 {
+                usize::from(src[i - 26600])
+            } else {
+                ((i * 31 + (i / 13) * 17) & 63) + 32
             };
-            let mut out = unsafe { ArjOutput::new(plain.len(), ptr::null_mut(), preview).unwrap() };
-            assert_eq!(out.decode(&mut input, 1), Some(expected));
-            assert_eq!(out.data, plain[plain.len() - out.data.len()..]);
-            if preview {
-                assert_eq!(out.data.len(), plain.len());
-            }
+            src.push(b as u8);
         }
+        let expected = unsafe { kram_crc32(src.as_mut_ptr(), src.len()) };
+
+        let mut m1 = Vec::new();
+        assert!(unsafe { arj_compress_m1(src.as_mut_ptr(), src.len(), 32, &mut m1, ptr::null_mut()) });
+        assert!(m1.len() < src.len());
+        let mut b1 = ArjBits::from_slice(&m1);
+        let (out1, crc1) = unsafe { arj_decode_contiguous(&mut b1, 1, src.len()).unwrap() };
+        assert_eq!(crc1, expected);
+        assert_eq!(out1, src);
+        let mut r1 = ArjBits::from_slice(&m1);
+        assert_eq!(
+            unsafe { arj_decode_ring(&mut r1, 1, src.len(), ptr::null_mut()) },
+            Some(expected)
+        );
+
+        let mut m4 = Vec::new();
+        assert!(unsafe { arj_compress_m4(src.as_mut_ptr(), src.len(), &mut m4, ptr::null_mut()) });
+        assert!(m4.len() < src.len());
+        let mut b4 = ArjBits::from_slice(&m4);
+        let (out4, crc4) = unsafe { arj_decode_contiguous(&mut b4, 4, src.len()).unwrap() };
+        assert_eq!(crc4, expected);
+        assert_eq!(out4, src);
+        let mut r4 = ArjBits::from_slice(&m4);
+        assert_eq!(
+            unsafe { arj_decode_ring(&mut r4, 4, src.len(), ptr::null_mut()) },
+            Some(expected)
+        );
     }
 }

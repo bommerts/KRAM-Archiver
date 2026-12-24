@@ -251,6 +251,7 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	// memory to keep the code simpler. The current way is simple and
 	// still allows pretty big dictionaries, so I don't expect these
 	// limits to change.
+	const uint32_t old_cyclic_size = mf->cyclic_size;
 	mf->cyclic_size = lz_options->dict_size + 1;
 
 	// Validate the match finder ID and setup the function pointers.
@@ -347,7 +348,8 @@ lz_encoder_prepare(lzma_mf *mf, const lzma_allocator *allocator,
 	// Deallocate the old hash array if it exists and has different size
 	// than what is needed now.
 	if (old_hash_count != mf->hash_count
-			|| old_sons_count != mf->sons_count) {
+			|| old_sons_count != mf->sons_count
+			|| old_cyclic_size != mf->cyclic_size) {
 		lzma_free(mf->hash, allocator);
 		mf->hash = NULL;
 
@@ -420,8 +422,13 @@ lz_encoder_init(lzma_mf *mf, const lzma_allocator *allocator,
 	if (mf->hash == NULL) {
 		mf->hash = lzma_alloc_zero(mf->hash_count * sizeof(uint32_t),
 				allocator);
-		mf->son = lzma_alloc(mf->sons_count * sizeof(uint32_t),
-				allocator);
+		// A compact binary tree stores two 24-bit positions per node.
+		size_t links = mf->sons_count * sizeof(uint32_t);
+#ifdef KRAM_LZMA_WINDOW
+		extern size_t kram_tree_bytes(const lzma_mf *);
+		links = kram_tree_bytes(mf);
+#endif
+		mf->son = lzma_alloc(links, allocator);
 
 		if (mf->hash == NULL || mf->son == NULL) {
 			lzma_free(mf->hash, allocator);
@@ -623,6 +630,7 @@ lzma_lz_encoder_init(lzma_next_coder *next, const lzma_allocator *allocator,
 		coder->mf.son = NULL;
 		coder->mf.hash_count = 0;
 		coder->mf.sons_count = 0;
+		coder->mf.cyclic_size = 0;
 
 		coder->next = LZMA_NEXT_CODER_INIT;
 	}

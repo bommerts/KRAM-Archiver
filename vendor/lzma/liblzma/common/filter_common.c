@@ -338,6 +338,15 @@ lzma_raw_coder_init(lzma_next_coder *next, const lzma_allocator *allocator,
 	filters[count].id = LZMA_VLI_UNKNOWN;
 	filters[count].init = NULL;
 
+#ifdef KRAM_LZMA_WINDOW
+	// BCJ and delta filters can rewrite decoded output in place. Only
+	// borrow the caller's history for a chain consisting of LZMA2 alone.
+	extern void *LZMA_API_CALL kram_window_alloc(void *, size_t, size_t);
+	if (count != 1 && allocator != NULL
+			&& allocator->alloc == &kram_window_alloc)
+		allocator = NULL;
+#endif
+
 	// Initialize the filters.
 	const lzma_ret ret = lzma_next_filter_init(next, allocator, filters);
 	if (ret != LZMA_OK)

@@ -3032,9 +3032,25 @@ unsafe extern "C" fn decode_slot(index: usize, arg: *mut c_void) {
         ok = hash == meta[13..];
     }
     if ok {
-        (*raw).data = malloc(b.raw_size as usize).cast::<u8>();
-        if !(*raw).data.is_null() {
-            (*raw).cap = b.raw_size as usize;
+        let cap = if codec == CODEC_LZMA2 {
+            #[cfg(windows)]
+            {
+                (b.raw_size as usize).checked_add(LZMA_WINDOW_PAD)
+            }
+            #[cfg(not(windows))]
+            {
+                Some(b.raw_size as usize)
+            }
+        } else {
+            Some(b.raw_size as usize)
+        };
+        if let Some(cap) = cap {
+            (*raw).data = malloc(cap).cast::<u8>();
+            if !(*raw).data.is_null() {
+                (*raw).cap = cap;
+            } else {
+                ok = false;
+            }
         } else {
             ok = false;
         }
@@ -3067,12 +3083,20 @@ unsafe fn load_buckets(r: *mut Reader, first: usize, count: usize) -> bool {
     let head = &(*r).man.buckets.as_slice()[first];
     if count == 1usize && head.codec == CODEC_LZMA2 {
         let raw: *mut KramBuf = (*r).cache.wrapping_add(first);
-        (*raw).data = malloc(head.raw_size as usize).cast::<u8>();
+        let expected = head.raw_size as usize;
+        #[cfg(windows)]
+        let Some(cap) = expected.checked_add(LZMA_WINDOW_PAD) else {
+            return false;
+        };
+        #[cfg(not(windows))]
+        let cap = expected;
+        (*raw).data = malloc(cap).cast::<u8>();
         if (*raw).data.is_null() {
             return false;
         }
-        (*raw).cap = head.raw_size as usize;
-        if !lzma2_decode_file((*r).fp, head.compressed_size as usize, raw, (*raw).cap) {
+        (*raw).cap = cap;
+        if !lzma2_decode_file((*r).fp, head.compressed_size as usize, raw, expected) {
+            buf_free(raw);
             return false;
         }
         if (*r).held == 0 {

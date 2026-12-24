@@ -117,39 +117,143 @@ unsafe fn zstd_frame_workers(cctx: *mut c_void, len: usize, mut threads: i32) {
     }
 }
 
+#[inline]
+unsafe fn check_repeat8(
+    ptr: *const u8,
+    i: usize,
+    w: u64,
+    hash: u64,
+    seen: &mut [u32; 1 << 18],
+) -> bool {
+    let slot = &mut seen[(hash >> 46) as usize];
+    let prev = *slot as usize;
+    if prev != 0 && rd_u64le(ptr.add(prev - 1)) == w {
+        return true;
+    }
+    *slot = (i + 1) as u32;
+    false
+}
+
+#[inline]
+unsafe fn check_repeat32(
+    ptr: *const u8,
+    i: usize,
+    w: u64,
+    hash: u64,
+    distance: usize,
+    seen: &mut [u32; 1 << 18],
+) -> bool {
+    let slot = &mut seen[(hash >> 46) as usize];
+    let prev = *slot as usize;
+    if prev != 0 {
+        let earlier = prev - 1;
+        if i - earlier >= distance
+            && rd_u64le(ptr.add(earlier)) == w
+            && rd_u64le(ptr.add(earlier + 8)) == rd_u64le(ptr.add(i + 8))
+            && rd_u64le(ptr.add(earlier + 16)) == rd_u64le(ptr.add(i + 16))
+            && rd_u64le(ptr.add(earlier + 24)) == rd_u64le(ptr.add(i + 24))
+        {
+            return true;
+        }
+    }
+    *slot = (i + 1) as u32;
+    false
+}
+
 // Sample by content so two copies need not align. A short repeat rules
 // out random data. Require a longer phrase before enlarging a dictionary.
 fn repeated_bytes(bytes: &[u8], distance: usize) -> bool {
     const SLOTS: usize = 1 << 18;
+    const MULT: u64 = 11400714785074694791;
     let width = if distance == 0 { 8 } else { 32 };
     if bytes.len() < width {
         return false;
     }
-    let mut seen = alloc::vec::Vec::new();
-    if seen.try_reserve_exact(SLOTS).is_err() {
+    let mut seen_vec = alloc::vec::Vec::new();
+    if seen_vec.try_reserve_exact(SLOTS).is_err() {
         return true;
     }
-    seen.resize(SLOTS, 0u32);
+    seen_vec.resize(SLOTS, 0u32);
+    let seen: &mut [u32; SLOTS] = unsafe { &mut *seen_vec.as_mut_ptr().cast::<[u32; SLOTS]>() };
     let mut mask = 31u64;
     while bytes.len() / (mask as usize + 1) > SLOTS {
         mask = 2 * mask + 1;
     }
-    for (i, word) in bytes[..bytes.len() - width + 8]
-        .array_windows::<8>()
-        .enumerate()
-    {
-        let hash = u64::from_le_bytes(*word).wrapping_mul(11400714785074694791);
-        if (hash >> 32) & mask != 0 {
-            continue;
-        }
-        let slot = &mut seen[(hash >> 46) as usize];
-        if *slot != 0 {
-            let earlier = *slot as usize - 1;
-            if i - earlier >= distance && bytes[earlier..earlier + width] == bytes[i..i + width] {
-                return true;
+    let limit = bytes.len() - width + 1;
+    let ptr = bytes.as_ptr();
+    let mut i = 0;
+    unsafe {
+        if distance == 0 {
+            while i + 4 <= limit {
+                let w0 = rd_u64le(ptr.add(i));
+                let w1 = rd_u64le(ptr.add(i + 1));
+                let w2 = rd_u64le(ptr.add(i + 2));
+                let w3 = rd_u64le(ptr.add(i + 3));
+                let h0 = w0.wrapping_mul(MULT);
+                let h1 = w1.wrapping_mul(MULT);
+                let h2 = w2.wrapping_mul(MULT);
+                let h3 = w3.wrapping_mul(MULT);
+                if ((h0 >> 32) & mask) == 0 && check_repeat8(ptr, i, w0, h0, seen) {
+                    return true;
+                }
+                if ((h1 >> 32) & mask) == 0 && check_repeat8(ptr, i + 1, w1, h1, seen) {
+                    return true;
+                }
+                if ((h2 >> 32) & mask) == 0 && check_repeat8(ptr, i + 2, w2, h2, seen) {
+                    return true;
+                }
+                if ((h3 >> 32) & mask) == 0 && check_repeat8(ptr, i + 3, w3, h3, seen) {
+                    return true;
+                }
+                i += 4;
+            }
+            while i < limit {
+                let w = rd_u64le(ptr.add(i));
+                let h = w.wrapping_mul(MULT);
+                if ((h >> 32) & mask) == 0 && check_repeat8(ptr, i, w, h, seen) {
+                    return true;
+                }
+                i += 1;
+            }
+        } else {
+            while i + 4 <= limit {
+                let w0 = rd_u64le(ptr.add(i));
+                let w1 = rd_u64le(ptr.add(i + 1));
+                let w2 = rd_u64le(ptr.add(i + 2));
+                let w3 = rd_u64le(ptr.add(i + 3));
+                let h0 = w0.wrapping_mul(MULT);
+                let h1 = w1.wrapping_mul(MULT);
+                let h2 = w2.wrapping_mul(MULT);
+                let h3 = w3.wrapping_mul(MULT);
+                if ((h0 >> 32) & mask) == 0 && check_repeat32(ptr, i, w0, h0, distance, seen) {
+                    return true;
+                }
+                if ((h1 >> 32) & mask) == 0
+                    && check_repeat32(ptr, i + 1, w1, h1, distance, seen)
+                {
+                    return true;
+                }
+                if ((h2 >> 32) & mask) == 0
+                    && check_repeat32(ptr, i + 2, w2, h2, distance, seen)
+                {
+                    return true;
+                }
+                if ((h3 >> 32) & mask) == 0
+                    && check_repeat32(ptr, i + 3, w3, h3, distance, seen)
+                {
+                    return true;
+                }
+                i += 4;
+            }
+            while i < limit {
+                let w = rd_u64le(ptr.add(i));
+                let h = w.wrapping_mul(MULT);
+                if ((h >> 32) & mask) == 0 && check_repeat32(ptr, i, w, h, distance, seen) {
+                    return true;
+                }
+                i += 1;
             }
         }
-        *slot = (i + 1) as u32;
     }
     false
 }
@@ -213,6 +317,36 @@ unsafe fn resists_compression(bytes: &[u8]) -> bool {
     result
 }
 
+fn pair_squares(bytes: &[u8]) -> Option<u64> {
+    let n = bytes.len();
+    if n < 2 {
+        return Some(0);
+    }
+    let mut pairs = alloc::vec::Vec::new();
+    pairs.try_reserve_exact(65536).ok()?;
+    pairs.resize(65536, 0u32);
+    let p: &mut [u32; 65536] = unsafe { &mut *pairs.as_mut_ptr().cast::<[u32; 65536]>() };
+    let ptr = bytes.as_ptr();
+    let mut i = 0;
+    while i + 8 <= n {
+        let w = unsafe { rd_u64le(ptr.add(i)) };
+        p[(w & 65535) as usize] += 1;
+        p[((w >> 8) & 65535) as usize] += 1;
+        p[((w >> 16) & 65535) as usize] += 1;
+        p[((w >> 24) & 65535) as usize] += 1;
+        p[((w >> 32) & 65535) as usize] += 1;
+        p[((w >> 40) & 65535) as usize] += 1;
+        p[((w >> 48) & 65535) as usize] += 1;
+        i += 7;
+    }
+    while i + 2 <= n {
+        let key = usize::from(bytes[i]) | (usize::from(bytes[i + 1]) << 8);
+        p[key] += 1;
+        i += 1;
+    }
+    Some(p.iter().map(|&v| u64::from(v) * u64::from(v)).sum())
+}
+
 // A random prefix or repeated compressed assets must not suppress a full
 // search. Release each set of scratch tables before the next allocation.
 unsafe fn dense_binary(src: *mut u8, len: usize) -> bool {
@@ -223,16 +357,9 @@ unsafe fn dense_binary(src: *mut u8, len: usize) -> bool {
     if !resists_compression(bytes) {
         return false;
     }
-    let mut pairs = alloc::vec::Vec::new();
-    if pairs.try_reserve_exact(65536).is_err() {
+    let Some(sum) = pair_squares(bytes) else {
         return false;
-    }
-    pairs.resize(65536, 0u32);
-    for &pair in bytes.array_windows::<2>() {
-        pairs[usize::from(u16::from_le_bytes(pair))] += 1;
-    }
-    let sum: u64 = pairs.iter().map(|&v| u64::from(v) * u64::from(v)).sum();
-    drop(pairs);
+    };
     let n = (len - 1) as f64;
     (sum as f64) * 65536.0 <= n * (n + 67584.0) && !repeated_bytes(bytes, 0)
 }
@@ -240,16 +367,15 @@ unsafe fn dense_binary(src: *mut u8, len: usize) -> bool {
 // Fixed-width records often put the line ending at the same position
 // modulo 16. Allow occasional headers and separators.
 unsafe fn aligned_records(sample: *mut u8) -> bool {
+    let slice = core::slice::from_raw_parts(sample, 65536);
     let mut lines = [0usize; 16];
     let mut total = 0;
-    for (i, &b) in core::slice::from_raw_parts(sample, 65536)
-        .iter()
-        .enumerate()
-    {
-        if b == b'\n' {
-            lines[i & 15] += 1;
-            total += 1;
-        }
+    let mut pos = 0;
+    while let Some(rel) = crate::find_byte(&slice[pos..], b'\n') {
+        let hit = pos + rel;
+        lines[hit & 15] += 1;
+        total += 1;
+        pos = hit + 1;
     }
     total >= 16 && lines.into_iter().any(|n| n * 8 >= total * 7)
 }
@@ -1056,19 +1182,48 @@ pub(crate) unsafe fn lzma2_compress_buf(
 
 // Large XZ buckets can feed the decoder straight from the archive. Keep
 // checking the exact compressed length, including bytes still on disk.
-unsafe fn lzma_decode(
+// When fixed is true and dst has at least limit + LZMA_WINDOW_PAD bytes of
+// capacity on Windows, borrow dst directly as the linear LZMA2 history.
+unsafe fn lzma_decode_inner(
     fp: *mut _iobuf,
     src: *mut u8,
     len: usize,
     dst: *mut KramBuf,
     limit: usize,
+    fixed: bool,
 ) -> bool {
     let dst = &mut *dst;
     if dst.len > limit {
         return false;
     }
+    #[cfg(windows)]
+    let use_window = fixed
+        && dst.len == 0
+        && !dst.data.is_null()
+        && limit
+            .checked_add(LZMA_WINDOW_PAD)
+            .is_some_and(|need| dst.cap >= need);
+    #[cfg(not(windows))]
+    let _ = fixed;
+
     let mut stream: lzma_stream = core::mem::zeroed();
-    if lzma_stream_decoder(&mut stream, 128 << 20, 0) != LZMA_OK {
+    #[cfg(windows)]
+    let mut window: KramLzmaWindow = core::mem::zeroed();
+    let init_ret = {
+        #[cfg(windows)]
+        {
+            if use_window {
+                kram_window_decoder(&mut stream, &mut window, dst.data, limit)
+            } else {
+                lzma_stream_decoder(&mut stream, 128 << 20, 0)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            lzma_stream_decoder(&mut stream, 128 << 20, 0)
+        }
+    };
+    if init_ret != LZMA_OK {
         return false;
     }
     // In-memory buckets need no staging. Limit the file path to a single
@@ -1091,7 +1246,21 @@ unsafe fn lzma_decode(
             stream.avail_in = n;
             left -= n;
         }
-        let (data, space) = dst.decode_window(limit, &mut sentinel);
+        let (data, space) = {
+            #[cfg(windows)]
+            {
+                if use_window {
+                    // One overflow byte catches streams that exceed limit.
+                    (dst.data.add(dst.len), limit + 1 - dst.len)
+                } else {
+                    dst.decode_window(limit, &mut sentinel)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                dst.decode_window(limit, &mut sentinel)
+            }
+        };
         stream.next_out = data;
         stream.avail_out = space;
         let action = if left == 0 { LZMA_FINISH } else { LZMA_RUN };
@@ -1118,14 +1287,15 @@ pub(crate) unsafe fn lzma2_decode_file(
     dst: *mut KramBuf,
     expected: usize,
 ) -> bool {
-    lzma_decode(fp, ptr::null_mut::<u8>(), len, dst, expected) && (*dst).len == expected
+    lzma_decode_inner(fp, ptr::null_mut::<u8>(), len, dst, expected, true)
+        && (*dst).len == expected
 }
 
 pub(crate) unsafe fn lzma2_decode_manifest(fp: *mut _iobuf, len: usize, dst: &mut KramBuf) -> bool {
     // Stream compressed metadata from disk instead of retaining a second
     // manifest. Start near the usual decoded size, keeping the hard limit.
     dst.reserve((len * 2).clamp(4096, 65536));
-    lzma_decode(fp, ptr::null_mut(), len, dst, 64 << 20)
+    lzma_decode_inner(fp, ptr::null_mut(), len, dst, 64 << 20, false)
 }
 
 unsafe fn wants_rans_compete(sc: i32) -> bool {
@@ -1786,12 +1956,13 @@ pub(crate) unsafe fn zstd_decompress_buf(src: *mut u8, len: usize, dst: *mut Kra
 }
 
 pub(crate) unsafe fn lzma2_decompress_buf(src: *mut u8, len: usize, dst: *mut KramBuf) -> bool {
-    lzma_decode(
+    lzma_decode_inner(
         ptr::null_mut::<_iobuf>(),
         src,
         len,
         dst,
         (256u32 * 1024u32 * 1024u32) as usize,
+        false,
     )
 }
 
@@ -1814,7 +1985,7 @@ pub(crate) unsafe fn backend_decompress_cpu(
             true
         }
         CODEC_ZSTD => zstd_decode(comp, len, out_raw, limit),
-        CODEC_LZMA2 => lzma_decode(ptr::null_mut::<_iobuf>(), comp, len, out_raw, limit),
+        CODEC_LZMA2 => lzma_decode_inner(ptr::null_mut::<_iobuf>(), comp, len, out_raw, limit, true),
         CODEC_RANS_O0 | CODEC_RANS_O1 => {
             rans_decode(comp, len, out_raw, codec == CODEC_RANS_O1, limit)
         }
@@ -1970,5 +2141,559 @@ fn borrowed_windows_match_raw_lzma2() {
             assert_eq!(&result[..written], &expected[..len]);
             assert_eq!(bytes, original);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tuned_backend_probes_match_scalar_references() {
+    for n in [0usize, 1, 2, 7, 8, 9, 14, 15, 16, 17, 1025] {
+        let mut data = alloc::vec::Vec::with_capacity(n);
+        for i in 0..n {
+            data.push(((i * 13 + (i >> 3)) & 255) as u8);
+        }
+        let mut ref_counts = alloc::vec![0u64; 65536];
+        for pair in data.array_windows::<2>() {
+            ref_counts[usize::from(u16::from_le_bytes(*pair))] += 1;
+        }
+        let expected: u64 = ref_counts.iter().map(|&c| c * c).sum();
+        assert_eq!(pair_squares(&data), Some(expected));
+    }
+
+    let ref_repeated = |data: &[u8], distance: usize| -> bool {
+        const SLOTS: usize = 1 << 18;
+        let width = if distance == 0 { 8 } else { 32 };
+        if data.len() < width {
+            return false;
+        }
+        let mut seen = alloc::vec![0u32; SLOTS];
+        let mut mask = 31u64;
+        while data.len() / (mask as usize + 1) > SLOTS {
+            mask = 2 * mask + 1;
+        }
+        for (i, word) in data[..data.len() - width + 8]
+            .array_windows::<8>()
+            .enumerate()
+        {
+            let hash = u64::from_le_bytes(*word).wrapping_mul(11400714785074694791);
+            if (hash >> 32) & mask != 0 {
+                continue;
+            }
+            let slot = &mut seen[(hash >> 46) as usize];
+            if *slot != 0 {
+                let earlier = *slot as usize - 1;
+                if i - earlier >= distance && data[earlier..earlier + width] == data[i..i + width]
+                {
+                    return true;
+                }
+            }
+            *slot = (i + 1) as u32;
+        }
+        false
+    };
+
+    let mut buf = alloc::vec![0u8; 1024];
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    for b in &mut buf {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *b = (seed >> 56) as u8;
+    }
+    for n in [0usize, 7, 8, 9, 11, 12, 31, 32, 33, 35, 36, 1024] {
+        assert_eq!(repeated_bytes(&buf[..n], 0), ref_repeated(&buf[..n], 0));
+        assert_eq!(repeated_bytes(&buf[..n], 64), ref_repeated(&buf[..n], 64));
+    }
+    let slice = &mut buf[..];
+    for k in 0..64 {
+        slice[512 + k] = slice[64 + k];
+    }
+    assert!(repeated_bytes(slice, 0) && ref_repeated(slice, 0));
+    assert!(repeated_bytes(slice, 64) && ref_repeated(slice, 64));
+    assert!(!repeated_bytes(slice, 600) && !ref_repeated(slice, 600));
+
+    let mut rec = alloc::vec![b'a'; 65536];
+    unsafe {
+        assert!(!aligned_records(rec.as_mut_ptr()));
+    }
+    for i in 0..65536 {
+        if (i & 15) == 15 {
+            rec[i] = b'\n';
+        }
+    }
+    unsafe {
+        assert!(aligned_records(rec.as_mut_ptr()));
+    }
+    for i in 0..65536 {
+        rec[i] = if i % 17 == 0 { b'\n' } else { b'x' };
+    }
+    unsafe {
+        assert!(!aligned_records(rec.as_mut_ptr()));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn kram_window_decoder_round_trips_and_guards() {
+    const LZMA_FULL_FLUSH: i32 = 2;
+    const LZMA_FILTER_DELTA: u64 = 0x03;
+    const LZMA_FILTER_X86: u64 = 0x04;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct LzmaOptionsDelta {
+        kind: i32,
+        dist: u32,
+        reserved_int: [u32; 4],
+        reserved_ptr: [*mut c_void; 2],
+    }
+
+    unsafe fn decode_window_fixed(comp: &[u8], limit: usize) -> Option<alloc::vec::Vec<u8>> {
+        let cap = limit + LZMA_WINDOW_PAD;
+        let ptr = malloc(cap).cast::<u8>();
+        assert!(!ptr.is_null());
+        let mut out = KramBuf {
+            data: ptr,
+            len: 0,
+            cap,
+        };
+        let ok = backend_decompress_cpu(
+            CODEC_LZMA2,
+            comp.as_ptr().cast_mut(),
+            comp.len(),
+            &mut out,
+            limit,
+        );
+        let res = if ok {
+            Some(out.bytes().to_vec())
+        } else {
+            None
+        };
+        buf_free(&mut out);
+        res
+    }
+
+    unsafe fn wrap_raw_lzma2_xz(
+        raw_lzma2: &[u8],
+        raw_len: usize,
+        header_dict_size: u32,
+    ) -> alloc::vec::Vec<u8> {
+        let mut opt: lzma_options_lzma = core::mem::zeroed();
+        assert_eq!(lzma_lzma_preset(&mut opt, 6), 0);
+        opt.dict_size = header_dict_size;
+        let mut filters = [
+            lzma_filter {
+                id: 33,
+                options: (&raw mut opt).cast(),
+            },
+            lzma_filter {
+                id: u64::MAX,
+                options: ptr::null_mut(),
+            },
+        ];
+        let mut block: lzma_block = core::mem::zeroed();
+        block.filters = filters.as_mut_ptr();
+        block.uncompressed_size = raw_len as u64;
+        block.compressed_size = raw_lzma2.len() as u64;
+        assert_eq!(lzma_block_header_size(&mut block), LZMA_OK);
+
+        let mut flags: lzma_stream_flags = core::mem::zeroed();
+        let mut header = [0u8; 12];
+        let mut bh = [0u8; 1024];
+        assert_eq!(lzma_stream_header_encode(&mut flags, header.as_mut_ptr()), LZMA_OK);
+        assert_eq!(lzma_block_header_encode(&mut block, bh.as_mut_ptr()), LZMA_OK);
+
+        let index = lzma_index_init(ptr::null_mut());
+        assert!(!index.is_null());
+        assert_eq!(
+            lzma_index_append(
+                index,
+                ptr::null_mut(),
+                lzma_block_unpadded_size(&mut block),
+                raw_len as u64,
+            ),
+            LZMA_OK
+        );
+        let mut record = [0u8; 64];
+        let mut index_len = 0;
+        assert_eq!(
+            lzma_index_buffer_encode(index, record.as_mut_ptr(), &mut index_len, record.len()),
+            LZMA_OK
+        );
+        lzma_index_end(index, ptr::null_mut());
+
+        flags.backward_size = index_len as u64;
+        let mut footer = [0u8; 12];
+        assert_eq!(lzma_stream_footer_encode(&mut flags, footer.as_mut_ptr()), LZMA_OK);
+
+        let mut xz = alloc::vec::Vec::new();
+        xz.extend_from_slice(&header);
+        xz.extend_from_slice(&bh[..block.header_size as usize]);
+        xz.extend_from_slice(raw_lzma2);
+        while (xz.len() & 3) != 0 {
+            xz.push(0);
+        }
+        xz.extend_from_slice(&record[..index_len]);
+        xz.extend_from_slice(&footer);
+        xz
+    }
+
+    // 1. Valid round-trips across multiple dict sizes (4 KiB..1 MiB), including
+    // payloads larger than dict_size so full > history in the linear window.
+    let mut seed = 0x51a7_c3e9u32;
+    let mut payload = alloc::vec![0u8; 192 * 1024];
+    for i in 0..payload.len() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        payload[i] = if i >= 4096 && (i & 511) < 200 {
+            payload[i - 3072]
+        } else if i >= 65536 && (i & 1023) < 128 {
+            payload[i - 49152]
+        } else {
+            seed as u8
+        };
+    }
+
+    unsafe {
+        for dict_size in [4096u32, 16384, 65536, 262144, 1 << 20] {
+            let mut opt: lzma_options_lzma = core::mem::zeroed();
+            assert_eq!(lzma_lzma_preset(&mut opt, 6), 0);
+            opt.dict_size = dict_size;
+            let mut filters = [
+                lzma_filter {
+                    id: 33,
+                    options: (&raw mut opt).cast(),
+                },
+                lzma_filter {
+                    id: u64::MAX,
+                    options: ptr::null_mut(),
+                },
+            ];
+            let mut comp = alloc::vec![0u8; lzma_stream_buffer_bound(payload.len())];
+            let mut comp_len = 0;
+            assert_eq!(
+                lzma_stream_buffer_encode(
+                    filters.as_mut_ptr(),
+                    LZMA_CHECK_NONE,
+                    ptr::null_mut(),
+                    payload.as_ptr().cast_mut(),
+                    payload.len(),
+                    comp.as_mut_ptr(),
+                    &mut comp_len,
+                    comp.len(),
+                ),
+                LZMA_OK
+            );
+            comp.truncate(comp_len);
+            assert_eq!(
+                decode_window_fixed(&comp, payload.len()).as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+
+        // Empty payload and 1-byte overflow check at limit = 0.
+        let mut opt0: lzma_options_lzma = core::mem::zeroed();
+        assert_eq!(lzma_lzma_preset(&mut opt0, 6), 0);
+        opt0.dict_size = 4096;
+        let mut filters0 = [
+            lzma_filter {
+                id: 33,
+                options: (&raw mut opt0).cast(),
+            },
+            lzma_filter {
+                id: u64::MAX,
+                options: ptr::null_mut(),
+            },
+        ];
+        let mut empty_xz = alloc::vec![0u8; 256];
+        let mut empty_len = 0;
+        assert_eq!(
+            lzma_stream_buffer_encode(
+                filters0.as_mut_ptr(),
+                LZMA_CHECK_NONE,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                empty_xz.as_mut_ptr(),
+                &mut empty_len,
+                empty_xz.len(),
+            ),
+            LZMA_OK
+        );
+        empty_xz.truncate(empty_len);
+        assert_eq!(decode_window_fixed(&empty_xz, 0).as_deref(), Some(&[][..]));
+
+        let one_byte = [0xA5u8];
+        let mut one_xz = alloc::vec![0u8; 256];
+        let mut one_len = 0;
+        assert_eq!(
+            lzma_stream_buffer_encode(
+                filters0.as_mut_ptr(),
+                LZMA_CHECK_NONE,
+                ptr::null_mut(),
+                one_byte.as_ptr().cast_mut(),
+                1,
+                one_xz.as_mut_ptr(),
+                &mut one_len,
+                one_xz.len(),
+            ),
+            LZMA_OK
+        );
+        one_xz.truncate(one_len);
+        assert_eq!(decode_window_fixed(&one_xz, 0), None);
+        assert_eq!(
+            decode_window_fixed(&one_xz, 1).as_deref(),
+            Some(&one_byte[..])
+        );
+
+        // 2a. Multi-XZ-block stream via LZMA_FULL_FLUSH.
+        let multi_src = &payload[..70000];
+        let mut opt_multi: lzma_options_lzma = core::mem::zeroed();
+        assert_eq!(lzma_lzma_preset(&mut opt_multi, 6), 0);
+        opt_multi.dict_size = 16384;
+        let mut filters_multi = [
+            lzma_filter {
+                id: 33,
+                options: (&raw mut opt_multi).cast(),
+            },
+            lzma_filter {
+                id: u64::MAX,
+                options: ptr::null_mut(),
+            },
+        ];
+        let mut strm: lzma_stream = core::mem::zeroed();
+        assert_eq!(
+            lzma_stream_encoder(&mut strm, filters_multi.as_mut_ptr(), LZMA_CHECK_NONE),
+            LZMA_OK
+        );
+        let mut multi_xz = alloc::vec![0u8; lzma_stream_buffer_bound(multi_src.len()) + 4096];
+        strm.next_out = multi_xz.as_mut_ptr();
+        strm.avail_out = multi_xz.len();
+        let parts = [
+            &multi_src[..19999],
+            &multi_src[19999..45001],
+            &multi_src[45001..],
+        ];
+        for (idx, part) in parts.iter().enumerate() {
+            strm.next_in = part.as_ptr().cast_mut();
+            strm.avail_in = part.len();
+            let action = if idx + 1 == parts.len() {
+                LZMA_FINISH
+            } else {
+                LZMA_FULL_FLUSH
+            };
+            loop {
+                let ret = lzma_code(&mut strm, action);
+                if ret == LZMA_STREAM_END {
+                    break;
+                }
+                assert_eq!(ret, LZMA_OK);
+            }
+        }
+        let multi_len = multi_xz.len() - strm.avail_out;
+        lzma_end(&mut strm);
+        multi_xz.truncate(multi_len);
+        assert_eq!(
+            decode_window_fixed(&multi_xz, multi_src.len()).as_deref(),
+            Some(multi_src)
+        );
+
+        // 2b. In-block LZMA2 dictionary reset: rebase without clobbering the
+        // preceding nonzero byte and with dict_get0 returning 0 after reset.
+        let mut p1 = payload[..8192].to_vec();
+        p1[8191] = 0xFF;
+        let p2 = payload[8192..16384].to_vec();
+        let mut raw1 = alloc::vec![0u8; 16384];
+        let mut raw2 = alloc::vec![0u8; 16384];
+        let (mut len1, mut len2) = (0, 0);
+        assert_eq!(
+            lzma_raw_buffer_encode(
+                filters_multi.as_mut_ptr(),
+                ptr::null_mut(),
+                p1.as_mut_ptr(),
+                p1.len(),
+                raw1.as_mut_ptr(),
+                &mut len1,
+                raw1.len(),
+            ),
+            LZMA_OK
+        );
+        assert_eq!(
+            lzma_raw_buffer_encode(
+                filters_multi.as_mut_ptr(),
+                ptr::null_mut(),
+                p2.as_ptr().cast_mut(),
+                p2.len(),
+                raw2.as_mut_ptr(),
+                &mut len2,
+                raw2.len(),
+            ),
+            LZMA_OK
+        );
+        let mut combined_raw = alloc::vec::Vec::with_capacity(len1 - 1 + len2);
+        combined_raw.extend_from_slice(&raw1[..len1 - 1]);
+        combined_raw.extend_from_slice(&raw2[..len2]);
+        let reset_xz = wrap_raw_lzma2_xz(&combined_raw, p1.len() + p2.len(), 16384);
+        let mut expected_reset = p1.clone();
+        expected_reset.extend_from_slice(&p2);
+        assert_eq!(
+            decode_window_fixed(&reset_xz, expected_reset.len()).as_deref(),
+            Some(expected_reset.as_slice())
+        );
+
+        // 3. Invalid back-reference distance beyond advertised dict_size.
+        let mut dist_data = alloc::vec![0u8; 16384];
+        let mut s = 0x9e37_79b9u32;
+        for b in &mut dist_data[..8192] {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            *b = s as u8;
+        }
+        dist_data.copy_within(0..8192, 8192);
+        let mut opt_big: lzma_options_lzma = core::mem::zeroed();
+        assert_eq!(lzma_lzma_preset(&mut opt_big, 6), 0);
+        opt_big.dict_size = 65536;
+        let mut filters_big = [
+            lzma_filter {
+                id: 33,
+                options: (&raw mut opt_big).cast(),
+            },
+            lzma_filter {
+                id: u64::MAX,
+                options: ptr::null_mut(),
+            },
+        ];
+        let mut raw_dist = alloc::vec![0u8; 32768];
+        let mut raw_dist_len = 0;
+        assert_eq!(
+            lzma_raw_buffer_encode(
+                filters_big.as_mut_ptr(),
+                ptr::null_mut(),
+                dist_data.as_mut_ptr(),
+                dist_data.len(),
+                raw_dist.as_mut_ptr(),
+                &mut raw_dist_len,
+                raw_dist.len(),
+            ),
+            LZMA_OK
+        );
+        raw_dist.truncate(raw_dist_len);
+        assert!(raw_dist.len() < 10000);
+        let bad_dict_xz = wrap_raw_lzma2_xz(&raw_dist, dist_data.len(), 4096);
+        let good_dict_xz = wrap_raw_lzma2_xz(&raw_dist, dist_data.len(), 65536);
+        let mut ring_out = KramBuf::EMPTY;
+        assert!(!lzma2_decompress_buf(
+            bad_dict_xz.as_ptr().cast_mut(),
+            bad_dict_xz.len(),
+            &mut ring_out
+        ));
+        buf_free(&mut ring_out);
+        assert_eq!(decode_window_fixed(&bad_dict_xz, dist_data.len()), None);
+        assert_eq!(
+            decode_window_fixed(&good_dict_xz, dist_data.len()).as_deref(),
+            Some(dist_data.as_slice())
+        );
+
+        // 4. Output exceeding limit by 1 byte.
+        assert_eq!(decode_window_fixed(&good_dict_xz, dist_data.len() - 1), None);
+
+        // 5. Truncated inputs.
+        for trunc in [0usize, 1, 12, good_dict_xz.len() / 2, good_dict_xz.len() - 1] {
+            assert_eq!(
+                decode_window_fixed(&good_dict_xz[..trunc], dist_data.len()),
+                None
+            );
+        }
+
+        // 6. Multi-filter chains (BCJ x86 + LZMA2 and Delta + LZMA2) fall back cleanly.
+        let mut chain_data = alloc::vec![0u8; 32768];
+        for (i, b) in chain_data.iter_mut().enumerate() {
+            *b = match i % 16 {
+                0 => 0xE8,
+                5 => 0xE9,
+                _ => ((i / 4) as u8).wrapping_mul(3),
+            };
+        }
+        let mut opt_chain: lzma_options_lzma = core::mem::zeroed();
+        assert_eq!(lzma_lzma_preset(&mut opt_chain, 6), 0);
+        opt_chain.dict_size = 32768;
+
+        let mut bcj_filters = [
+            lzma_filter {
+                id: LZMA_FILTER_X86,
+                options: ptr::null_mut(),
+            },
+            lzma_filter {
+                id: 33,
+                options: (&raw mut opt_chain).cast(),
+            },
+            lzma_filter {
+                id: u64::MAX,
+                options: ptr::null_mut(),
+            },
+        ];
+        let mut bcj_xz = alloc::vec![0u8; lzma_stream_buffer_bound(chain_data.len())];
+        let mut bcj_len = 0;
+        assert_eq!(
+            lzma_stream_buffer_encode(
+                bcj_filters.as_mut_ptr(),
+                LZMA_CHECK_NONE,
+                ptr::null_mut(),
+                chain_data.as_mut_ptr(),
+                chain_data.len(),
+                bcj_xz.as_mut_ptr(),
+                &mut bcj_len,
+                bcj_xz.len(),
+            ),
+            LZMA_OK
+        );
+        bcj_xz.truncate(bcj_len);
+        assert_eq!(
+            decode_window_fixed(&bcj_xz, chain_data.len()).as_deref(),
+            Some(chain_data.as_slice())
+        );
+
+        let mut delta_opt = LzmaOptionsDelta {
+            kind: 0,
+            dist: 4,
+            reserved_int: [0; 4],
+            reserved_ptr: [ptr::null_mut(); 2],
+        };
+        let mut delta_filters = [
+            lzma_filter {
+                id: LZMA_FILTER_DELTA,
+                options: (&raw mut delta_opt).cast(),
+            },
+            lzma_filter {
+                id: 33,
+                options: (&raw mut opt_chain).cast(),
+            },
+            lzma_filter {
+                id: u64::MAX,
+                options: ptr::null_mut(),
+            },
+        ];
+        let mut delta_xz = alloc::vec![0u8; lzma_stream_buffer_bound(chain_data.len())];
+        let mut delta_len = 0;
+        assert_eq!(
+            lzma_stream_buffer_encode(
+                delta_filters.as_mut_ptr(),
+                LZMA_CHECK_NONE,
+                ptr::null_mut(),
+                chain_data.as_mut_ptr(),
+                chain_data.len(),
+                delta_xz.as_mut_ptr(),
+                &mut delta_len,
+                delta_xz.len(),
+            ),
+            LZMA_OK
+        );
+        delta_xz.truncate(delta_len);
+        assert_eq!(
+            decode_window_fixed(&delta_xz, chain_data.len()).as_deref(),
+            Some(chain_data.as_slice())
+        );
     }
 }

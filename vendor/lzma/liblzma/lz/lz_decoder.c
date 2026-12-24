@@ -18,10 +18,46 @@
 
 #include "lz_decoder.h"
 
+#ifdef KRAM_LZMA_WINDOW
+// The stream owns no additional storage here. The caller keeps this
+// descriptor and the padded output alive until lzma_end().
+typedef struct {
+	lzma_allocator allocator;
+	uint8_t *out;
+	size_t size;
+} kram_window;
+
+typedef char kram_window_layout_check[
+		(sizeof(kram_window) <= 40 && LZ_DICT_EXTRA <= 32) ? 1 : -1];
+
+extern void *LZMA_API_CALL
+kram_window_alloc(void *opaque, size_t count, size_t size)
+{
+	(void)opaque;
+	return count == 1 ? malloc(size) : NULL;
+}
+
+extern lzma_ret
+kram_window_decoder(lzma_stream *stream, kram_window *window,
+		uint8_t *out, size_t size)
+{
+	window->allocator.alloc = &kram_window_alloc;
+	window->allocator.free = NULL;
+	window->allocator.opaque = window;
+	window->out = out;
+	window->size = size;
+	stream->allocator = &window->allocator;
+	return lzma_stream_decoder(stream, 128U << 20, 0);
+}
+#endif
+
 
 typedef struct {
 	/// Dictionary (history buffer)
 	lzma_dict dict;
+#ifdef KRAM_LZMA_WINDOW
+	const kram_window *window;
+#endif
 
 	/// The actual LZ-based decoder e.g. LZMA
 	lzma_lz_decoder lz;
@@ -53,9 +89,10 @@ typedef struct {
 static void
 lz_decoder_reset(lzma_coder *coder)
 {
-	coder->dict.pos = LZ_DICT_INIT_POS;
+	coder->dict.pos = coder->dict.start;
 	coder->dict.full = 0;
-	coder->dict.buf[LZ_DICT_INIT_POS - 1] = '\0';
+	if (coder->dict.start != 0)
+		coder->dict.buf[LZ_DICT_INIT_POS - 1] = '\0';
 	coder->dict.has_wrapped = false;
 	coder->dict.need_reset = false;
 	return;
@@ -68,7 +105,27 @@ decode_buffer(lzma_coder *coder,
 		size_t in_size, uint8_t *restrict out,
 		size_t *restrict out_pos, size_t out_size)
 {
+#ifdef KRAM_LZMA_WINDOW
+	if (coder->window != NULL) {
+		const kram_window *w = coder->window;
+		const uintptr_t begin = (uintptr_t)w->out;
+		const uintptr_t addr = (uintptr_t)out;
+		if (addr < begin || addr - begin > w->size
+				|| out_size > w->size + 1 - (addr - begin))
+			return LZMA_DATA_ERROR;
+	}
+#endif
 	while (true) {
+#ifdef KRAM_LZMA_WINDOW
+		if (coder->window != NULL) {
+			// The entire bucket fits in one history. Rebase after an
+			// LZMA2 reset without touching the preceding decoded byte.
+			if (coder->dict.pos != 0 && out + *out_pos
+					!= coder->dict.buf + coder->dict.pos)
+				return LZMA_DATA_ERROR;
+			coder->dict.buf = out + *out_pos - coder->dict.pos;
+		}
+#endif
 		// Wrap the dictionary if needed.
 		if (coder->dict.pos == coder->dict.size) {
 			// See the comment of #define LZ_DICT_REPEAT_MAX.
@@ -105,7 +162,7 @@ decode_buffer(lzma_coder *coder,
 		const size_t copy_size = coder->dict.pos - dict_start;
 		assert(copy_size <= out_size - *out_pos);
 
-		if (copy_size > 0)
+		if (copy_size > 0 && coder->dict.start != 0)
 			memcpy(out + *out_pos, coder->dict.buf + dict_start,
 					copy_size);
 
@@ -203,7 +260,8 @@ lz_decoder_end(void *coder_ptr, const lzma_allocator *allocator)
 	lzma_coder *coder = coder_ptr;
 
 	lzma_next_end(&coder->next, allocator);
-	lzma_free(coder->dict.buf, allocator);
+	if (coder->dict.start != 0)
+		lzma_free(coder->dict.buf, allocator);
 
 	if (coder->lz.end != NULL)
 		coder->lz.end(coder->lz.coder, allocator);
@@ -235,6 +293,7 @@ lzma_lz_decoder_init(lzma_next_coder *next, const lzma_allocator *allocator,
 		next->end = &lz_decoder_end;
 
 		coder->dict.buf = NULL;
+		coder->dict.start = LZ_DICT_INIT_POS;
 		coder->dict.size = 0;
 		coder->lz = LZMA_LZ_DECODER_INIT;
 		coder->next = LZMA_NEXT_CODER_INIT;
@@ -273,8 +332,37 @@ lzma_lz_decoder_init(lzma_next_coder *next, const lzma_allocator *allocator,
 
 	// Reserve extra space as explained in the comment
 	// of #define LZ_DICT_REPEAT_MAX.
-	const size_t alloc_size
+	coder->dict.history = lz_options.dict_size;
+	size_t alloc_size
 			= lz_options.dict_size + 2 * LZ_DICT_REPEAT_MAX;
+
+#ifdef KRAM_LZMA_WINDOW
+	if (coder->dict.start == 0) {
+		coder->dict.buf = NULL;
+		coder->dict.size = 0;
+		coder->dict.start = LZ_DICT_INIT_POS;
+	}
+	coder->window = NULL;
+	if (allocator != NULL && allocator->alloc == &kram_window_alloc
+			&& filters[0].id == LZMA_FILTER_LZMA2
+			&& filters[1].id == LZMA_VLI_UNKNOWN
+			&& lz_options.preset_dict_size == 0) {
+		const kram_window *w = allocator->opaque;
+		if (w != NULL && w->out != NULL) {
+			// The destination is linear even when the encoded history
+			// window is shorter. Never wrap or relax the distance check.
+			// Include the byte used to detect output beyond the limit.
+			if (w->size > SIZE_MAX - 2)
+				return LZMA_MEM_ERROR;
+			lzma_free(coder->dict.buf, allocator);
+			coder->dict.buf = NULL;
+			alloc_size = w->size + 2;
+			coder->dict.size = alloc_size;
+			coder->dict.start = 0;
+			coder->window = w;
+		}
+	}
+#endif
 
 	// Allocate and initialize the dictionary.
 	if (coder->dict.size != alloc_size) {

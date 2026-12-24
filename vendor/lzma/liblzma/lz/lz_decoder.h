@@ -91,10 +91,17 @@ typedef struct {
 	/// read beyond the beginning of the dictionary.
 	size_t full;
 
+	/// Zero for a linear output window, LZ_DICT_INIT_POS for the ring.
+	size_t start;
+
+	/// Maximum match history from the stream, independent of output space.
+	size_t history;
+
 	/// Write limit
 	size_t limit;
 
-	/// Allocated size of buf. This is 2 * LZ_DICT_REPEAT_MAX bytes
+	/// Wrap threshold. A linear window never reaches it. For a ring,
+	/// the allocated size of buf is 2 * LZ_DICT_REPEAT_MAX bytes
 	/// larger than the actual dictionary size. This is enforced by
 	/// how the value for "full" is set; it can be at most
 	/// "size - 2 * LZ_DICT_REPEAT_MAX".
@@ -178,7 +185,7 @@ dict_get(const lzma_dict *const dict, const uint32_t distance)
 static inline uint8_t
 dict_get0(const lzma_dict *const dict)
 {
-	return dict->buf[dict->pos - 1];
+	return dict->pos == 0 ? 0 : dict->buf[dict->pos - 1];
 }
 
 
@@ -194,7 +201,7 @@ dict_is_empty(const lzma_dict *const dict)
 static inline bool
 dict_is_distance_valid(const lzma_dict *const dict, const size_t distance)
 {
-	return dict->full > distance;
+	return dict->full > distance && distance < dict->history;
 }
 
 
@@ -260,7 +267,7 @@ dict_repeat(lzma_dict *restrict dict,
 
 	// Update how full the dictionary is.
 	if (!dict->has_wrapped)
-		dict->full = dict->pos - LZ_DICT_INIT_POS;
+		dict->full = dict->pos - dict->start;
 
 	return *len != 0;
 }
@@ -272,7 +279,7 @@ dict_put(lzma_dict *restrict dict, uint8_t byte)
 	dict->buf[dict->pos++] = byte;
 
 	if (!dict->has_wrapped)
-		dict->full = dict->pos - LZ_DICT_INIT_POS;
+		dict->full = dict->pos - dict->start;
 }
 
 
@@ -309,7 +316,7 @@ dict_write(lzma_dict *restrict dict, const uint8_t *restrict in,
 			dict->buf, &dict->pos, dict->limit);
 
 	if (!dict->has_wrapped)
-		dict->full = dict->pos - LZ_DICT_INIT_POS;
+		dict->full = dict->pos - dict->start;
 
 	return;
 }

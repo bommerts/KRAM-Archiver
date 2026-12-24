@@ -150,6 +150,16 @@ pub(crate) struct lzma_stream {
     pub(crate) reserved_enum1: i32,
     pub(crate) reserved_enum2: i32,
 }
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct KramLzmaWindow {
+    pub(crate) allocator: [usize; 3],
+    pub(crate) out: *mut u8,
+    pub(crate) size: usize,
+}
+// One overflow byte plus 32 bytes for LZ_DICT_EXTRA vector copy tail.
+pub(crate) const LZMA_WINDOW_PAD: usize = 33;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct lzma_stream_flags {
@@ -384,6 +394,13 @@ extern "C" {
         written: *mut usize,
         capacity: usize,
     ) -> i32;
+    #[cfg(windows)]
+    pub(crate) fn kram_window_decoder(
+        stream: *mut lzma_stream,
+        window: *mut KramLzmaWindow,
+        out: *mut u8,
+        size: usize,
+    ) -> i32;
     pub(crate) fn lzma_raw_buffer_encode(
         arg0: *mut lzma_filter,
         arg1: *mut lzma_allocator,
@@ -616,6 +633,8 @@ native_layout!(
     total_out = 40,
     adler = 96
 );
+#[cfg(windows)]
+native_layout!(KramLzmaWindow, 40, 8, allocator = 0, out = 24, size = 32);
 #[cfg(windows)]
 native_layout!(
     z_stream_s,

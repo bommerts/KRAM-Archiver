@@ -2,7 +2,7 @@
 //! A zero in the template stands for the contents of one quoted attribute.
 //! Text and attribute values each go into their own length and value columns.
 use crate::*;
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
 const TAG_LIMIT: usize = 2048;
 const SLOT_LIMIT: usize = 64;
@@ -65,16 +65,19 @@ struct Column {
 }
 
 impl Column {
+    #[inline]
     fn push(&mut self, value: &[u8]) {
         self.lengths.put_size(value.len());
-        self.values.extend_from_slice(value);
+        if !value.is_empty() {
+            self.values.extend_from_slice(value);
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Groups {
-    text: usize,
-    first: usize,
+    text: u16,
+    first: u16,
 }
 
 impl Groups {
@@ -84,12 +87,12 @@ impl Groups {
             0
         } else {
             columns.push(Column::default());
-            columns.len() - 1
+            (columns.len() - 1) as u16
         };
         let first = if slots != 0 && columns.len() + slots <= GROUP_LIMIT {
             let start = columns.len();
             columns.resize_with(start + slots, Column::default);
-            start
+            start as u16
         } else {
             0
         };
@@ -101,18 +104,20 @@ impl Groups {
         if self.first == 0 {
             0
         } else {
-            self.first + slot
+            usize::from(self.first) + slot
         }
     }
 }
 
 struct Tag {
-    template: Box<[u8]>,
+    off: u32,
+    len: u32,
     hash: usize,
     groups: Groups,
 }
 
 struct Dictionary {
+    pool: Vec<u8>,
     tags: Vec<Tag>,
     ids: Vec<u16>,
 }
@@ -120,6 +125,7 @@ struct Dictionary {
 impl Dictionary {
     fn new() -> Self {
         Self {
+            pool: Vec::with_capacity(4096),
             tags: Vec::new(),
             ids: vec![0; 64],
         }
@@ -162,8 +168,11 @@ impl Dictionary {
         while self.ids[slot] != 0 {
             let id = usize::from(self.ids[slot]);
             let tag = &self.tags[id - 1];
-            if tag.hash == h && &*tag.template == template {
-                return Some((id, tag.groups));
+            if tag.hash == h && tag.len as usize == template.len() {
+                let start = tag.off as usize;
+                if &self.pool[start..start + tag.len as usize] == template {
+                    return Some((id, tag.groups));
+                }
             }
             slot = (slot + 1) & mask;
         }
@@ -171,8 +180,11 @@ impl Dictionary {
             return None;
         }
         let groups = Groups::assign(template, slots, columns);
+        let off = self.pool.len() as u32;
+        self.pool.extend_from_slice(template);
         self.tags.push(Tag {
-            template: template.into(),
+            off,
+            len: template.len() as u32,
             hash: h,
             groups,
         });
@@ -182,12 +194,13 @@ impl Dictionary {
     }
 
     fn encode(self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(self.pool.len() + self.tags.len() * 6 + 4);
         bytes.put_size(self.tags.len());
-        for tag in self.tags {
-            bytes.put_field(&tag.template);
-            bytes.put_size(tag.groups.text);
-            bytes.put_size(tag.groups.first);
+        for tag in &self.tags {
+            let start = tag.off as usize;
+            bytes.put_field(&self.pool[start..start + tag.len as usize]);
+            bytes.put_size(usize::from(tag.groups.text));
+            bytes.put_size(usize::from(tag.groups.first));
         }
         bytes
     }
@@ -229,17 +242,14 @@ fn split_markup(mut input: &[u8]) -> Option<Markup> {
                     for (i, &(a, b)) in attrs.iter().enumerate() {
                         columns[groups.column(i)].push(&tag[a..b]);
                     }
-                    active = groups.text;
+                    active = usize::from(groups.text);
                     hits += 1;
                     input = &input[len..];
                     continue;
                 }
             }
         }
-        let len = input[1..]
-            .iter()
-            .position(|&b| b == b'<')
-            .map_or(input.len(), |i| i + 1);
+        let len = crate::find_byte(&input[1..], b'<').map_or(input.len(), |i| i + 1);
         ops.push(0);
         columns[active].push(&input[..len]);
         input = &input[len..];
@@ -285,15 +295,27 @@ pub(crate) unsafe fn tx_xml_forward(data: *mut u8, len: usize, out: *mut KramTxO
     true
 }
 
-struct Reader<'a> {
-    lengths: Decoder<'a>,
-    values: Decoder<'a>,
+#[derive(Clone, Copy)]
+struct Reader {
+    len_pos: usize,
+    len_end: usize,
+    val_pos: usize,
+    val_end: usize,
 }
-impl Reader<'_> {
+
+impl Reader {
     #[inline]
-    fn append(&mut self, out: &mut Restored) -> Option<()> {
-        let len = usize::try_from(self.lengths.varint()?).ok()?;
-        out.append(self.values.read(len)?)
+    fn append(&mut self, lengths: &[u8], values: &[u8], out: &mut Restored) -> Option<()> {
+        let len = usize::try_from(read_varint(&lengths[..self.len_end], &mut self.len_pos)?).ok()?;
+        let next = self.val_pos.checked_add(len)?;
+        if next > self.val_end {
+            return None;
+        }
+        if len != 0 {
+            out.append(&values[self.val_pos..next])?;
+            self.val_pos = next;
+        }
+        Some(())
     }
 }
 
@@ -301,19 +323,24 @@ impl Reader<'_> {
 // Keep a bounded fallback for older templates outside the writer's limits.
 struct Template<'a> {
     bytes: &'a [u8],
+    slot_start: u32,
+    slot_end: u32,
     groups: Groups,
-    slots: Option<core::ops::Range<usize>>,
+    indexed: bool,
 }
 
 pub(crate) fn restore_markup(header: &[u8], streams: [&[u8]; 4], out: &mut Restored) -> Option<()> {
     let mut meta = Decoder::new(header);
     let count = usize::try_from(meta.varint()?).ok()?;
-    if !(1..=4096).contains(&count) {
+    if !(1..=4096).contains(&count) || count > meta.remaining() / 2 {
         return None;
     }
-    let [mut dictionary, mut ops, mut lengths, mut values] = streams.map(Decoder::new);
+    let mut dictionary = Decoder::new(streams[0]);
+    let mut ops = Decoder::new(streams[1]);
+    let lengths_all = streams[2];
+    let values_all = streams[3];
     let n = usize::try_from(dictionary.varint()?).ok()?;
-    if n > 8192 {
+    if n > 8192 || n > dictionary.remaining() / 3 {
         return None;
     }
     let mut tags = Vec::with_capacity(n);
@@ -328,71 +355,95 @@ pub(crate) fn restore_markup(header: &[u8], streams: [&[u8]; 4], out: &mut Resto
         let start = offsets.len();
         let mut indexed = bytes.len() <= TAG_LIMIT;
         if indexed {
-            for (i, &b) in bytes.iter().enumerate() {
-                if b == 0 {
-                    if offsets.len() - start == SLOT_LIMIT {
-                        offsets.truncate(start);
-                        indexed = false;
-                        break;
-                    }
-                    offsets.push(i as u16);
+            let mut scan = 0;
+            while let Some(rel) = crate::find_byte(&bytes[scan..], 0) {
+                let pos = scan + rel;
+                if offsets.len() - start == SLOT_LIMIT {
+                    offsets.truncate(start);
+                    indexed = false;
+                    break;
                 }
+                offsets.push(pos as u16);
+                scan = pos + 1;
             }
         }
         tags.push(Template {
             bytes,
-            groups: Groups { text, first },
-            slots: indexed.then_some(start..offsets.len()),
+            slot_start: start as u32,
+            slot_end: offsets.len() as u32,
+            groups: Groups {
+                text: text as u16,
+                first: first as u16,
+            },
+            indexed,
         });
     }
     let mut readers = Vec::with_capacity(count);
+    let mut lpos = 0usize;
+    let mut vpos = 0usize;
     for _ in 0..count {
         let ll = usize::try_from(meta.varint()?).ok()?;
         let vl = usize::try_from(meta.varint()?).ok()?;
+        if ll > lengths_all.len() - lpos || vl > values_all.len() - vpos {
+            return None;
+        }
         readers.push(Reader {
-            lengths: Decoder::new(lengths.read(ll)?),
-            values: Decoder::new(values.read(vl)?),
+            len_pos: lpos,
+            len_end: lpos + ll,
+            val_pos: vpos,
+            val_end: vpos + vl,
         });
+        lpos += ll;
+        vpos += vl;
     }
-    if lengths.remaining() != 0 || values.remaining() != 0 {
+    if lpos != lengths_all.len() || vpos != values_all.len() {
         return None;
     }
 
-    let mut active = 0;
+    let mut active = 0usize;
     while ops.remaining() != 0 {
         let op = usize::try_from(ops.varint()?).ok()?;
         if op == 0 {
-            readers[active].append(out)?;
+            readers[active].append(lengths_all, values_all, out)?;
             continue;
         }
         let tag = tags.get(op - 1)?;
         let mut start = 0;
-        if let Some(range) = &tag.slots {
-            for (slot, &offset) in offsets[range.clone()].iter().enumerate() {
+        if tag.indexed {
+            for (slot, &offset) in offsets[tag.slot_start as usize..tag.slot_end as usize]
+                .iter()
+                .enumerate()
+            {
                 let i = usize::from(offset);
-                out.append(&tag.bytes[start..i])?;
-                readers.get_mut(tag.groups.column(slot))?.append(out)?;
+                if i > start {
+                    out.append(&tag.bytes[start..i])?;
+                }
+                readers
+                    .get_mut(tag.groups.column(slot))?
+                    .append(lengths_all, values_all, out)?;
                 start = i + 1;
             }
         } else {
-            for (slot, i) in tag
-                .bytes
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &b)| (b == 0).then_some(i))
-                .enumerate()
-            {
-                out.append(&tag.bytes[start..i])?;
-                readers.get_mut(tag.groups.column(slot))?.append(out)?;
-                start = i + 1;
+            let mut slot = 0;
+            while let Some(rel) = crate::find_byte(&tag.bytes[start..], 0) {
+                if rel != 0 {
+                    out.append(&tag.bytes[start..start + rel])?;
+                }
+                readers
+                    .get_mut(tag.groups.column(slot))?
+                    .append(lengths_all, values_all, out)?;
+                slot += 1;
+                start += rel + 1;
             }
         }
-        out.append(&tag.bytes[start..])?;
-        active = tag.groups.text;
+        if start < tag.bytes.len() {
+            out.append(&tag.bytes[start..])?;
+        }
+        active = usize::from(tag.groups.text);
     }
     readers
         .iter()
-        .all(|r| r.lengths.remaining() == 0 && r.values.remaining() == 0)
+        .all(|r| r.len_pos == r.len_end && r.val_pos == r.val_end)
         .then_some(())
 }
 
@@ -465,5 +516,44 @@ mod tests {
             Some(DICT_LIMIT as u64)
         );
         assert_eq!(restore(&split), Some(input));
+    }
+
+    #[test]
+    fn restore_unindexed_legacy_template() {
+        let mut tmpl = b"<wide".to_vec();
+        let mut expected = b"<wide".to_vec();
+        let mut lengths = Vec::new();
+        let mut values = Vec::new();
+        for _ in 0..66 {
+            tmpl.extend_from_slice(b" k=\"\0\"");
+            expected.extend_from_slice(b" k=\"ok\"");
+            lengths.put_size(2);
+            values.extend_from_slice(b"ok");
+        }
+        tmpl.extend_from_slice(b"/>");
+        expected.extend_from_slice(b"/>");
+
+        let mut dict = Vec::new();
+        dict.put_size(1);
+        dict.put_field(&tmpl);
+        dict.put_size(0);
+        dict.put_size(0);
+
+        let mut ops = Vec::new();
+        ops.put_size(1);
+
+        let mut header = Vec::new();
+        header.put_size(1);
+        header.put_size(lengths.len());
+        header.put_size(values.len());
+
+        let mut out = Vec::new();
+        restore_markup(
+            &header,
+            [&dict, &ops, &lengths, &values],
+            &mut Restored::buffer(&mut out),
+        )
+        .unwrap();
+        assert_eq!(out, expected);
     }
 }

@@ -2,14 +2,27 @@ use crate::*;
 const KRAM_MAX_FILES: u32 = 500000;
 const RAR5_BLOCK_TOKENS: u32 = 65536;
 const RAR5_HASH_BITS: i32 = 16;
+const RAR5_MAX_FILTERS: usize = 1024;
+const RAR4_WIN_SIZE: usize = 4_194_304;
 
-#[repr(C)]
+// Fast 64-bit MSB-first register-buffered bit reader. Valid unread bits live
+// in the top `avail` bits of `buf`; the low `(64 - avail)` bits are always
+// zero so EOF zero-extension is free while `bit_pos > bit_limit` stays exact.
 #[derive(Clone, Copy)]
 pub(crate) struct RarBr {
-    pub(crate) data: *mut u8,
-    pub(crate) len: usize,
+    pub(crate) buf: u64,
+    pub(crate) avail: u32,
+    pub(crate) start: usize,
+    pub(crate) end_pos: usize,
     pub(crate) bit_pos: usize,
     pub(crate) bit_limit: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Rar5Slot {
+    slot: usize,
+    bits: u32,
+    extra: u32,
 }
 
 #[repr(C)]
@@ -21,20 +34,39 @@ pub(crate) struct Rar5Filter {
     pub(crate) channels: u8,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct Rar5DecState {
     pub(crate) win: *mut u8,
     pub(crate) win_size: usize,
     pub(crate) win_pos: usize,
-
     pub(crate) old_dist: [u32; 4],
     pub(crate) last_len: u32,
-    pub(crate) ld: KramHuffDec,
-    pub(crate) dd: KramHuffDec,
-    pub(crate) ldd: KramHuffDec,
-    pub(crate) rd: KramHuffDec,
+    pub(crate) ld: core::mem::MaybeUninit<KramHuffDec>,
+    pub(crate) dd: core::mem::MaybeUninit<KramHuffDecSmall>,
+    pub(crate) ldd: core::mem::MaybeUninit<KramHuffDecSmall>,
+    pub(crate) rd: core::mem::MaybeUninit<KramHuffDecSmall>,
+    pub(crate) bd: core::mem::MaybeUninit<KramHuffDecSmall>,
     pub(crate) tables_ready: bool,
+    pub(crate) tables_init: bool,
+}
+
+impl Rar5DecState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            win: ptr::null_mut(),
+            win_size: 0,
+            win_pos: 0,
+            old_dist: [0; 4],
+            last_len: 0,
+            ld: core::mem::MaybeUninit::uninit(),
+            dd: core::mem::MaybeUninit::uninit(),
+            ldd: core::mem::MaybeUninit::uninit(),
+            rd: core::mem::MaybeUninit::uninit(),
+            bd: core::mem::MaybeUninit::uninit(),
+            tables_ready: false,
+            tables_init: false,
+        }
+    }
 }
 
 #[repr(C)]
@@ -71,8 +103,6 @@ pub(crate) struct RarPackCtx {
     pub(crate) total_raw: u64,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct Rar4DecState {
     pub(crate) win: *mut u8,
     pub(crate) win_pos: usize,
@@ -81,11 +111,35 @@ pub(crate) struct Rar4DecState {
     pub(crate) low_dist_rep: u32,
     pub(crate) prev_low_dist: u32,
     pub(crate) old_table: [u8; 404],
-    pub(crate) ld: KramHuffDec,
-    pub(crate) dd: KramHuffDec,
-    pub(crate) ldd: KramHuffDec,
-    pub(crate) rd: KramHuffDec,
+    pub(crate) ld: core::mem::MaybeUninit<KramHuffDec>,
+    pub(crate) dd: core::mem::MaybeUninit<KramHuffDecSmall>,
+    pub(crate) ldd: core::mem::MaybeUninit<KramHuffDecSmall>,
+    pub(crate) rd: core::mem::MaybeUninit<KramHuffDecSmall>,
+    pub(crate) bd: core::mem::MaybeUninit<KramHuffDecSmall>,
     pub(crate) tables_ready: bool,
+    pub(crate) tables_init: bool,
+}
+
+impl Rar4DecState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            win: ptr::null_mut(),
+            win_pos: 0,
+            old_dist: [0; 4],
+            last_len: 0,
+            low_dist_rep: 0,
+            prev_low_dist: 0,
+            old_table: [0; 404],
+            ld: core::mem::MaybeUninit::uninit(),
+            dd: core::mem::MaybeUninit::uninit(),
+            ldd: core::mem::MaybeUninit::uninit(),
+            rd: core::mem::MaybeUninit::uninit(),
+            bd: core::mem::MaybeUninit::uninit(),
+            tables_ready: false,
+            tables_init: false,
+        }
+    }
 }
 
 #[repr(C)]
@@ -131,117 +185,194 @@ pub(crate) struct RarUnpackCtx {
 // RAR29/RAR3/RAR4 LZSS/Huffman (299/60/17/28 tables, 4 MB window)
 // - RAR5 Writer: Spec-compliant RAR5 archives (Method 0 Store + Method 3 full
 // RAR5 LZSS+Huffman with LRU old_dist[4] and parallel per-file compression)
-static mut RAR4_SIG: [u8; 7] = [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 0u8];
-static mut RAR5_SIG: [u8; 8] = [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 1u8, 0u8];
+const RAR4_SIG: [u8; 7] = [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 0u8];
+const RAR5_SIG: [u8; 8] = [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 1u8, 0u8];
 
-unsafe fn rar_br_init(br: *mut RarBr, data: *mut u8, len: usize, bit_limit: usize) {
-    (*br).data = data;
-    (*br).len = len;
-    (*br).bit_pos = 0usize;
-    (*br).bit_limit = bit_limit;
-}
-
-#[inline]
-unsafe fn rar_br_peek16(br: *mut RarBr) -> u32 {
-    let reader = &*br;
-    let byte = reader.bit_pos >> 3;
-    let shift = reader.bit_pos & 7;
-    if byte >= reader.len {
-        return 0;
+impl RarBr {
+    #[inline]
+    fn new(src: &[u8], start: usize, len: usize, bit_limit: usize) -> Self {
+        let mut br = Self {
+            buf: 0,
+            avail: 0,
+            start,
+            end_pos: (start + len).min(src.len()),
+            bit_pos: 0,
+            bit_limit,
+        };
+        br.refill(src);
+        br
     }
-    let remain = reader.len - byte;
-    let p = reader.data.add(byte);
-    let word = if remain >= 4 {
-        u32::from_be(p.cast::<u32>().read_unaligned())
-    } else {
-        // Match the original zero extension at the end of a block.
-        let mut tail = [0; 4];
-        ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), remain);
-        u32::from_be_bytes(tail)
-    };
-    (word << shift) >> 16
-}
 
-unsafe fn rar_br_get(br: *mut RarBr, n: i32) -> u32 {
-    if n == 0 {
-        return 0u32;
+    #[inline(always)]
+    fn refill(&mut self, src: &[u8]) {
+        let byte = self.start + (self.bit_pos >> 3);
+        if byte + 8 <= self.end_pos {
+            // Safety: end_pos <= src.len() by construction in RarBr::new.
+            let w = unsafe {
+                u64::from_be(src.as_ptr().add(byte).cast::<u64>().read_unaligned())
+            };
+            let shift = (self.bit_pos & 7) as u32;
+            self.buf = w << shift;
+            self.avail = 64 - shift;
+        } else {
+            self.refill_tail(src);
+        }
     }
-    if n <= 16 {
-        let v: u32 = rar_br_peek16(br) >> (16 - n);
-        (*br).bit_pos += n as usize;
-        return v;
-    }
-    let hi: u32 = rar_br_get(br, 16);
-    let lo: u32 = rar_br_get(br, n - 16);
-    hi << (n - 16) | lo
-}
 
-#[inline]
-unsafe fn rar_huff_decode(br: *mut RarBr, h: *mut KramHuffDec) -> i32 {
-    let table = &*h;
-    if let Some((symbol, width)) = table.lookup(rar_br_peek16(br) as u16) {
-        (*br).bit_pos += width as usize;
-        i32::from(symbol)
-    } else if table.is_single {
-        (*br).bit_pos += table.max_len as usize;
-        i32::from(table.single_sym)
-    } else {
-        -1
+    #[cold]
+    #[inline(never)]
+    fn refill_tail(&mut self, src: &[u8]) {
+        let mut byte = self.start + (self.bit_pos >> 3);
+        let shift = (self.bit_pos & 7) as u32;
+        let mut w = 0u64;
+        let mut loaded = 0u32;
+        while byte < self.end_pos && loaded < 64 {
+            w |= u64::from(src[byte]) << (56 - loaded);
+            byte += 1;
+            loaded += 8;
+        }
+        if loaded > shift {
+            self.buf = w << shift;
+            self.avail = loaded - shift;
+        } else {
+            self.buf = 0;
+            self.avail = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        self.bit_pos += n as usize;
+        if n < self.avail {
+            self.buf <<= n;
+            self.avail -= n;
+        } else {
+            self.buf = 0;
+            self.avail = 0;
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, src: &[u8], n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        if self.avail < n {
+            self.refill(src);
+        }
+        let val = (self.buf >> (64 - n)) as u32;
+        self.consume(n);
+        val
+    }
+
+    #[inline]
+    fn align_byte(&mut self) {
+        let rem = (self.bit_pos & 7) as u32;
+        if rem != 0 {
+            self.consume(8 - rem);
+        }
+    }
+
+    #[inline(always)]
+    fn huff_decode(&mut self, src: &[u8], h: &KramHuffDec) -> i32 {
+        if self.avail < 16 {
+            self.refill(src);
+        }
+        let prefix = (self.buf >> 48) as u16;
+        if let Some((symbol, width)) = h.lookup(prefix) {
+            self.consume(width);
+            i32::from(symbol)
+        } else if h.is_single && h.max_len > 0 {
+            self.consume(h.max_len as u32);
+            i32::from(h.single_sym)
+        } else {
+            -1
+        }
+    }
+
+    #[inline]
+    fn huff_decode_small(&mut self, src: &[u8], h: &KramHuffDecSmall) -> i32 {
+        if self.avail < 16 {
+            self.refill(src);
+        }
+        let prefix = (self.buf >> 48) as u16;
+        if let Some((symbol, width)) = h.lookup(prefix) {
+            self.consume(width);
+            i32::from(symbol)
+        } else if h.is_single && h.max_len > 0 {
+            self.consume(h.max_len as u32);
+            i32::from(h.single_sym)
+        } else {
+            -1
+        }
     }
 }
 
 // RAR5 Length/Distance Slot Conversions & Built-in Filters
-unsafe fn rar5_slot_to_len(br: *mut RarBr, slot: i32) -> u32 {
+#[inline]
+fn rar5_slot_to_len(br: &mut RarBr, src: &[u8], slot: u32) -> u32 {
     if slot < 8 {
-        return (2 + slot) as u32;
+        return 2 + slot;
     }
-    let lbits: i32 = (slot >> 2) - 1;
-    let base: u32 = 2u32 + ((4u32 | (slot & 3) as u32) << lbits);
-    base + rar_br_get(br, lbits)
+    let lbits = (slot >> 2) - 1;
+    let base = 2 + ((4 | (slot & 3)) << lbits);
+    base + br.get(src, lbits)
 }
 
-unsafe fn rar5_len_to_slot(len: u32, out_bits: *mut i32, out_extra: *mut u32) -> i32 {
-    if len < 10u32 {
-        *out_bits = 0;
-        *out_extra = 0u32;
-        return (len - 2u32) as i32;
+#[inline]
+fn rar5_len_to_slot(len: u32) -> Rar5Slot {
+    if len < 10 {
+        return Rar5Slot {
+            slot: (len - 2) as usize,
+            bits: 0,
+            extra: 0,
+        };
     }
-    let v: u32 = len - 2u32;
-    let lbits = v.ilog2() as i32 - 2;
-    let top2: i32 = (v >> lbits & 3u32) as i32;
-    let slot: i32 = (lbits + 1) << 2 | top2;
-    *out_bits = lbits;
-    *out_extra = v & ((1u32 << lbits) - 1u32);
-    slot
+    let v = len - 2;
+    let lbits = v.ilog2() - 2;
+    let top2 = (v >> lbits) & 3;
+    let slot = (((lbits + 1) << 2) | top2) as usize;
+    let extra = v & ((1u32 << lbits) - 1);
+    Rar5Slot {
+        slot,
+        bits: lbits,
+        extra,
+    }
 }
 
-unsafe fn rar5_dist_to_slot(dist: u32, out_bits: *mut i32, out_extra: *mut u32) -> i32 {
-    let d: u32 = dist - 1u32;
-    if d < 4u32 {
-        *out_bits = 0;
-        *out_extra = 0u32;
-        return d as i32;
+#[inline]
+fn rar5_dist_to_slot(dist: u32) -> Rar5Slot {
+    let d = dist - 1;
+    if d < 4 {
+        return Rar5Slot {
+            slot: d as usize,
+            bits: 0,
+            extra: 0,
+        };
     }
-    let dbits = d.ilog2() as i32 - 1;
-    let slot: i32 = (dbits + 1) << 1 | (d >> dbits & 1u32) as i32;
-    *out_bits = dbits;
-    *out_extra = d & ((1u32 << dbits) - 1u32);
-    slot
+    let dbits = d.ilog2() - 1;
+    let slot = (((dbits + 1) << 1) | ((d >> dbits) & 1)) as usize;
+    let extra = d & ((1u32 << dbits) - 1);
+    Rar5Slot {
+        slot,
+        bits: dbits,
+        extra,
+    }
 }
 
-unsafe fn rar5_apply_filter(f: *mut Rar5Filter, buf: *mut u8, buf_len: usize) {
-    if (*f).block_start >= buf_len as u64 || (*f).block_len == 0u32 {
+unsafe fn rar5_apply_filter(f: &Rar5Filter, buf: *mut u8, buf_len: usize) {
+    if f.block_start >= buf_len as u64 || f.block_len == 0u32 {
         return;
     }
-    let start: usize = (*f).block_start as usize;
-    let mut flen: usize = (*f).block_len as usize;
+    let start: usize = f.block_start as usize;
+    let mut flen: usize = f.block_len as usize;
     if start + flen > buf_len {
         flen = buf_len - start;
     }
     let data: *mut u8 = buf.wrapping_add(start);
-    if (*f).r#type == 0 {
+    if f.r#type == 0 {
         // FILTER_DELTA
-        let ch: usize = (*f).channels as usize;
+        let ch: usize = f.channels as usize;
         if ch == 0usize || ch > 32usize {
             return;
         }
@@ -252,94 +383,81 @@ unsafe fn rar5_apply_filter(f: *mut Rar5Filter, buf: *mut u8, buf_len: usize) {
         let mut src_pos: usize = 0;
         for c in 0..ch {
             let mut prev: u8 = 0;
-            {
-                let mut dst: usize = c;
-                while dst < flen {
-                    prev = (prev as i32
-                        - *data.wrapping_add({
-                            let before = src_pos;
-                            src_pos += 1;
-                            before
-                        }) as i32) as u8;
-                    *tmp.wrapping_add(dst) = prev;
-                    dst += ch;
-                }
+            let mut dst: usize = c;
+            while dst < flen {
+                prev = prev.wrapping_sub(*data.add(src_pos));
+                src_pos += 1;
+                *tmp.add(dst) = prev;
+                dst += ch;
             }
         }
         memcpy(data.cast::<c_void>(), tmp.cast::<c_void>(), flen);
         free(tmp.cast::<c_void>());
-    } else if (*f).r#type as i32 == 1 || (*f).r#type as i32 == 2 {
+    } else if f.r#type == 1 || f.r#type == 2 {
         // FILTER_E8 / FILTER_E8E9
         let file_size: u32 = 16777216;
-        let cmp2: u8 = (if (*f).r#type as i32 == 2 { 233 } else { 232 }) as u8;
-        {
-            let mut cur: usize = 0;
-            while cur + 4usize < flen {
-                let b: u8 = *data.wrapping_add({
-                    let before = cur;
-                    cur += 1;
-                    before
-                });
-                if b as i32 == 232 || b as i32 == cmp2 as i32 {
-                    let offset: u32 = (start + cur) as u32;
-                    let addr: u32 = rd_u32le(data.wrapping_add(cur));
-                    if (addr as i32) < 0 {
-                        if (addr + offset) as i32 >= 0 {
-                            wr_u32le(data.wrapping_add(cur), addr + file_size);
-                        }
-                    } else if addr < file_size {
-                        wr_u32le(data.wrapping_add(cur), addr - offset);
+        let cmp2: u8 = if f.r#type == 2 { 233 } else { 232 };
+        let mut cur: usize = 0;
+        while cur + 4usize < flen {
+            let b: u8 = *data.add(cur);
+            cur += 1;
+            if b == 232 || b == cmp2 {
+                let offset: u32 = (start + cur) as u32;
+                let addr: u32 = rd_u32le(data.add(cur));
+                if (addr as i32) < 0 {
+                    if (addr.wrapping_add(offset) as i32) >= 0 {
+                        wr_u32le(data.add(cur), addr.wrapping_add(file_size));
                     }
-                    cur += 4usize;
-                }
-            }
-        }
-    } else if (*f).r#type as i32 == 3 {
-        // FILTER_ARM (24-bit BL 0xEB)
-        {
-            let mut cur: usize = 0;
-            while cur + 4usize <= flen {
-                if *data.wrapping_add(cur + 3usize) as i32 == 235 {
-                    let mut offset: u32 = *data.wrapping_add(cur) as u32
-                        | (*data.wrapping_add(cur + 1usize) as u32) << 8
-                        | (*data.wrapping_add(cur + 2usize) as u32) << 16;
-                    offset -= ((start + cur) / 4usize) as u32;
-                    *data.wrapping_add(cur) = (offset & 255u32) as u8;
-                    *data.wrapping_add(cur + 1usize) = (offset >> 8 & 255u32) as u8;
-                    *data.wrapping_add(cur + 2usize) = (offset >> 16 & 255u32) as u8;
+                } else if addr < file_size {
+                    wr_u32le(data.add(cur), addr.wrapping_sub(offset));
                 }
                 cur += 4usize;
             }
         }
+    } else if f.r#type == 3 {
+        // FILTER_ARM (24-bit BL 0xEB)
+        let mut cur: usize = 0;
+        while cur + 4usize <= flen {
+            if *data.add(cur + 3usize) == 235 {
+                let mut offset: u32 = u32::from(*data.add(cur))
+                    | (u32::from(*data.add(cur + 1usize)) << 8)
+                    | (u32::from(*data.add(cur + 2usize)) << 16);
+                offset = offset.wrapping_sub(((start + cur) / 4usize) as u32);
+                *data.add(cur) = (offset & 255u32) as u8;
+                *data.add(cur + 1usize) = ((offset >> 8) & 255u32) as u8;
+                *data.add(cur + 2usize) = ((offset >> 16) & 255u32) as u8;
+            }
+            cur += 4usize;
+        }
     }
 }
 
-unsafe fn rar5_dec_reset(st: *mut Rar5DecState, dict_size: usize) {
-    if (*st).win_size < dict_size {
-        free((*st).win as *mut c_void);
-        (*st).win = calloc(1usize, dict_size).cast::<u8>();
-        (*st).win_size = dict_size;
+unsafe fn rar5_dec_reset(st: &mut Rar5DecState, dict_size: usize) {
+    if st.win_size < dict_size {
+        free(st.win as *mut c_void);
+        st.win = calloc(1usize, dict_size).cast::<u8>();
+        st.win_size = dict_size;
     }
-    (*st).win_pos = 0usize;
-
-    memset(
-        &raw mut (*st).old_dist as *mut u32 as *mut c_void,
-        0,
-        size_of::<[u32; 4]>(),
-    );
-    (*st).last_len = 0u32;
-    (*st).tables_ready = false;
+    st.win_pos = 0usize;
+    st.old_dist = [0; 4];
+    st.last_len = 0u32;
+    st.tables_ready = false;
 }
 
 // RAR4 lengths are deltas from the preceding table. RAR5 starts at
 // zero. Both formats use the same alphabet and bounded repeat codes.
-unsafe fn read_table_lengths(br: *mut RarBr, table: &mut [u8]) -> bool {
+fn read_table_lengths(
+    br: &mut RarBr,
+    src: &[u8],
+    bd: &mut core::mem::MaybeUninit<KramHuffDecSmall>,
+    table: &mut [u8],
+) -> bool {
     let mut lengths = [0u8; 20];
     let mut pos = 0;
     while pos < lengths.len() {
-        let len = rar_br_get(br, 4);
+        let len = br.get(src, 4);
         if len == 15 {
-            let zeros = rar_br_get(br, 4) as usize;
+            let zeros = br.get(src, 4) as usize;
             if zeros != 0 {
                 pos += zeros + 2;
                 continue;
@@ -348,13 +466,19 @@ unsafe fn read_table_lengths(br: *mut RarBr, table: &mut [u8]) -> bool {
         lengths[pos] = len as u8;
         pos += 1;
     }
-    let mut alphabet: KramHuffDec = core::mem::zeroed();
-    if !alphabet.build(&lengths, 15) {
+    if br.bit_pos > br.bit_limit {
         return false;
     }
+    if !KramHuffDecSmall::build_uninit(bd, &lengths, 15) {
+        return false;
+    }
+    let alphabet = unsafe { bd.assume_init_ref() };
     pos = 0;
     while pos < table.len() {
-        let sym = rar_huff_decode(br, &mut alphabet);
+        let sym = br.huff_decode_small(src, alphabet);
+        if br.bit_pos > br.bit_limit {
+            return false;
+        }
         match sym {
             0..=15 => {
                 table[pos] = (table[pos] + sym as u8) & 15;
@@ -369,10 +493,13 @@ unsafe fn read_table_lengths(br: *mut RarBr, table: &mut [u8]) -> bool {
                     return false;
                 };
                 let count = if sym & 1 == 0 {
-                    rar_br_get(br, 3) + 3
+                    br.get(src, 3) + 3
                 } else {
-                    rar_br_get(br, 7) + 11
+                    br.get(src, 7) + 11
                 };
+                if br.bit_pos > br.bit_limit {
+                    return false;
+                }
                 let end = table.len().min(pos + count as usize);
                 table[pos..end].fill(value);
                 pos = end;
@@ -383,259 +510,271 @@ unsafe fn read_table_lengths(br: *mut RarBr, table: &mut [u8]) -> bool {
     true
 }
 
-unsafe fn rar5_read_tables(br: *mut RarBr, st: *mut Rar5DecState) -> bool {
-    let mut table = [0; 430];
-    if !read_table_lengths(br, &mut table) {
+unsafe fn rar5_read_tables(br: &mut RarBr, src: &[u8], st: &mut Rar5DecState) -> bool {
+    st.tables_ready = false;
+    let mut table = [0u8; 430];
+    if !read_table_lengths(br, src, &mut st.bd, &mut table) {
         return false;
     }
-    if !(*st).ld.build(&table[0..306], 15) {
+    let ok = if st.tables_init {
+        st.ld.assume_init_mut().build(&table[0..306], 15)
+            && st.dd.assume_init_mut().build(&table[306..370], 15)
+            && st.ldd.assume_init_mut().build(&table[370..386], 15)
+            && st.rd.assume_init_mut().build(&table[386..430], 15)
+    } else {
+        KramHuffDec::build_uninit(&mut st.ld, &table[0..306], 15)
+            && KramHuffDecSmall::build_uninit(&mut st.dd, &table[306..370], 15)
+            && KramHuffDecSmall::build_uninit(&mut st.ldd, &table[370..386], 15)
+            && KramHuffDecSmall::build_uninit(&mut st.rd, &table[386..430], 15)
+    };
+    if !ok {
         return false;
     }
-    if !(*st).dd.build(&table[306..370], 15) {
-        return false;
-    }
-    if !(*st).ldd.build(&table[370..386], 15) {
-        return false;
-    }
-    if !(*st).rd.build(&table[386..430], 15) {
-        return false;
-    }
-    (*st).tables_ready = true;
+    st.tables_init = true;
+    st.tables_ready = true;
     true
 }
 
-unsafe fn rar5_read_filter_val(br: *mut RarBr) -> u32 {
-    let bc: u32 = rar_br_get(br, 2) + 1u32;
-    let mut v: u32 = 0;
-    for i in 0u32..bc {
-        v |= rar_br_get(br, 8) << (i * 8u32);
+#[inline]
+fn rar5_read_filter_val(br: &mut RarBr, src: &[u8]) -> u32 {
+    let bc = br.get(src, 2) + 1;
+    let mut v = 0u32;
+    for i in 0..bc {
+        v |= br.get(src, 8) << (i * 8);
     }
     v
 }
 
 unsafe fn rar5_decompress(
-    st: *mut Rar5DecState,
+    st: &mut Rar5DecState,
     packed: &KramBuf,
     entry: &RarEntry,
     keep_history: bool,
     out: *mut KramBuf,
 ) -> bool {
-    let (src, src_len) = (packed.data, packed.len);
+    let (src_ptr, src_len) = (packed.data, packed.len);
     let (unp_size, dict_size, solid) = (entry.unp_size as usize, entry.dict_size, entry.is_solid);
+    if dict_size == 0 {
+        return false;
+    }
     if keep_history {
-        if !solid || (*st).win.is_null() || (*st).win_size < dict_size {
+        if !solid || st.win.is_null() || st.win_size < dict_size {
             rar5_dec_reset(st, dict_size);
         }
-        if (*st).win.is_null() {
+        if st.win.is_null() {
             return false;
         }
     } else {
         // Fresh state per independent entry. Filters run after match expansion.
-        (*st).win_size = dict_size;
+        st.win_size = dict_size;
     }
     buf_reserve(out, unp_size);
-    let win_mask = (*st).win_size - 1;
-    // dict_size is power of 2
-    let mut filters: *mut Rar5Filter = ptr::null_mut::<Rar5Filter>();
-    let mut n_filters: usize = 0;
-    let mut cap_filters: usize = 0;
+    let win_size = st.win_size;
+    let win_mask = win_size - 1;
+    let src_slice = if src_len == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(src_ptr, src_len)
+    };
+    let dst = core::slice::from_raw_parts_mut(
+        if unp_size == 0 {
+            core::ptr::NonNull::<core::mem::MaybeUninit<u8>>::dangling().as_ptr()
+        } else {
+            (*out).data.cast::<core::mem::MaybeUninit<u8>>()
+        },
+        unp_size,
+    );
+    let mut out_pos: usize = 0;
+    let mut old_dist = if keep_history { st.old_dist } else { [0u32; 4] };
+    let mut last_len = if keep_history { st.last_len } else { 0u32 };
+    let mut win_pos = if keep_history { st.win_pos } else { 0usize };
+    let mut filters = alloc::vec::Vec::<Rar5Filter>::new();
     let mut pos: usize = 0;
-    let mut last_block: bool = false;
-    'fail: {
-        'cycle1: while (*out).len < unp_size && pos < src_len {
-            if pos + 2usize > src_len {
-                break 'fail;
-            }
-            let bflags: u8 = *src.wrapping_add(pos);
-            let bcksum: u8 = *src.wrapping_add(pos + 1usize);
-            let bit_size: i32 = (bflags as i32 & 7) + 1;
-            let byte_cnt: i32 = (bflags as i32 >> 3 & 3) + 1;
-            if byte_cnt > 3 || pos + 2usize + byte_cnt as usize > src_len {
-                break 'fail;
-            }
-            let mut bsize: u32 = 0;
-            let mut check: u8 = (90 ^ bflags as i32) as u8;
-            for k in 0..byte_cnt {
-                let b: u8 = *src.wrapping_add(pos + 2usize + k as usize);
-                bsize |= (b as u32) << (k * 8);
-                check ^= b as i32 as u8;
-            }
-            if check as i32 != bcksum as i32 {
-                fprintf!(
-                    error_stream(),
-                    cstr!("Error: RAR5 block checksum mismatch\n")
-                );
-                break 'fail;
-            }
-            pos += 2usize + byte_cnt as usize;
-            if bsize == 0u32 || pos + bsize as usize > src_len {
-                break 'fail;
-            }
-            last_block = bflags as i32 & 64 != 0;
-            let has_table: bool = bflags as i32 & 128 != 0;
-            let total_bits: usize = (bsize as usize - 1usize) * 8usize + bit_size as usize;
-            let mut br: RarBr = unsafe { core::mem::zeroed() };
-            rar_br_init(
-                &raw mut br,
-                src.wrapping_add(pos),
-                bsize as usize,
-                total_bits,
+    while out_pos < unp_size && pos < src_len {
+        if pos + 2usize > src_len {
+            return false;
+        }
+        let bflags = src_slice[pos];
+        let bcksum = src_slice[pos + 1];
+        let bit_size = usize::from(bflags & 7) + 1;
+        let byte_cnt = usize::from((bflags >> 3) & 3) + 1;
+        if byte_cnt > 3 || pos + 2 + byte_cnt > src_len {
+            return false;
+        }
+        let mut bsize = 0usize;
+        let mut check = 0x5au8 ^ bflags;
+        for k in 0..byte_cnt {
+            let b = src_slice[pos + 2 + k];
+            bsize |= usize::from(b) << (k * 8);
+            check ^= b;
+        }
+        if check != bcksum {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: RAR5 block checksum mismatch\n")
             );
-            if has_table && !rar5_read_tables(&raw mut br, st) {
-                break 'fail;
+            return false;
+        }
+        pos += 2 + byte_cnt;
+        if bsize == 0 || bsize > src_len - pos {
+            return false;
+        }
+        let last_block = (bflags & 64) != 0;
+        let has_table = (bflags & 128) != 0;
+        let total_bits = (bsize - 1) * 8 + bit_size;
+        let mut br = RarBr::new(src_slice, pos, bsize, total_bits);
+        if has_table && !rar5_read_tables(&mut br, src_slice, st) {
+            return false;
+        }
+        if !st.tables_ready {
+            return false;
+        }
+        let ld = st.ld.assume_init_ref();
+        let dd = st.dd.assume_init_ref();
+        let ldd = st.ldd.assume_init_ref();
+        let rd = st.rd.assume_init_ref();
+        let win = st.win;
+        while br.bit_pos < br.bit_limit && out_pos < unp_size {
+            let sym = br.huff_decode(src_slice, ld);
+            if sym < 0 || br.bit_pos > br.bit_limit {
+                return false;
             }
-            if !(*st).tables_ready {
-                break 'fail;
-            }
-            while br.bit_pos < br.bit_limit && (*out).len < unp_size {
-                let sym: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).ld);
-                if sym < 0 {
-                    break 'fail;
+            if sym < 256 {
+                let b = sym as u8;
+                dst[out_pos].write(b);
+                out_pos += 1;
+                if keep_history {
+                    *win.add(win_pos) = b;
+                    win_pos = (win_pos + 1) & win_mask;
                 }
-                if sym < 256 {
-                    let b: u8 = sym as u8;
-                    *(*out).data.wrapping_add({
-                        let before = (*out).len;
-                        (*out).len += 1;
-                        before
-                    }) = b;
-                    if keep_history {
-                        *(*st).win.add((*st).win_pos) = b;
-                        (*st).win_pos = ((*st).win_pos + 1) & win_mask;
-                    }
-                } else if sym == 256 {
-                    // Filter declaration
-                    let fstart: u32 = rar5_read_filter_val(&raw mut br);
-                    let flen: u32 = rar5_read_filter_val(&raw mut br);
-                    let ftype: u8 = rar_br_get(&raw mut br, 3) as u8;
-                    let fch: u8 = (if ftype == 0 {
-                        (rar_br_get(&raw mut br, 5) + 1u32) as u8 as i32
-                    } else {
-                        0
-                    }) as u8;
-                    if n_filters == cap_filters {
-                        cap_filters = if cap_filters != 0 {
-                            cap_filters * 2usize
-                        } else {
-                            8usize
-                        };
-                        filters = realloc(
-                            filters.cast::<c_void>(),
-                            (cap_filters as u64 * size_of::<Rar5Filter>() as u64) as usize,
-                        )
-                        .cast::<Rar5Filter>();
-                    }
-                    (*filters.wrapping_add(n_filters)).block_start =
-                        ((*out).len + fstart as usize) as u64;
-                    (*filters.wrapping_add(n_filters)).block_len = flen;
-                    (*filters.wrapping_add(n_filters)).r#type = ftype;
-                    (*filters.wrapping_add(n_filters)).channels = fch;
-                    n_filters += 1usize;
+            } else if sym == 256 {
+                // Filter declaration
+                let fstart = rar5_read_filter_val(&mut br, src_slice);
+                let flen = rar5_read_filter_val(&mut br, src_slice);
+                let ftype = br.get(src_slice, 3) as u8;
+                let fch = if ftype == 0 {
+                    (br.get(src_slice, 5) + 1) as u8
                 } else {
-                    let mut mlen: u32 = 0;
-                    let mut dist: u32 = 0;
-                    if sym == 257 {
-                        dist = (*st).old_dist[0];
-                        mlen = (*st).last_len;
-                        if mlen == 0u32 || dist == 0u32 {
-                            break 'fail;
-                        }
-                    } else if sym < 262 {
-                        let idx: i32 = sym - 258;
-                        dist = *(&raw mut (*st).old_dist as *mut u32).wrapping_offset(idx as isize);
-                        {
-                            let mut k: i32 = idx;
-                            while k > 0 {
-                                *(&raw mut (*st).old_dist as *mut u32)
-                                    .wrapping_offset(k as isize) = *(&raw mut (*st).old_dist
-                                    as *mut u32)
-                                    .wrapping_offset((k - 1) as isize);
-                                k -= 1;
-                            }
-                        }
-                        (*st).old_dist[0] = dist;
-                        let rslot: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).rd);
-                        if !(0..44).contains(&rslot) {
-                            break 'fail;
-                        }
-                        mlen = rar5_slot_to_len(&raw mut br, rslot);
-                        (*st).last_len = mlen;
+                    0
+                };
+                if br.bit_pos > br.bit_limit || filters.len() >= RAR5_MAX_FILTERS {
+                    return false;
+                }
+                filters.push(Rar5Filter {
+                    block_start: (out_pos + fstart as usize) as u64,
+                    block_len: flen,
+                    r#type: ftype,
+                    channels: fch,
+                });
+            } else {
+                let mut mlen: u32;
+                let dist: u32;
+                if sym == 257 {
+                    dist = old_dist[0];
+                    mlen = last_len;
+                    if mlen == 0 || dist == 0 {
+                        return false;
+                    }
+                } else if sym < 262 {
+                    let idx = (sym - 258) as usize;
+                    dist = old_dist[idx];
+                    for k in (1..=idx).rev() {
+                        old_dist[k] = old_dist[k - 1];
+                    }
+                    old_dist[0] = dist;
+                    let rslot = br.huff_decode_small(src_slice, rd);
+                    if !(0..44).contains(&rslot) {
+                        return false;
+                    }
+                    mlen = rar5_slot_to_len(&mut br, src_slice, rslot as u32);
+                    if br.bit_pos > br.bit_limit {
+                        return false;
+                    }
+                    last_len = mlen;
+                } else {
+                    if sym >= 306 {
+                        return false;
+                    }
+                    mlen = rar5_slot_to_len(&mut br, src_slice, (sym - 262) as u32);
+                    let dslot = br.huff_decode_small(src_slice, dd);
+                    if !(0..64).contains(&dslot) {
+                        return false;
+                    }
+                    let dist_u64: u64 = if dslot < 4 {
+                        dslot as u64 + 1
                     } else {
-                        mlen = rar5_slot_to_len(&raw mut br, sym - 262);
-                        let dslot: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).dd);
-                        if !(0..64).contains(&dslot) {
-                            break 'fail;
-                        }
-                        if dslot < 4 {
-                            dist = dslot as u32 + 1u32;
+                        let dbits = ((dslot as u32) >> 1) - 1;
+                        let base = (2u64 | (dslot as u64 & 1)) << dbits;
+                        if dbits < 4 {
+                            base + u64::from(br.get(src_slice, dbits)) + 1
                         } else {
-                            let dbits: i32 = (dslot >> 1) - 1;
-                            let base: u32 = (2u32 | (dslot & 1) as u32) << dbits;
-                            if dbits < 4 {
-                                dist = base + rar_br_get(&raw mut br, dbits) + 1u32;
+                            let hi = if dbits > 4 {
+                                u64::from(br.get(src_slice, dbits - 4)) << 4
                             } else {
-                                let hi: u32 = if dbits > 4 {
-                                    rar_br_get(&raw mut br, dbits - 4) << 4
-                                } else {
-                                    0u32
-                                };
-                                let lo: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).ldd);
-                                if !(0..16).contains(&lo) {
-                                    break 'fail;
-                                }
-                                dist = base + hi + lo as u32 + 1u32;
+                                0
+                            };
+                            let lo = br.huff_decode_small(src_slice, ldd);
+                            if !(0..16).contains(&lo) {
+                                return false;
+                            }
+                            base + hi + lo as u64 + 1
+                        }
+                    };
+                    if br.bit_pos > br.bit_limit || dist_u64 > u32::MAX as u64 {
+                        return false;
+                    }
+                    dist = dist_u64 as u32;
+                    if dist > 256 {
+                        mlen += 1;
+                        if dist > 8192 {
+                            mlen += 1;
+                            if dist > 262144 {
+                                mlen += 1;
                             }
                         }
-                        if dist > 256u32 {
-                            mlen += 1u32;
-                            if dist > 8192u32 {
-                                mlen += 1u32;
-                                if dist > 262144u32 {
-                                    mlen += 1u32;
-                                }
-                            }
-                        }
-                        (*st).old_dist[3] = (*st).old_dist[2];
-                        (*st).old_dist[2] = (*st).old_dist[1];
-                        (*st).old_dist[1] = (*st).old_dist[0];
-                        (*st).old_dist[0] = dist;
-                        (*st).last_len = mlen;
                     }
-                    if dist == 0u32 || dist as usize > (*st).win_size {
-                        break 'fail;
+                    old_dist[3] = old_dist[2];
+                    old_dist[2] = old_dist[1];
+                    old_dist[1] = old_dist[0];
+                    old_dist[0] = dist;
+                    last_len = mlen;
+                }
+                if dist == 0 || dist as usize > win_size || mlen == 0 {
+                    return false;
+                }
+                let length = (mlen as usize).min(unp_size - out_pos);
+                if keep_history {
+                    for _ in 0..length {
+                        let byte = *win.add(win_pos.wrapping_sub(dist as usize) & win_mask);
+                        dst[out_pos].write(byte);
+                        out_pos += 1;
+                        *win.add(win_pos) = byte;
+                        win_pos = (win_pos + 1) & win_mask;
                     }
-                    let length = (mlen as usize).min(unp_size - (*out).len);
-                    if keep_history {
-                        for _ in 0..length {
-                            let pos = (*st).win_pos;
-                            let byte = *(*st).win.add(pos.wrapping_sub(dist as usize) & win_mask);
-                            *(*out).data.add((*out).len) = byte;
-                            (*out).len += 1;
-                            *(*st).win.add(pos) = byte;
-                            (*st).win_pos = (pos + 1) & win_mask;
-                        }
-                    } else {
-                        copy_match(&mut *out, dist as usize, length);
-                    }
+                } else {
+                    copy_match_raw(dst.as_mut_ptr().cast::<u8>(), out_pos, dist as usize, length);
+                    out_pos += length;
                 }
             }
-            pos += bsize as usize;
-            if last_block {
-                break 'cycle1;
-            }
         }
-        {
-            let mut i: usize = 0;
-            while i < n_filters {
-                rar5_apply_filter(filters.wrapping_add(i), (*out).data, (*out).len);
-                i += 1usize;
-            }
+        pos += bsize;
+        if last_block {
+            break;
         }
-        free(filters.cast::<c_void>());
-        return (*out).len == unp_size;
     }
-    free(filters.cast::<c_void>());
-    false
+    if keep_history {
+        st.win_pos = win_pos;
+        st.old_dist = old_dist;
+        st.last_len = last_len;
+    }
+    (*out).len = out_pos;
+    if out_pos != unp_size {
+        return false;
+    }
+    for f in &filters {
+        rar5_apply_filter(f, (*out).data, out_pos);
+    }
+    true
 }
 
 #[inline(always)]
@@ -651,307 +790,235 @@ unsafe fn rar5_key(src: *mut u8, len: usize, pos: usize, tag_mask: i32) -> (u32,
     (hash >> (32 - RAR5_HASH_BITS), pos as i32 | tag)
 }
 
-// A nonempty RAR5 block always produces a header and payload. Return
-// false and drop the trial if these bytes would cancel all savings.
-unsafe fn rar5_emit_block(
+// A nonempty RAR5 block always produces a header and payload. Write directly
+// into `out` starting at `base + 4` (the common 2-byte length header) and drop
+// the trial immediately if these bytes would cancel all savings.
+fn rar5_emit_block(
     out: &mut alloc::vec::Vec<u8>,
     limit: usize,
-    toks: *mut Rar5Tok,
-    ntoks: usize,
+    toks: &[Rar5Tok],
     is_last: bool,
 ) -> bool {
-    let mut ld_f: [u32; 306] = [0; 306];
-    let mut dd_f: [u32; 64] = [0; 64];
-    let mut ldd_f: [u32; 16] = [0; 16];
-    let mut rd_f: [u32; 44] = [0; 44];
-    for i in 0..ntoks {
-        let s: u16 = (*toks.wrapping_add(i)).lsym;
-        *(ld_f.as_mut_ptr()).wrapping_add(s as usize) += 1u32;
-        if s as i32 >= 258 && (s as i32) < 262 {
-            let mut lb: i32 = 0;
-            let mut le: u32 = 0;
-            let rs: i32 =
-                rar5_len_to_slot((*toks.wrapping_add(i)).len as u32, &raw mut lb, &raw mut le);
-            *(rd_f.as_mut_ptr()).wrapping_offset(rs as isize) += 1u32;
-        } else if s as i32 >= 262 {
-            let mut db: i32 = 0;
-            let mut de: u32 = 0;
-            let ds: i32 = rar5_dist_to_slot((*toks.wrapping_add(i)).dist, &raw mut db, &raw mut de);
-            *(dd_f.as_mut_ptr()).wrapping_offset(ds as isize) += 1u32;
-            if db >= 4 {
-                *(ldd_f.as_mut_ptr()).wrapping_add((de & 15u32) as usize) += 1u32;
-            }
-        }
-    }
-    let mut all_len: [u8; 430] = [0; 430];
-    let mut ld_c: [u32; 306] = [0; 306];
-    let mut dd_c: [u32; 64] = [0; 64];
-    let mut ldd_c: [u32; 16] = [0; 16];
-    let mut rd_c: [u32; 44] = [0; 44];
-    // force_two_syms=true guarantees valid complete canonical trees even on unused tables!
-    kram_huff_build_lengths(ld_f.as_mut_ptr(), 306usize, 15, all_len.as_mut_ptr(), true);
-    kram_huff_build_lengths(
-        dd_f.as_mut_ptr(),
-        64usize,
-        15,
-        (all_len.as_mut_ptr()).wrapping_add(306),
-        true,
-    );
-    kram_huff_build_lengths(
-        ldd_f.as_mut_ptr(),
-        16usize,
-        15,
-        (all_len.as_mut_ptr()).wrapping_add(306).wrapping_add(64),
-        true,
-    );
-    kram_huff_build_lengths(
-        rd_f.as_mut_ptr(),
-        44usize,
-        15,
-        (all_len.as_mut_ptr())
-            .wrapping_add(306)
-            .wrapping_add(64)
-            .wrapping_add(16),
-        true,
-    );
-    kram_huff_build_codes(all_len.as_mut_ptr(), 306usize, 15, ld_c.as_mut_ptr());
-    kram_huff_build_codes(
-        (all_len.as_mut_ptr()).wrapping_add(306),
-        64usize,
-        15,
-        dd_c.as_mut_ptr(),
-    );
-    kram_huff_build_codes(
-        (all_len.as_mut_ptr()).wrapping_add(306).wrapping_add(64),
-        16usize,
-        15,
-        ldd_c.as_mut_ptr(),
-    );
-    kram_huff_build_codes(
-        (all_len.as_mut_ptr())
-            .wrapping_add(306)
-            .wrapping_add(64)
-            .wrapping_add(16),
-        44usize,
-        15,
-        rd_c.as_mut_ptr(),
-    );
-    // RLE-encode all_len[0..429] into BD symbols (0..19)
-    let mut rle_sym: [u8; 430] = [0; 430];
-    let mut rle_ex: [u8; 430] = [0; 430];
-    let mut nrle: usize = 0;
-    let mut bd_f: [u32; 20] = [0; 20];
-    {
-        let mut i: i32 = 0;
-        while i < 306 + 64 + 16 + 44 {
-            if *(&raw mut all_len as *mut u8).wrapping_offset(i as isize) == 0 {
-                let mut z: i32 = 0;
-                while i + z < 306 + 64 + 16 + 44
-                    && *(&raw mut all_len as *mut u8).wrapping_offset((i + z) as isize) == 0
-                {
-                    z += 1;
-                }
-                let mut rem: i32 = z;
-                while rem > 0 {
-                    if rem >= 11 {
-                        let r: i32 = if rem > 138 { 138 } else { rem };
-                        *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 19u8;
-                        *(rle_ex.as_mut_ptr()).wrapping_add({
-                            let before = nrle;
-                            nrle += 1;
-                            before
-                        }) = (r - 11) as u8;
-                        bd_f[19] += 1u32;
-                        rem -= r;
-                    } else if rem >= 3 {
-                        let r: i32 = if rem > 10 { 10 } else { rem };
-                        *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 18u8;
-                        *(rle_ex.as_mut_ptr()).wrapping_add({
-                            let before = nrle;
-                            nrle += 1;
-                            before
-                        }) = (r - 3) as u8;
-                        bd_f[18] += 1u32;
-                        rem -= r;
-                    } else {
-                        *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 0u8;
-                        *(rle_ex.as_mut_ptr()).wrapping_add({
-                            let before = nrle;
-                            nrle += 1;
-                            before
-                        }) = 0u8;
-                        bd_f[0] += 1u32;
-                        rem -= 1;
-                    }
-                }
-                i += z;
-            } else {
-                let v: u8 = *(all_len.as_mut_ptr()).wrapping_offset(
-                    ({
-                        let before = i;
-                        i += 1;
-                        before
-                    }) as isize,
-                );
-                *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = v;
-                *(rle_ex.as_mut_ptr()).wrapping_add({
-                    let before = nrle;
-                    nrle += 1;
-                    before
-                }) = 0u8;
-                *(bd_f.as_mut_ptr()).wrapping_add(v as usize) += 1u32;
-                let mut rep: i32 = 0;
-                while i + rep < 306 + 64 + 16 + 44
-                    && *(all_len.as_mut_ptr()).wrapping_offset((i + rep) as isize) as i32
-                        == v as i32
-                {
-                    rep += 1;
-                }
-                if rep >= 3 {
-                    let mut rem: i32 = rep;
-                    while rem >= 3 {
-                        if rem >= 11 {
-                            let r: i32 = if rem > 138 { 138 } else { rem };
-                            *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 17u8;
-                            *(rle_ex.as_mut_ptr()).wrapping_add({
-                                let before = nrle;
-                                nrle += 1;
-                                before
-                            }) = (r - 11) as u8;
-                            bd_f[17] += 1u32;
-                            rem -= r;
-                        } else {
-                            let r: i32 = if rem > 10 { 10 } else { rem };
-                            *(rle_sym.as_mut_ptr()).wrapping_add(nrle) = 16u8;
-                            *(rle_ex.as_mut_ptr()).wrapping_add({
-                                let before = nrle;
-                                nrle += 1;
-                                before
-                            }) = (r - 3) as u8;
-                            bd_f[16] += 1u32;
-                            rem -= r;
-                        }
-                    }
-                    i += rep - rem;
-                }
-            }
-        }
-    }
-    // Limit BD code lengths to max_bits=14 so no BD length ever equals 15 (escape value)!
-    let mut bd_len: [u8; 20] = [0; 20];
-    let mut bd_c: [u32; 20] = [0; 20];
-    kram_huff_build_lengths(bd_f.as_mut_ptr(), 20usize, 14, bd_len.as_mut_ptr(), true);
-    kram_huff_build_codes(bd_len.as_mut_ptr(), 20usize, 14, bd_c.as_mut_ptr());
-    let mut pay = alloc::vec::Vec::with_capacity(ntoks + 512);
-    let mut bw = BitWriter::new(&mut pay);
-    // Write BD bit-length table (20 x 4 bits, all <= 14)
-    for i in 0..20 {
-        bw.write_code(4, *(bd_len.as_mut_ptr()).wrapping_offset(i as isize) as u32);
-    }
-    // Write RLE-coded 430 lengths
-    {
-        let mut i: usize = 0;
-        while i < nrle {
-            let s: u8 = *(rle_sym.as_mut_ptr()).wrapping_add(i);
-            bw.write_code(
-                *(bd_len.as_mut_ptr()).wrapping_add(s as usize) as i32,
-                *(bd_c.as_mut_ptr()).wrapping_add(s as usize),
-            );
-            if s as i32 == 16 || s as i32 == 18 {
-                bw.write_code(3, *(rle_ex.as_mut_ptr()).wrapping_add(i) as u32);
-            } else if s as i32 == 17 || s as i32 == 19 {
-                bw.write_code(7, *(rle_ex.as_mut_ptr()).wrapping_add(i) as u32);
-            }
-            i += 1usize;
-        }
-    }
-    let ld_l: *mut u8 = all_len.as_mut_ptr();
-    let dd_l: *mut u8 = (all_len.as_mut_ptr()).wrapping_add(306);
-    let ldd_l: *mut u8 = (all_len.as_mut_ptr()).wrapping_add(306).wrapping_add(64);
-    let rd_l: *mut u8 = (all_len.as_mut_ptr())
-        .wrapping_add(306)
-        .wrapping_add(64)
-        .wrapping_add(16);
-    // Emit block tokens
-    for i in 0..ntoks {
-        let s: u16 = (*toks.wrapping_add(i)).lsym;
-        bw.write_code(
-            *ld_l.wrapping_add(s as usize) as i32,
-            *(ld_c.as_mut_ptr()).wrapping_add(s as usize),
-        );
-        if (s as i32) < 256 || s as i32 == 257 {
-        } else if (s as i32) < 262 {
-            let mut lb: i32 = 0;
-            let mut le: u32 = 0;
-            let rs: i32 =
-                rar5_len_to_slot((*toks.wrapping_add(i)).len as u32, &raw mut lb, &raw mut le);
-            bw.write_code(
-                *rd_l.wrapping_offset(rs as isize) as i32,
-                *(rd_c.as_mut_ptr()).wrapping_offset(rs as isize),
-            );
-            if lb > 0 {
-                bw.write_code(lb, le);
-            }
-        } else {
-            let mut lb: i32 = 0;
-            let mut le: u32 = 0;
-            rar5_len_to_slot((*toks.wrapping_add(i)).len as u32, &raw mut lb, &raw mut le);
-            if lb > 0 {
-                bw.write_code(lb, le);
-            }
-            let mut db: i32 = 0;
-            let mut de: u32 = 0;
-            let ds: i32 = rar5_dist_to_slot((*toks.wrapping_add(i)).dist, &raw mut db, &raw mut de);
-            bw.write_code(
-                *dd_l.wrapping_offset(ds as isize) as i32,
-                *(dd_c.as_mut_ptr()).wrapping_offset(ds as isize),
-            );
-            if db > 0 && db < 4 {
-                bw.write_code(db, de);
-            } else if db >= 4 {
-                if db > 4 {
-                    bw.write_code(db - 4, de >> 4);
-                }
-                let lo: i32 = (de & 15u32) as i32;
-                bw.write_code(
-                    *ldd_l.wrapping_offset(lo as isize) as i32,
-                    *(ldd_c.as_mut_ptr()).wrapping_offset(lo as isize),
-                );
-            }
-        }
-    }
-    let mut last_bits = bw.finish() as i32;
-    // RAR5 Block Header
-    let bsize = pay.len() as u32;
-
-    if last_bits == 0 {
-        last_bits = 8;
-    }
-    let byte_cnt: i32 = if bsize <= 255u32 {
-        1
-    } else {
-        if bsize <= 65535u32 {
-            2
-        } else {
-            3
-        }
-    };
-    let bflags: u8 =
-        ((last_bits - 1) & 7 | (byte_cnt - 1) << 3 | (if is_last { 64 } else { 0 }) | 128) as u8;
-    let mut cksum: u8 = (90 ^ bflags as i32) as u8;
-    for k in 0..byte_cnt {
-        cksum ^= (bsize >> (k * 8) & 255u32) as u8 as i32 as u8;
-    }
-    let size = pay.len() + 2 + byte_cnt as usize;
-    if size >= limit - out.len() {
+    let base = out.len();
+    if limit.saturating_sub(base) <= 4 {
         out.clear();
         return false;
     }
-    reserve_encoded(out, size, limit);
-    out.push(bflags);
-    out.push(cksum);
-    out.extend_from_slice(&bsize.to_le_bytes()[..byte_cnt as usize]);
-    out.extend_from_slice(&pay);
+    let mut ld_f = [0u32; 306];
+    let mut dd_f = [0u32; 64];
+    let mut ldd_f = [0u32; 16];
+    let mut rd_f = [0u32; 44];
+    for &t in toks {
+        let s = usize::from(t.lsym);
+        ld_f[s] += 1;
+        if (258..262).contains(&s) {
+            let ls = rar5_len_to_slot(u32::from(t.len));
+            rd_f[ls.slot] += 1;
+        } else if s >= 262 {
+            let ds = rar5_dist_to_slot(t.dist);
+            dd_f[ds.slot] += 1;
+            if ds.bits >= 4 {
+                ldd_f[(ds.extra & 15) as usize] += 1;
+            }
+        }
+    }
+    let mut all_len = [0u8; 430];
+    let mut ld_c = [0u32; 306];
+    let mut dd_c = [0u32; 64];
+    let mut ldd_c = [0u32; 16];
+    let mut rd_c = [0u32; 44];
+    // force_two_syms=true guarantees valid complete canonical trees even on unused tables.
+    kram_huff_build_lengths(&ld_f, 15, &mut all_len[0..306], true);
+    kram_huff_build_lengths(&dd_f, 15, &mut all_len[306..370], true);
+    kram_huff_build_lengths(&ldd_f, 15, &mut all_len[370..386], true);
+    kram_huff_build_lengths(&rd_f, 15, &mut all_len[386..430], true);
+    kram_huff_build_codes(&all_len[0..306], 15, &mut ld_c);
+    kram_huff_build_codes(&all_len[306..370], 15, &mut dd_c);
+    kram_huff_build_codes(&all_len[370..386], 15, &mut ldd_c);
+    kram_huff_build_codes(&all_len[386..430], 15, &mut rd_c);
+    // RLE-encode all_len[0..430] into BD symbols (0..19)
+    let mut rle_sym = [0u8; 430];
+    let mut rle_ex = [0u8; 430];
+    let mut nrle = 0usize;
+    let mut bd_f = [0u32; 20];
+    let mut i = 0usize;
+    while i < 430 {
+        if all_len[i] == 0 {
+            let mut z = 0usize;
+            while i + z < 430 && all_len[i + z] == 0 {
+                z += 1;
+            }
+            let mut rem = z;
+            while rem > 0 {
+                if rem >= 11 {
+                    let r = rem.min(138);
+                    rle_sym[nrle] = 19;
+                    rle_ex[nrle] = (r - 11) as u8;
+                    nrle += 1;
+                    bd_f[19] += 1;
+                    rem -= r;
+                } else if rem >= 3 {
+                    let r = rem.min(10);
+                    rle_sym[nrle] = 18;
+                    rle_ex[nrle] = (r - 3) as u8;
+                    nrle += 1;
+                    bd_f[18] += 1;
+                    rem -= r;
+                } else {
+                    rle_sym[nrle] = 0;
+                    rle_ex[nrle] = 0;
+                    nrle += 1;
+                    bd_f[0] += 1;
+                    rem -= 1;
+                }
+            }
+            i += z;
+        } else {
+            let v = all_len[i];
+            i += 1;
+            rle_sym[nrle] = v;
+            rle_ex[nrle] = 0;
+            nrle += 1;
+            bd_f[usize::from(v)] += 1;
+            let mut rep = 0usize;
+            while i + rep < 430 && all_len[i + rep] == v {
+                rep += 1;
+            }
+            if rep >= 3 {
+                let mut rem = rep;
+                while rem >= 3 {
+                    if rem >= 11 {
+                        let r = rem.min(138);
+                        rle_sym[nrle] = 17;
+                        rle_ex[nrle] = (r - 11) as u8;
+                        nrle += 1;
+                        bd_f[17] += 1;
+                        rem -= r;
+                    } else {
+                        let r = rem.min(10);
+                        rle_sym[nrle] = 16;
+                        rle_ex[nrle] = (r - 3) as u8;
+                        nrle += 1;
+                        bd_f[16] += 1;
+                        rem -= r;
+                    }
+                }
+                i += rep - rem;
+            }
+        }
+    }
+    // Limit BD code lengths to max_bits=14 so no BD length ever equals 15 (escape value).
+    let mut bd_len = [0u8; 20];
+    let mut bd_c = [0u32; 20];
+    kram_huff_build_lengths(&bd_f, 14, &mut bd_len, true);
+    kram_huff_build_codes(&bd_len, 14, &mut bd_c);
+
+    // Reserve 4 bytes for the assumed 2-byte-length header and bound BitWriter
+    // at limit + 1 so a byte_cnt == 1 block with final size == limit - 1 never
+    // false-aborts before shifting left by 1 byte.
+    let bw_limit = limit.saturating_add(1);
+    let body_start = base + 4;
+    reserve_encoded(out, 4 + toks.len() + 512, bw_limit);
+    out.resize(body_start, 0);
+    let mut bw = BitWriter::bounded(out, bw_limit);
+    // Write BD bit-length table (20 x 4 bits, all <= 14)
+    for &bl in &bd_len {
+        bw.put(u32::from(bl), 4);
+    }
+    // Write RLE-coded 430 lengths
+    for k in 0..nrle {
+        let s = usize::from(rle_sym[k]);
+        bw.put(bd_c[s], u32::from(bd_len[s]));
+        if s == 16 || s == 18 {
+            bw.put(u32::from(rle_ex[k]), 3);
+        } else if s == 17 || s == 19 {
+            bw.put(u32::from(rle_ex[k]), 7);
+        }
+    }
+    if bw.full() {
+        drop(bw);
+        out.clear();
+        return false;
+    }
+    let ld_l = &all_len[0..306];
+    let dd_l = &all_len[306..370];
+    let ldd_l = &all_len[370..386];
+    let rd_l = &all_len[386..430];
+    // Emit block tokens
+    for &t in toks {
+        let s = usize::from(t.lsym);
+        bw.put(ld_c[s], u32::from(ld_l[s]));
+        if s < 256 || s == 257 {
+        } else if s < 262 {
+            let ls = rar5_len_to_slot(u32::from(t.len));
+            bw.put(rd_c[ls.slot], u32::from(rd_l[ls.slot]));
+            if ls.bits > 0 {
+                bw.put(ls.extra, ls.bits);
+            }
+        } else {
+            let ls = rar5_len_to_slot(u32::from(t.len));
+            if ls.bits > 0 {
+                bw.put(ls.extra, ls.bits);
+            }
+            let ds = rar5_dist_to_slot(t.dist);
+            bw.put(dd_c[ds.slot], u32::from(dd_l[ds.slot]));
+            if ds.bits > 0 && ds.bits < 4 {
+                bw.put(ds.extra, ds.bits);
+            } else if ds.bits >= 4 {
+                if ds.bits > 4 {
+                    bw.put(ds.extra >> 4, ds.bits - 4);
+                }
+                let lo = (ds.extra & 15) as usize;
+                bw.put(ldd_c[lo], u32::from(ldd_l[lo]));
+            }
+        }
+        if bw.full() {
+            drop(bw);
+            out.clear();
+            return false;
+        }
+    }
+    let mut last_bits = bw.finish();
+    let bsize = out.len() - body_start;
+    if out.len() > limit || bsize == 0 || bsize > 0xff_ffff {
+        out.clear();
+        return false;
+    }
+    if last_bits == 0 {
+        last_bits = 8;
+    }
+    let byte_cnt: usize = if bsize <= 255 {
+        1
+    } else if bsize <= 65535 {
+        2
+    } else {
+        3
+    };
+    let size = bsize + 2 + byte_cnt;
+    if size >= limit - base {
+        out.clear();
+        return false;
+    }
+    if byte_cnt == 1 {
+        out.copy_within(body_start..body_start + bsize, base + 3);
+        out.truncate(base + size);
+    } else if byte_cnt == 3 {
+        reserve_encoded(out, 1, limit);
+        out.push(0);
+        out.copy_within(body_start..body_start + bsize, base + 5);
+    }
+    let bflags = (((last_bits - 1) & 7)
+        | (((byte_cnt as u32) - 1) << 3)
+        | if is_last { 64 } else { 0 }
+        | 128) as u8;
+    let mut cksum = 0x5au8 ^ bflags;
+    for k in 0..byte_cnt {
+        let byte = ((bsize >> (k * 8)) & 255) as u8;
+        cksum ^= byte;
+        out[base + 2 + k] = byte;
+    }
+    out[base] = bflags;
+    out[base + 1] = cksum;
     true
 }
 
@@ -1031,13 +1098,14 @@ unsafe fn rar5_compress(
         head = malloc((((1u32 << 16) as usize + links) as u64 * size_of::<i32>() as u64) as usize)
             .cast::<i32>();
     }
-    let toks: *mut Rar5Tok = malloc(
-        ((if len < blk_cap { len } else { blk_cap }) as u64 * size_of::<Rar5Tok>() as u64) as usize,
-    )
-    .cast::<Rar5Tok>();
-    if head.is_null() || toks.is_null() {
+    let mut tok_cap: usize = if len >= 262_144 {
+        blk_cap
+    } else {
+        len.min(8192)
+    };
+    let mut toks = alloc::vec::Vec::<Rar5Tok>::new();
+    if head.is_null() || toks.try_reserve_exact(tok_cap).is_err() {
         free(head.cast::<c_void>());
-        free(toks.cast::<c_void>());
         return false;
     }
     let prev: *mut i32 = head.wrapping_add((1u32 << 16) as usize);
@@ -1062,7 +1130,6 @@ unsafe fn rar5_compress(
     }
     let mut old_dist: [u32; 4] = [0; 4];
     let mut last_len: u32 = 0;
-    let mut ntoks: usize = 0;
     let mut pos: usize = 0;
     let mut last_rep: usize = 0;
     while pos < len {
@@ -1163,45 +1230,42 @@ unsafe fn rar5_compress(
             // Check if match matches an LRU distance
             if best_old < 0 {
                 'cycle5: for oi in 0..4 {
-                    if *(old_dist.as_mut_ptr()).wrapping_offset(oi as isize) == best_dist as u32 {
+                    if old_dist[oi as usize] == best_dist as u32 {
                         best_old = oi;
                         break 'cycle5;
                     }
                 }
             }
             if best_old == 0 && best_len as u32 == last_len && last_len > 0u32 {
-                (*toks.wrapping_add(ntoks)).lsym = 257u16;
-                (*toks.wrapping_add(ntoks)).len = best_len as u16;
-                (*toks.wrapping_add(ntoks)).dist = best_dist as u32;
-                ntoks += 1usize;
+                toks.push(Rar5Tok {
+                    lsym: 257u16,
+                    len: best_len as u16,
+                    dist: best_dist as u32,
+                });
             } else if best_old >= 0 {
-                let d: u32 = *(old_dist.as_mut_ptr()).wrapping_offset(best_old as isize);
-                {
-                    let mut k: i32 = best_old;
-                    while k > 0 {
-                        *(old_dist.as_mut_ptr()).wrapping_offset(k as isize) =
-                            *(old_dist.as_mut_ptr()).wrapping_offset((k - 1) as isize);
-                        k -= 1;
-                    }
+                let idx = best_old as usize;
+                let d = old_dist[idx];
+                for k in (1..=idx).rev() {
+                    old_dist[k] = old_dist[k - 1];
                 }
                 old_dist[0] = d;
                 last_len = best_len as u32;
-                (*toks.wrapping_add(ntoks)).lsym = (258 + best_old) as u16;
-                (*toks.wrapping_add(ntoks)).len = best_len as u16;
-                (*toks.wrapping_add(ntoks)).dist = d;
-                ntoks += 1usize;
+                toks.push(Rar5Tok {
+                    lsym: (258 + idx) as u16,
+                    len: best_len as u16,
+                    dist: d,
+                });
             } else {
-                let bonus: u32 = (if best_dist > 256usize { 1u32 } else { 0u32 })
-                    + (if best_dist > 8192usize { 1u32 } else { 0u32 })
-                    + (if best_dist > 262144usize { 1u32 } else { 0u32 });
+                let bonus: u32 = u32::from(best_dist > 256)
+                    + u32::from(best_dist > 8192)
+                    + u32::from(best_dist > 262144);
                 let adj_len: u32 = best_len as u32 - bonus;
-                let mut lb: i32 = 0;
-                let mut le: u32 = 0;
-                let lslot: i32 = rar5_len_to_slot(adj_len, &raw mut lb, &raw mut le);
-                (*toks.wrapping_add(ntoks)).lsym = (262 + lslot) as u16;
-                (*toks.wrapping_add(ntoks)).len = adj_len as u16;
-                (*toks.wrapping_add(ntoks)).dist = best_dist as u32;
-                ntoks += 1usize;
+                let ls = rar5_len_to_slot(adj_len);
+                toks.push(Rar5Tok {
+                    lsym: (262 + ls.slot) as u16,
+                    len: adj_len as u16,
+                    dist: best_dist as u32,
+                });
                 old_dist[3] = old_dist[2];
                 old_dist[2] = old_dist[1];
                 old_dist[1] = old_dist[0];
@@ -1214,27 +1278,35 @@ unsafe fn rar5_compress(
             } else {
                 16usize
             };
-            {
-                let mut k: usize = 1;
-                while k < ins_lim && pos + k + 3usize <= len {
-                    let (h, entry) = rar5_key(src, len, pos + k, tag_mask);
-                    rar5_insert(head, prev, rows, h, entry, dict_size - 1, row);
-                    k += 1usize;
-                }
+            let mut k: usize = 1;
+            while k < ins_lim && pos + k + 3usize <= len {
+                let (h, entry) = rar5_key(src, len, pos + k, tag_mask);
+                rar5_insert(head, prev, rows, h, entry, dict_size - 1, row);
+                k += 1usize;
             }
             pos += best_len;
         } else {
-            (*toks.wrapping_add(ntoks)).lsym = *src.wrapping_add(pos) as u16;
-            (*toks.wrapping_add(ntoks)).len = 0u16;
-            (*toks.wrapping_add(ntoks)).dist = 0u32;
-            ntoks += 1usize;
+            toks.push(Rar5Tok {
+                lsym: u16::from(*src.add(pos)),
+                len: 0u16,
+                dist: 0u32,
+            });
             pos += 1usize;
         }
-        if ntoks == blk_cap {
-            let keep = rar5_emit_block(out, len, toks, ntoks, pos >= len);
-            ntoks = 0;
-            if !keep {
-                break;
+        if toks.len() == tok_cap {
+            if tok_cap == blk_cap {
+                let keep = rar5_emit_block(out, len, &toks, pos >= len);
+                toks.clear();
+                if !keep {
+                    break;
+                }
+            } else if pos < len {
+                let next_cap = (tok_cap * 2).min(blk_cap);
+                if toks.try_reserve_exact(next_cap - toks.len()).is_err() {
+                    free(head.cast::<c_void>());
+                    return false;
+                }
+                tok_cap = next_cap;
             }
         }
         if !span.is_null() && pos - last_rep >= 131072usize {
@@ -1242,13 +1314,12 @@ unsafe fn rar5_compress(
             last_rep = pos;
         }
     }
-    if ntoks > 0usize {
-        rar5_emit_block(out, len, toks, ntoks, true);
+    if !toks.is_empty() {
+        rar5_emit_block(out, len, &toks, true);
     }
     if !span.is_null() && len > last_rep {
         kram_prog_span_add(span, (len - last_rep) as u64);
     }
-    free(toks.cast::<c_void>());
     free(head.cast::<c_void>());
     true
 }
@@ -1502,8 +1573,8 @@ pub(crate) unsafe fn rar_arc_pack_list(
     let mut main_body: [u8; 3] = [1u8, 0u8, 0u8];
     buf_append(
         &raw mut ctx.blk,
-        &raw mut RAR5_SIG as *mut u8 as *mut c_void,
-        size_of::<[u8; 8]>(),
+        RAR5_SIG.as_ptr().cast::<c_void>(),
+        RAR5_SIG.len(),
     );
     rar5_append_block(
         &raw mut ctx.blk,
@@ -1600,92 +1671,76 @@ pub(crate) unsafe fn rar_arc_pack(
     ok
 }
 // 404
-static mut rar4_len_decode: [u8; 28] = [
+const RAR4_LEN_DECODE: [u8; 28] = [
     0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 10u8, 12u8, 14u8, 16u8, 20u8, 24u8, 28u8, 32u8,
     40u8, 48u8, 56u8, 64u8, 80u8, 96u8, 112u8, 128u8, 160u8, 192u8, 224u8,
 ];
-static mut rar4_len_bits: [u8; 28] = [
+const RAR4_LEN_BITS: [u8; 28] = [
     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 2u8, 2u8, 2u8, 2u8, 3u8, 3u8, 3u8,
     3u8, 4u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 5u8,
 ];
-static mut rar4_sd_decode: [u8; 8] = [0u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 192u8];
-static mut rar4_sd_bits: [u8; 8] = [2u8, 2u8, 3u8, 4u8, 5u8, 6u8, 6u8, 6u8];
+const RAR4_SD_DECODE: [u8; 8] = [0u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 192u8];
+const RAR4_SD_BITS: [u8; 8] = [2u8, 2u8, 3u8, 4u8, 5u8, 6u8, 6u8, 6u8];
 
-unsafe fn rar4_dec_reset(st: *mut Rar4DecState) {
-    if (*st).win.is_null() {
-        (*st).win = calloc(1usize, 4194304usize).cast::<u8>();
+unsafe fn rar4_dec_reset(st: &mut Rar4DecState) {
+    if st.win.is_null() {
+        st.win = calloc(1usize, RAR4_WIN_SIZE).cast::<u8>();
     }
     // 4 MB
-    (*st).win_pos = 0usize;
-    memset(
-        &raw mut (*st).old_dist as *mut u32 as *mut c_void,
-        0,
-        size_of::<[u32; 4]>(),
-    );
-    (*st).last_len = 0u32;
-    (*st).low_dist_rep = 0u32;
-    (*st).prev_low_dist = 0u32;
-    memset(
-        &raw mut (*st).old_table as *mut u8 as *mut c_void,
-        0,
-        size_of::<[u8; 404]>(),
-    );
-    (*st).tables_ready = false;
+    st.win_pos = 0usize;
+    st.old_dist = [0; 4];
+    st.last_len = 0u32;
+    st.low_dist_rep = 0u32;
+    st.prev_low_dist = 0u32;
+    st.old_table.fill(0);
+    st.tables_ready = false;
 }
 
-unsafe fn rar4_read_tables(br: *mut RarBr, st: *mut Rar4DecState) -> bool {
+unsafe fn rar4_read_tables(br: &mut RarBr, src: &[u8], st: &mut Rar4DecState) -> bool {
+    st.tables_ready = false;
     // Align to byte boundary
-    (*br).bit_pos = ((*br).bit_pos + 7usize) & !7usize;
-    if rar_br_get(br, 1) != 0u32 {
+    br.align_byte();
+    if br.bit_pos + 2 > br.bit_limit {
+        return false;
+    }
+    if br.get(src, 1) != 0u32 {
         fprintf!(
             error_stream(),
             cstr!("Error: RAR4 PPMd block unsupported\n")
         );
         return false;
     }
-    if rar_br_get(br, 1) == 0 {
-        (*st).old_table.fill(0);
+    if br.get(src, 1) == 0 {
+        st.old_table.fill(0);
     }
-    let mut table = (*st).old_table;
-    if !read_table_lengths(br, &mut table) {
+    let mut table = st.old_table;
+    if !read_table_lengths(br, src, &mut st.bd, &mut table) {
         return false;
     }
-    (*st).old_table = table;
-    if !(*st).ld.build(&table[0..299], 15) {
+    st.old_table = table;
+    let ok = if st.tables_init {
+        st.ld.assume_init_mut().build(&table[0..299], 15)
+            && st.dd.assume_init_mut().build(&table[299..359], 15)
+            && st.ldd.assume_init_mut().build(&table[359..376], 15)
+            && st.rd.assume_init_mut().build(&table[376..404], 15)
+    } else {
+        KramHuffDec::build_uninit(&mut st.ld, &table[0..299], 15)
+            && KramHuffDecSmall::build_uninit(&mut st.dd, &table[299..359], 15)
+            && KramHuffDecSmall::build_uninit(&mut st.ldd, &table[359..376], 15)
+            && KramHuffDecSmall::build_uninit(&mut st.rd, &table[376..404], 15)
+    };
+    if !ok {
         return false;
     }
-    if !(*st).dd.build(&table[299..359], 15) {
-        return false;
-    }
-    if !(*st).ldd.build(&table[359..376], 15) {
-        return false;
-    }
-    if !(*st).rd.build(&table[376..404], 15) {
-        return false;
-    }
-    (*st).low_dist_rep = 0u32;
-    (*st).tables_ready = true;
+    st.low_dist_rep = 0u32;
+    st.tables_init = true;
+    st.tables_ready = true;
     true
 }
-// Shared read-only tables. Independent RAR4 entries may start decoding
-// on multiple workers at the same time.
-const RAR4_DISTANCES: [(u32, u8); 60] = {
-    let mut table = [(0, 0); 60];
-    let (mut dist, mut bits, mut i) = (0, 0, 0);
-    while i < table.len() {
-        table[i] = (dist, bits);
-        dist += 1u32 << bits;
-        if i >= 3 && i % 2 == 1 {
-            bits += 1;
-        }
-        i += 1;
-    }
-    table
-};
 
 unsafe fn rar4_decompress_v29(
-    st: *mut Rar4DecState,
-    src: *mut u8,
+    st: &mut Rar4DecState,
+    src_ptr: *mut u8,
     src_len: usize,
     unp_size: usize,
     solid: bool,
@@ -1693,165 +1748,212 @@ unsafe fn rar4_decompress_v29(
     out: *mut KramBuf,
 ) -> bool {
     if keep_history {
-        if !solid || (*st).win.is_null() {
+        if !solid || st.win.is_null() {
             rar4_dec_reset(st);
         }
-        if (*st).win.is_null() {
+        if st.win.is_null() {
             return false;
         }
     }
     buf_reserve(out, unp_size);
-    let win_mask = 4194303usize;
-    let mut br: RarBr = unsafe { core::mem::zeroed() };
-    rar_br_init(&raw mut br, src, src_len, src_len * 8usize);
-    if (!solid || !(*st).tables_ready) && !rar4_read_tables(&raw mut br, st) {
+    let win_mask = RAR4_WIN_SIZE - 1;
+    let src_slice = if src_len == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(src_ptr, src_len)
+    };
+    let dst = core::slice::from_raw_parts_mut(
+        if unp_size == 0 {
+            core::ptr::NonNull::<core::mem::MaybeUninit<u8>>::dangling().as_ptr()
+        } else {
+            (*out).data.cast::<core::mem::MaybeUninit<u8>>()
+        },
+        unp_size,
+    );
+    let mut br = RarBr::new(src_slice, 0, src_len, src_len * 8);
+    if (!solid || !st.tables_ready) && !rar4_read_tables(&mut br, src_slice, st) {
         return false;
     }
-    while (*out).len < unp_size {
-        let sym: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).ld);
-        if sym < 0 {
-            return false;
-        }
-        if sym < 256 {
-            let b: u8 = sym as u8;
-            *(*out).data.wrapping_add({
-                let before = (*out).len;
-                (*out).len += 1;
-                before
-            }) = b;
-            if keep_history {
-                *(*st).win.add((*st).win_pos) = b;
-                (*st).win_pos = ((*st).win_pos + 1) & win_mask;
-            }
-        } else if sym == 256 {
-            // Only 1 starts a new table in this file. Both 00 and 01 would
-            // end the file before we reached its declared size.
-            if rar_br_get(&raw mut br, 1) == 0 || !rar4_read_tables(&raw mut br, st) {
-                return false;
-            }
-        } else if sym == 257 {
-            fprintf!(
-                error_stream(),
-                cstr!("Error: RAR4 VM filter block unsupported\n")
-            );
-            return false;
-        } else {
-            let mut mlen: u32 = 0;
-            let mut dist: u32 = 0;
-            if sym == 258 {
-                dist = (*st).old_dist[0];
-                mlen = (*st).last_len;
-            } else if sym < 263 {
-                let idx: i32 = sym - 259;
-                dist = *(&raw mut (*st).old_dist as *mut u32).wrapping_offset(idx as isize);
-                {
-                    let mut k: i32 = idx;
-                    while k > 0 {
-                        *(&raw mut (*st).old_dist as *mut u32).wrapping_offset(k as isize) =
-                            *(&raw mut (*st).old_dist as *mut u32)
-                                .wrapping_offset((k - 1) as isize);
-                        k -= 1;
+    let mut out_pos: usize = 0;
+    let mut old_dist = if keep_history { st.old_dist } else { [0u32; 4] };
+    let mut last_len = if keep_history { st.last_len } else { 0u32 };
+    let mut low_dist_rep = if keep_history { st.low_dist_rep } else { 0u32 };
+    let mut prev_low_dist = if keep_history {
+        st.prev_low_dist
+    } else {
+        0u32
+    };
+    let mut win_pos = if keep_history { st.win_pos } else { 0usize };
+    let win = st.win;
+    while out_pos < unp_size {
+        let mut need_tables = false;
+        {
+            let ld = st.ld.assume_init_ref();
+            let dd = st.dd.assume_init_ref();
+            let ldd = st.ldd.assume_init_ref();
+            let rd = st.rd.assume_init_ref();
+            while out_pos < unp_size {
+                let sym = br.huff_decode(src_slice, ld);
+                if sym < 0 || br.bit_pos > br.bit_limit {
+                    return false;
+                }
+                if sym < 256 {
+                    let b = sym as u8;
+                    dst[out_pos].write(b);
+                    out_pos += 1;
+                    if keep_history {
+                        *win.add(win_pos) = b;
+                        win_pos = (win_pos + 1) & win_mask;
                     }
-                }
-                (*st).old_dist[0] = dist;
-                let rslot: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).rd);
-                if !(0..28).contains(&rslot) {
-                    return false;
-                }
-                mlen = *(&raw mut rar4_len_decode as *mut u8).wrapping_offset(rslot as isize)
-                    as u32
-                    + 2u32
-                    + rar_br_get(
-                        &raw mut br,
-                        *(&raw mut rar4_len_bits as *mut u8).wrapping_offset(rslot as isize) as i32,
+                } else if sym == 256 {
+                    // Only 1 starts a new table in this file. Both 00 and 01 would
+                    // end the file before we reached its declared size.
+                    if br.bit_pos >= br.bit_limit || br.get(src_slice, 1) == 0 {
+                        return false;
+                    }
+                    need_tables = true;
+                    break;
+                } else if sym == 257 {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: RAR4 VM filter block unsupported\n")
                     );
-                (*st).last_len = mlen;
-            } else if sym < 271 {
-                let s: i32 = sym - 263;
-                dist = *(&raw mut rar4_sd_decode as *mut u8).wrapping_offset(s as isize) as u32
-                    + rar_br_get(
-                        &raw mut br,
-                        *(&raw mut rar4_sd_bits as *mut u8).wrapping_offset(s as isize) as i32,
-                    )
-                    + 1u32;
-                mlen = 2u32;
-                (*st).old_dist[3] = (*st).old_dist[2];
-                (*st).old_dist[2] = (*st).old_dist[1];
-                (*st).old_dist[1] = (*st).old_dist[0];
-                (*st).old_dist[0] = dist;
-                (*st).last_len = mlen;
-            } else {
-                let lslot: i32 = sym - 271;
-                mlen = *(&raw mut rar4_len_decode as *mut u8).wrapping_offset(lslot as isize)
-                    as u32
-                    + 3u32
-                    + rar_br_get(
-                        &raw mut br,
-                        *(&raw mut rar4_len_bits as *mut u8).wrapping_offset(lslot as isize) as i32,
-                    );
-                let dslot: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).dd);
-                if !(0..60).contains(&dslot) {
                     return false;
-                }
-                let (base, bits) = RAR4_DISTANCES[dslot as usize];
-                dist = base + 1;
-                let b = i32::from(bits);
-                if b > 0 {
-                    if dslot > 9 {
-                        if b > 4 {
-                            dist += rar_br_get(&raw mut br, b - 4) << 4;
+                } else {
+                    let mut mlen: u32;
+                    let mut dist: u32;
+                    if sym == 258 {
+                        dist = old_dist[0];
+                        mlen = last_len;
+                    } else if sym < 263 {
+                        let idx = (sym - 259) as usize;
+                        dist = old_dist[idx];
+                        for k in (1..=idx).rev() {
+                            old_dist[k] = old_dist[k - 1];
                         }
-                        if (*st).low_dist_rep > 0u32 {
-                            (*st).low_dist_rep -= 1u32;
-                            dist += (*st).prev_low_dist;
-                        } else {
-                            let ld: i32 = rar_huff_decode(&raw mut br, &raw mut (*st).ldd);
-                            if ld < 0 {
-                                return false;
-                            }
-                            if ld == 16 {
-                                (*st).low_dist_rep = 15u32;
-                                dist += (*st).prev_low_dist;
+                        old_dist[0] = dist;
+                        let rslot = br.huff_decode_small(src_slice, rd);
+                        if !(0..28).contains(&rslot) {
+                            return false;
+                        }
+                        let rs = rslot as usize;
+                        mlen = u32::from(RAR4_LEN_DECODE[rs])
+                            + 2
+                            + br.get(src_slice, u32::from(RAR4_LEN_BITS[rs]));
+                        if br.bit_pos > br.bit_limit {
+                            return false;
+                        }
+                        last_len = mlen;
+                    } else if sym < 271 {
+                        let s = (sym - 263) as usize;
+                        dist = u32::from(RAR4_SD_DECODE[s])
+                            + br.get(src_slice, u32::from(RAR4_SD_BITS[s]))
+                            + 1;
+                        if br.bit_pos > br.bit_limit {
+                            return false;
+                        }
+                        mlen = 2;
+                        old_dist[3] = old_dist[2];
+                        old_dist[2] = old_dist[1];
+                        old_dist[1] = old_dist[0];
+                        old_dist[0] = dist;
+                        last_len = mlen;
+                    } else {
+                        let lslot = (sym - 271) as usize;
+                        if lslot >= 28 {
+                            return false;
+                        }
+                        mlen = u32::from(RAR4_LEN_DECODE[lslot])
+                            + 3
+                            + br.get(src_slice, u32::from(RAR4_LEN_BITS[lslot]));
+                        let dslot = br.huff_decode_small(src_slice, dd);
+                        if !(0..60).contains(&dslot) {
+                            return false;
+                        }
+                        let ds = dslot as u32;
+                        let bits = if ds < 4 { 0 } else { (ds - 2) >> 1 };
+                        let base = if ds < 4 { ds } else { (2 | (ds & 1)) << bits };
+                        dist = base + 1;
+                        if bits > 0 {
+                            if dslot > 9 {
+                                if bits > 4 {
+                                    dist += br.get(src_slice, bits - 4) << 4;
+                                }
+                                if low_dist_rep > 0 {
+                                    low_dist_rep -= 1;
+                                    dist += prev_low_dist;
+                                } else {
+                                    let ld_sym = br.huff_decode_small(src_slice, ldd);
+                                    if !(0..17).contains(&ld_sym) {
+                                        return false;
+                                    }
+                                    if ld_sym == 16 {
+                                        low_dist_rep = 15;
+                                        dist += prev_low_dist;
+                                    } else {
+                                        dist += ld_sym as u32;
+                                        prev_low_dist = ld_sym as u32;
+                                    }
+                                }
                             } else {
-                                dist += ld as u32;
-                                (*st).prev_low_dist = ld as u32;
+                                dist += br.get(src_slice, bits);
                             }
+                        }
+                        if br.bit_pos > br.bit_limit {
+                            return false;
+                        }
+                        if dist >= 8192 {
+                            mlen += 1;
+                            if dist >= 262144 {
+                                mlen += 1;
+                            }
+                        }
+                        old_dist[3] = old_dist[2];
+                        old_dist[2] = old_dist[1];
+                        old_dist[1] = old_dist[0];
+                        old_dist[0] = dist;
+                        last_len = mlen;
+                    }
+                    if dist == 0 || dist as usize > RAR4_WIN_SIZE || mlen == 0 {
+                        return false;
+                    }
+                    let length = (mlen as usize).min(unp_size - out_pos);
+                    if keep_history {
+                        for _ in 0..length {
+                            let byte = *win.add(win_pos.wrapping_sub(dist as usize) & win_mask);
+                            dst[out_pos].write(byte);
+                            out_pos += 1;
+                            *win.add(win_pos) = byte;
+                            win_pos = (win_pos + 1) & win_mask;
                         }
                     } else {
-                        dist += rar_br_get(&raw mut br, b);
+                        copy_match_raw(
+                            dst.as_mut_ptr().cast::<u8>(),
+                            out_pos,
+                            dist as usize,
+                            length,
+                        );
+                        out_pos += length;
                     }
                 }
-                if dist >= 8192u32 {
-                    mlen += 1u32;
-                    if dist >= 262144u32 {
-                        mlen += 1u32;
-                    }
-                }
-                (*st).old_dist[3] = (*st).old_dist[2];
-                (*st).old_dist[2] = (*st).old_dist[1];
-                (*st).old_dist[1] = (*st).old_dist[0];
-                (*st).old_dist[0] = dist;
-                (*st).last_len = mlen;
-            }
-            if dist == 0u32 || dist > 4194304u32 {
-                return false;
-            }
-            let length = (mlen as usize).min(unp_size - (*out).len);
-            if keep_history {
-                for _ in 0..length {
-                    let pos = (*st).win_pos;
-                    let byte = *(*st).win.add(pos.wrapping_sub(dist as usize) & win_mask);
-                    *(*out).data.add((*out).len) = byte;
-                    (*out).len += 1;
-                    *(*st).win.add(pos) = byte;
-                    (*st).win_pos = (pos + 1) & win_mask;
-                }
-            } else {
-                copy_match(&mut *out, dist as usize, length);
             }
         }
+        if need_tables {
+            if !rar4_read_tables(&mut br, src_slice, st) {
+                return false;
+            }
+            low_dist_rep = 0;
+        }
     }
-    (*out).len == unp_size
+    if keep_history {
+        st.win_pos = win_pos;
+        st.old_dist = old_dist;
+        st.last_len = last_len;
+        st.low_dist_rep = low_dist_rep;
+        st.prev_low_dist = prev_low_dist;
+    }
+    (*out).len = out_pos;
+    out_pos == unp_size
 }
 
 unsafe fn rar_close(r: *mut RarReader) {
@@ -2253,7 +2355,7 @@ unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
                 if p + 8usize <= view_len
                     && memcmp(
                         prefix.wrapping_add(p).cast::<c_void>(),
-                        &raw mut RAR5_SIG as *mut u8 as *mut c_void,
+                        RAR5_SIG.as_ptr().cast::<c_void>(),
                         8usize,
                     ) == 0
                 {
@@ -2265,7 +2367,7 @@ unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
                 }
                 if memcmp(
                     prefix.wrapping_add(p).cast::<c_void>(),
-                    &raw mut RAR4_SIG as *mut u8 as *mut c_void,
+                    RAR4_SIG.as_ptr().cast::<c_void>(),
                     7usize,
                 ) == 0
                 {
@@ -2493,11 +2595,11 @@ unsafe fn rar_read_entry(
 
 unsafe extern "C" fn par_rar_unpack(i: usize, arg: *mut c_void) {
     let ctx: *mut RarUnpackCtx = arg.cast::<RarUnpackCtx>();
-    // Only the matching decoder state is used. Independent entries have
-    // no following solid member and borrow their own output for history.
+    // Only initialize lightweight control fields; Huffman tables remain
+    // uninitialized until built on the first compressed block.
     let entry = (*ctx).entries.add(i);
     let rc = if (*ctx).ver == 5 {
-        let mut state = core::mem::zeroed();
+        let mut state = Rar5DecState::new();
         rar_read_entry(
             (*ctx).input,
             entry,
@@ -2507,7 +2609,7 @@ unsafe extern "C" fn par_rar_unpack(i: usize, arg: *mut c_void) {
             ptr::null_mut(),
         )
     } else {
-        let mut state = core::mem::zeroed();
+        let mut state = Rar4DecState::new();
         rar_read_entry(
             (*ctx).input,
             entry,
@@ -2548,8 +2650,8 @@ pub(crate) unsafe fn rar_arc_unpack(
     let mut total_raw: u64 = 0;
     let mut all_ok: bool = true;
     if has_solid {
-        let mut st5: Rar5DecState = unsafe { core::mem::zeroed() };
-        let mut st4: Rar4DecState = unsafe { core::mem::zeroed() };
+        let mut st5 = Rar5DecState::new();
+        let mut st4 = Rar4DecState::new();
         {
             let mut i: usize = 0;
             while i < r.count {
@@ -2849,8 +2951,8 @@ pub(crate) unsafe fn rar_arc_extract_one(
     {
         start -= 1usize;
     }
-    let mut st5: Rar5DecState = unsafe { core::mem::zeroed() };
-    let mut st4: Rar4DecState = unsafe { core::mem::zeroed() };
+    let mut st5 = Rar5DecState::new();
+    let mut st4 = Rar4DecState::new();
     let mut ok: bool = false;
     {
         let mut i: usize = start;
@@ -2944,16 +3046,76 @@ mod table_tests {
     const HEADER: [u8; 5] = [0x33, 0x33, 0xfa, 0x33, 0x33];
 
     fn decode(tail: &[u8], table: &mut [u8]) -> (bool, usize) {
-        let mut input = [HEADER.as_slice(), tail].concat();
-        let mut reader = RarBr {
-            data: input.as_mut_ptr(),
-            len: input.len(),
-            bit_pos: 0,
-            bit_limit: input.len() * 8,
-        };
-        // The bit reader borrows input for the duration of this call.
-        let ok = unsafe { read_table_lengths(&mut reader, table) };
+        let input = [HEADER.as_slice(), tail].concat();
+        let mut reader = RarBr::new(&input, 0, input.len(), input.len() * 8);
+        let mut bd = core::mem::MaybeUninit::uninit();
+        let ok = read_table_lengths(&mut reader, &input, &mut bd, table);
         (ok, reader.bit_pos)
+    }
+
+    #[test]
+    fn rar5_slots_and_rar4_distance_formula() {
+        for len in 2..=2048u32 {
+            let s = rar5_len_to_slot(len);
+            assert!(s.slot < 44);
+            let base = if s.slot < 8 {
+                2 + s.slot as u32
+            } else {
+                let lb = (s.slot as u32 >> 2) - 1;
+                assert_eq!(lb, s.bits);
+                2 + ((4 | (s.slot as u32 & 3)) << lb)
+            };
+            assert_eq!(base + s.extra, len);
+        }
+        for d in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 256, 257, 8192, 8193, 262144, 2097152] {
+            let s = rar5_dist_to_slot(d);
+            assert!(s.slot < 64);
+            let decoded = if s.slot < 4 {
+                s.slot as u32 + 1
+            } else {
+                let db = (s.slot as u32 >> 1) - 1;
+                assert_eq!(db, s.bits);
+                ((2 | (s.slot as u32 & 1)) << db) + s.extra + 1
+            };
+            assert_eq!(decoded, d);
+        }
+        let (mut exp_dist, mut exp_bits) = (0u32, 0u32);
+        for ds in 0..60u32 {
+            let bits = if ds < 4 { 0 } else { (ds - 2) >> 1 };
+            let base = if ds < 4 { ds } else { (2 | (ds & 1)) << bits };
+            assert_eq!(bits, exp_bits);
+            assert_eq!(base, exp_dist);
+            exp_dist += 1u32 << exp_bits;
+            if ds >= 3 && (ds & 1) == 1 {
+                exp_bits += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn emit_block_inplace_exact_limit_boundary() {
+        // Build a small byte_cnt == 1 block and verify limit == size + 1 succeeds
+        // while limit == size rejects cleanly.
+        let toks: alloc::vec::Vec<Rar5Tok> = b"ABRACADABRA ABRACADABRA!"
+            .iter()
+            .map(|&b| Rar5Tok {
+                lsym: u16::from(b),
+                len: 0,
+                dist: 0,
+            })
+            .collect();
+        let mut exact = alloc::vec::Vec::new();
+        assert!(rar5_emit_block(&mut exact, 1024, &toks, true));
+        let exact_size = exact.len();
+        assert!(exact_size < 255);
+
+        let mut at_edge = alloc::vec::Vec::new();
+        assert!(rar5_emit_block(&mut at_edge, exact_size + 1, &toks, true));
+        assert_eq!(at_edge, exact);
+
+        let mut over = alloc::vec::Vec::new();
+        assert!(!rar5_emit_block(&mut over, exact_size, &toks, true));
+        assert!(over.is_empty());
     }
 
     #[test]
