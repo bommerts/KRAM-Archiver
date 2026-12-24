@@ -1,23 +1,23 @@
-# KRAM Archiver 1.3.0
+# KRAM Archiver 1.3.1
 
-KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.3.0 uses less memory when verifying and extracting large tables, XML and PCM audio. On Windows it also speeds up verification of Fast archives containing text and code. You can open existing KRAM v3 archives without converting them.
+KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.3.1 speeds up Balanced compression and reduces its peak memory use on mixed files. Some archives may be larger. See the [Windows test results](https://github.com/bommerts/KRAM-Archiver/blob/v1.3.1/bench/optimization.md) for measurements and tradeoffs. You can open existing KRAM v3 archives without converting them.
 
 ## Downloads
 
 | Platform | Release file |
 | --- | --- |
-| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.3.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.0/KRAM-Setup-1.3.0-x64.exe) |
-| Debian or Ubuntu, amd64 | [kram_1.3.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.0/kram_1.3.0_amd64.deb) |
-| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.0/SHA256SUMS.txt) |
+| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.3.1-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.1/KRAM-Setup-1.3.1-x64.exe) |
+| Debian or Ubuntu, amd64 | [kram_1.3.1_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.1/kram_1.3.1_amd64.deb) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.3.1/SHA256SUMS.txt) |
 
 **Windows** users can run the installer over the previous release. It keeps the same installation folder, Explorer integration and settings. Launch **KRAM Archiver** from Start or run `kramgui.exe`. Use `kram.exe` in a terminal. The installer offers Explorer commands, file associations, a PATH entry and a desktop shortcut.
 
-This release is unsigned. To upgrade from an unsigned version, download the installer from [GitHub Releases](https://github.com/bommerts/KRAM-Archiver/releases/latest) and run it manually. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.3.0-x64.exe` with the published SHA-256 checksum.
+This release is unsigned. To upgrade from an unsigned version, download the installer from [GitHub Releases](https://github.com/bommerts/KRAM-Archiver/releases/latest) and run it manually. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.3.1-x64.exe` with the published SHA-256 checksum.
 
 **Debian and Ubuntu** users can install the command line with the package manager.
 
 ```sh
-sudo apt install ./kram_1.3.0_amd64.deb
+sudo apt install ./kram_1.3.1_amd64.deb
 kram --version
 ```
 
@@ -78,7 +78,7 @@ Use `.\build.ps1 -Shared` to build the installer's split layout in the project r
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
-To produce `dist/KRAM-Setup-1.3.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+To produce `dist/KRAM-Setup-1.3.1-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
 The target directory is Cargo's build cache. The script does not register Explorer commands, install a package or change your default archive handler. The shell package assets are in shell_pkg.
 
@@ -153,7 +153,7 @@ make test
 make deb
 ```
 
-The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.3.0_amd64.deb`.
+The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.3.1_amd64.deb`.
 
 ## Source layout
 

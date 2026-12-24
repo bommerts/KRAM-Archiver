@@ -1,3 +1,11 @@
+kram-archiver (1.3.1) unstable; urgency=medium
+
+  * Speed up Balanced compression and reduce peak memory use on mixed files.
+  * Improve parallel processing during verification and extraction.
+  * Keep the KRAM v3 archive format and compatibility with earlier versions.
+
+ -- KRAM Contributors <noreply@github.com>  Thu, 24 Dec 2026 14:24:47 -0500
+
 kram-archiver (1.3.0) unstable; urgency=medium
 
   * Verify and extract large tables, XML and PCM audio in bounded blocks.
