@@ -87,8 +87,10 @@ unsafe extern "C" fn report(fraction: f64, stage: *mut i8, ctx: *mut c_void) {
 }
 
 fn usage() {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "standalone")))]
     const GUI: &CStr = c"  kram gui [folder_or_archive]       (launches kramgui.exe desktop app)\n";
+    #[cfg(all(windows, feature = "standalone"))]
+    const GUI: &CStr = c"  kram [gui] [folder_or_archive]     (opens the desktop app)\n";
     #[cfg(target_os = "linux")]
     const GUI: &CStr = c"";
     unsafe {
@@ -206,7 +208,7 @@ impl<'a> Options<'a> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(feature = "standalone")))]
 unsafe fn open_gui(path: Option<&CStr>) -> bool {
     let mut exe = [0i8; 4096];
     let n = GetModuleFileNameA(null_mut(), exe.as_mut_ptr(), exe.len() as u32) as usize;
@@ -309,6 +311,7 @@ fn run<'a>(mut args: impl Iterator<Item = &'a CStr>) -> i32 {
             (b"convert", Some(p), Some(q)) => {
                 kram_arc_convert(path(p), path(q), opt.format, opt.mode, &raw mut opt.neural)
             }
+            #[cfg(not(all(windows, feature = "standalone")))]
             (b"gui", _, _) => open_gui(first),
             (b"bench", _, _) => {
                 let corpus = path(first.unwrap_or(c"bench/corpus"));
@@ -330,6 +333,67 @@ fn run<'a>(mut args: impl Iterator<Item = &'a CStr>) -> i32 {
         kram_neural_shutdown();
         i32::from(!ok)
     }
+}
+
+// Keep a console entry point so shells wait for CLI commands, capture their
+// output and receive their exit codes. Detach only for desktop launches.
+#[cfg(all(windows, feature = "standalone"))]
+unsafe fn desktop_request(argc: i32, argv: *mut *mut u16, command: &[u8]) -> Option<i32> {
+    let explicit = command == b"gui";
+    const SHELL_ACTIONS: &[&[u8]] = &[
+        b"--check-update",
+        b"--register-shell",
+        b"--unregister-shell",
+        b"--quick-pack",
+        b"--pack-dialog",
+        b"--extract-dialog",
+        b"--extract-here",
+        b"--extract-folder",
+        b"--verify",
+        b"--convert-krm",
+    ];
+    let shell_action = command.starts_with(b"--")
+        && SHELL_ACTIONS
+            .iter()
+            .any(|s| command.eq_ignore_ascii_case(s));
+    if argc > 1 && !explicit && !shell_action {
+        // CLI verbs take priority over identically named directories such as bench.
+        if argc != 2
+            || command.starts_with(b"-")
+            || matches!(
+                command,
+                b"pack"
+                    | b"unpack"
+                    | b"extract"
+                    | b"verify"
+                    | b"test"
+                    | b"info"
+                    | b"list"
+                    | b"convert"
+                    | b"bench"
+                    | b"help"
+                    | b"version"
+            )
+            || GetFileAttributesW(*argv.add(1)) == u32::MAX
+        {
+            return None;
+        }
+    }
+    let mut startup: _STARTUPINFOW = core::mem::zeroed();
+    GetStartupInfoW(&mut startup);
+    let show = if startup.dwFlags & 1 != 0 {
+        i32::from(startup.wShowWindow)
+    } else {
+        1
+    };
+    FreeConsole();
+    Some(run_desktop(
+        GetModuleHandleW(null_mut()),
+        show,
+        argc,
+        argv,
+        explicit,
+    ))
 }
 
 // Convert the argument vector into one owned buffer. Each input string
@@ -359,6 +423,14 @@ pub unsafe extern "C" fn wmain(argc: i32, argv: *mut *mut u16) -> i32 {
             return 1;
         }
         bytes.set_len(old + n as usize);
+    }
+    #[cfg(feature = "standalone")]
+    if let Some(status) = desktop_request(
+        argc,
+        argv,
+        bytes.split(|&b| b == 0).next().unwrap_or_default(),
+    ) {
+        return status;
     }
     run(bytes
         .split_inclusive(|&b| b == 0)

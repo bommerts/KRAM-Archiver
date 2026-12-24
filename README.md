@@ -68,9 +68,11 @@ Use 64-bit Windows 10 or 11, an AVX2-capable CPU, stable Rust for the x64 MSVC t
 pwsh -NoProfile -File .\build.ps1
 ```
 
-The Windows source build puts `kramgui.exe`, `kram.exe`, `KramEngine.dll` and `KramShellExt.dll` in the project root. Keep the engine DLL beside both programs. They share one copy of the codecs and use the Universal C Runtime included with Windows. Explorer can load the shell extension independently. No separate Visual C++ redistributable is required.
+The default Windows build creates **one portable `kram.exe`** in the project root. Copy just that file. Double-click it to open the desktop, or pass an archive or folder to open it directly. A console window may appear briefly at startup. In a terminal, use `.\kram.exe gui` for the desktop or `.\kram.exe --help` for commands. For example, `.\kram.exe verify .\backup.krm` checks an archive.
 
-For a **single-file desktop app**, run `.\build.ps1 -Standalone` and copy only `kramgui.exe` from the project root. The script also builds an optional standalone `kram.exe` for command-line use. Both programs include their own codecs and run without either Kram DLL. Explorer menus still use the separate shell extension, and NeuralGPU still needs the optional NVIDIA libraries and model. Run `.\build.ps1` again to switch the root programs back to the smaller shared-engine build.
+`.\build.ps1 -Standalone` selects the same portable build. It uses the runtime included with Windows and needs neither Kram DLL. NeuralGPU still needs its optional NVIDIA libraries and model. For Windows 11 top-level Explorer menus, use the installer.
+
+Use `.\build.ps1 -Shared` to build the installer's split layout in the project root. Keep `KramEngine.dll` beside `kramgui.exe` and `kram.exe` in that layout. Explorer loads `KramShellExt.dll` separately.
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
@@ -87,7 +89,8 @@ cargo test --release --locked --bin kram
 pwsh -NoProfile -File .\tests\regression.ps1
 pwsh -NoProfile -File .\tests\regression.ps1 -Large -Neural
 .\tests\compare.ps1 -Baseline '..\baseline\kram.exe' -InputPath '..\baseline\bench\corpus' -Mode balanced -Runs 6
-.\tests\desktop.ps1 -Baseline '..\baseline\kramgui.exe'
+.\tests\desktop.ps1 -Combined -Sort
+.\tests\desktop.ps1 -Combined -Baseline '..\baseline\kramgui.exe' -Sort
 ```
 
 The comparison uses a warm file cache, reverses the run order each time and includes process startup. It times both readers on the same archive. It checks the relative paths, lengths and SHA-256 hashes after cross-version extraction. Reported memory is for the CLI process on the host. It excludes GPU memory and the operating system's file cache.

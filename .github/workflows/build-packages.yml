@@ -61,6 +61,9 @@ jobs:
           rustc --version
           cargo test --locked --release --bin kram
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\build.ps1
+          .\tests\desktop.ps1 -Combined -Files 1000 -Runs 1 -Sort
+          .\tests\regression.ps1
           .\build.ps1 -Installer
           $version = (Get-Item .\kram.exe).VersionInfo.ProductVersion
           if ((& .\kram.exe --version) -ne "kram $version") { throw 'Incorrect CLI version.' }

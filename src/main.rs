@@ -11,5 +11,7 @@ include!("engine.rs");
 mod bench;
 #[cfg(any(not(windows), test, feature = "standalone"))]
 use bench::*;
+#[cfg(all(windows, not(test), feature = "standalone"))]
+include!("gui.rs");
 #[cfg(not(test))]
 mod cli;

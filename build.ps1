@@ -1,7 +1,8 @@
-# Use -Standalone for portable programs or -Installer for the shared-engine package.
-[CmdletBinding(DefaultParameterSetName = 'Shared')]
+# The local build is one desktop and CLI program. The installer uses the split layout.
+[CmdletBinding(DefaultParameterSetName = 'Portable')]
 param(
     [Parameter(ParameterSetName = 'Shared')] [switch] $Installer,
+    [Parameter(ParameterSetName = 'Shared')] [switch] $Shared,
     [Parameter(ParameterSetName = 'Portable')] [switch] $Standalone
 )
 $ErrorActionPreference = 'Stop'
@@ -11,10 +12,11 @@ try {
     $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo package version.' }
     $version = ($metadata.packages | Where-Object name -eq 'kram').version
-    if ($Standalone) {
+    $portable = $Standalone -or !($Shared -or $Installer)
+    if ($portable) {
         $target = Join-Path $target 'standalone'
-        $names = 'kram.exe', 'kramgui.exe'
-        cargo build -p kram --bins --features standalone --release --locked --target-dir $target
+        $names = @('kram.exe')
+        cargo build -p kram --bin kram --features standalone --release --locked --target-dir $target
     } else {
         $names = 'KramEngine.dll', 'kram.exe', 'kramgui.exe', 'KramShellExt.dll'
         cargo build --workspace --release --locked --target-dir $target
@@ -43,13 +45,19 @@ try {
     foreach ($file in $updates) {
         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $PSScriptRoot $file.Name) -Force
     }
-    # Only retire a previous engine that matches this checkout's build.
-    # The Explorer extension is independent and may still be registered.
-    if ($Standalone -and (Test-Path -LiteralPath '.\KramEngine.dll' -PathType Leaf) -and
-        (Test-Path -LiteralPath '.\target\release\KramEngine.dll' -PathType Leaf) -and
-        (Get-FileHash -LiteralPath '.\KramEngine.dll').Hash -eq
-        (Get-FileHash -LiteralPath '.\target\release\KramEngine.dll').Hash) {
-        Remove-Item -LiteralPath '.\KramEngine.dll'
+    # Retire only binaries matching this checkout's previous builds. Never
+    # remove an engine while an unrecognized desktop client may still use it.
+    if ($portable) {
+        foreach ($name in 'kramgui.exe', 'KramEngine.dll') {
+            if (!(Test-Path -LiteralPath $name -PathType Leaf)) { continue }
+            $hash = (Get-FileHash -LiteralPath $name).Hash
+            $known = foreach ($dir in 'target\release', 'target\standalone\release') {
+                $path = Join-Path $dir $name
+                if (Test-Path -LiteralPath $path -PathType Leaf) { (Get-FileHash -LiteralPath $path).Hash }
+            }
+            if ($hash -notin $known) { break }
+            Remove-Item -LiteralPath $name
+        }
     }
     Get-Item -LiteralPath $names | Select-Object FullName, Length
 

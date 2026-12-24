@@ -7,24 +7,21 @@
 include!("client.rs");
 #[cfg(feature = "standalone")]
 include!("engine.rs");
-#[path = "gui/gui_internal.rs"]
-mod gui_internal;
-use gui_internal::*;
-#[path = "gui/gui_theme.rs"]
-mod gui_theme;
-use gui_theme::*;
-#[path = "gui/gui_icons.rs"]
-mod gui_icons;
-use gui_icons::*;
-#[path = "gui/gui_shell.rs"]
-mod gui_shell;
-use gui_shell::*;
-#[path = "gui/gui_updater.rs"]
-mod gui_updater;
-use gui_updater::*;
-#[path = "gui/gui_dialogs.rs"]
-mod gui_dialogs;
-use gui_dialogs::*;
-#[path = "gui/gui_main.rs"]
-mod gui_main;
-use gui_main::*;
+include!("gui.rs");
+
+#[no_mangle]
+unsafe extern "C" fn WinMain(
+    instance: *mut HINSTANCE__,
+    _: *mut HINSTANCE__,
+    _: *mut i8,
+    show: i32,
+) -> i32 {
+    let mut argc = 0;
+    let argv = CommandLineToArgvW(GetCommandLineW(), &mut argc);
+    if argv.is_null() {
+        return 1;
+    }
+    let result = run_desktop(instance, show, argc, argv, false);
+    LocalFree(argv.cast());
+    result
+}

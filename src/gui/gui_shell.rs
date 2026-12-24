@@ -1,6 +1,25 @@
 use crate::*;
 const MAX_PATH: i32 = 260;
 
+// The combined program is kram.exe. The installer and the separate desktop
+// target use kramgui.exe, even if both targets were built with standalone.
+macro_rules! open_with_key {
+    ($suffix:literal) => {{
+        const KEY: &str = concat!(
+            "Software\\Classes\\Applications\\",
+            env!("CARGO_BIN_NAME"),
+            ".exe",
+            $suffix
+        );
+        static TEXT: [u16; KEY.len() + 1] = utf16(KEY);
+        TEXT.as_ptr().cast_mut()
+    }};
+}
+
+fn combined_app() -> bool {
+    env!("CARGO_BIN_NAME") == "kram"
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct WinrtApi {
@@ -520,7 +539,7 @@ unsafe fn is_ext_effective_kram(ext: *mut u16, expected_progid: *mut u16) -> boo
     {
         return true;
     }
-    // Also check ASSOCSTR_EXECUTABLE (2) in case user chose kramgui.exe directly via Open With
+    // Also recognize a direct Open With selection.
     cch = (MAX_PATH * 2) as u32;
     if query(
         flags,
@@ -538,7 +557,9 @@ unsafe fn is_ext_effective_kram(ext: *mut u16, expected_progid: *mut u16) -> boo
         } else {
             buf.as_mut_ptr()
         };
-        if _wcsicmp(base, wide!("kramgui.exe")) == 0 {
+        if _wcsicmp(base, wide!("kramgui.exe")) == 0
+            || combined_app() && _wcsicmp(base, wide!("kram.exe")) == 0
+        {
             return true;
         }
     }
@@ -2441,20 +2462,20 @@ unsafe fn register_all_file_associations(exe_path: *mut u16) -> bool {
             return false;
         }
     }
-    // Register Applications\kramgui.exe so KRAM appears cleanly in Explorer "Open with"
+    // Register the program under its own name in Explorer's Open With list.
     if !reg_set_str(
         18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\Applications\\kramgui.exe"),
+        open_with_key!(""),
         wide!("FriendlyAppName"),
         wide!("KRAM Archiver"),
     ) || !reg_set_str(
         18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\Applications\\kramgui.exe\\DefaultIcon"),
+        open_with_key!("\\DefaultIcon"),
         ptr::null_mut::<u16>(),
         app_icon.as_mut_ptr(),
     ) || !reg_set_str(
         18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\Applications\\kramgui.exe\\shell\\open\\command"),
+        open_with_key!("\\shell\\open\\command"),
         ptr::null_mut::<u16>(),
         open_cmd.as_mut_ptr(),
     ) {
@@ -2463,7 +2484,7 @@ unsafe fn register_all_file_associations(exe_path: *mut u16) -> bool {
     for i in 0..5 {
         if !reg_set_str(
             18446744071562067969usize as *mut HKEY__,
-            wide!("Software\\Classes\\Applications\\kramgui.exe\\SupportedTypes"),
+            open_with_key!("\\SupportedTypes"),
             (*(&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize)).ext,
             wide!(""),
         ) {
@@ -2572,10 +2593,7 @@ unsafe fn unregister_all_file_associations() -> bool {
             ok = false;
         }
     }
-    if !reg_delete_tree_ok(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\Applications\\kramgui.exe"),
-    ) {
+    if !reg_delete_tree_ok(18446744071562067969usize as *mut HKEY__, open_with_key!("")) {
         ok = false;
     }
     if !reg_delete_tree_ok(
@@ -2713,16 +2731,18 @@ pub(crate) unsafe fn gui_shell_get_status(out: *mut GuiShellStatus) {
         return;
     }
     memset(out.cast::<c_void>(), 0, size_of::<GuiShellStatus>());
-    // Check Windows 11 sparse package registration in HKCU AppModel/PackagedCom (<0.1ms)
-    (*out).modern_menu = reg_has_subkey_prefix(
-        18446744071562067969usize as *mut HKEY__,
-        k_packaged_com_key,
-        wide!("KRAM.ShellExtension_"),
-    ) || reg_has_subkey_prefix(
-        18446744071562067969usize as *mut HKEY__,
-        k_repo_packages_key,
-        wide!("KRAM.ShellExtension_"),
-    );
+    // A portable copy must not claim or remove an installer's sparse package.
+    if !combined_app() {
+        (*out).modern_menu = reg_has_subkey_prefix(
+            18446744071562067969usize as *mut HKEY__,
+            k_packaged_com_key,
+            wide!("KRAM.ShellExtension_"),
+        ) || reg_has_subkey_prefix(
+            18446744071562067969usize as *mut HKEY__,
+            k_repo_packages_key,
+            wide!("KRAM.ShellExtension_"),
+        );
+    }
     // Check all classic HKCU context menu & right-drag handler keys
     'cycle1: for i in 0..7 {
         if reg_key_exists(
@@ -2787,7 +2807,7 @@ pub(crate) unsafe fn gui_shell_register(err_buf: *mut i8, err_cap: usize) -> boo
             snprintf!(
                 err_buf,
                 err_cap,
-                cstr!("Failed to resolve kramgui.exe path.")
+                cstr!("Failed to resolve the Kram executable path.")
             );
         }
         return false;
@@ -2883,7 +2903,9 @@ pub(crate) unsafe fn gui_shell_register(err_buf: *mut i8, err_cap: usize) -> boo
     let mut modern_ok: bool = false;
     let mut modern_unsupported: bool = false;
     let mut modern_err: [i8; 256] = [0; 256];
-    if GetFileAttributesW(manifest.as_mut_ptr()) != u32::MAX
+    // The installer's Windows 11 sparse package explicitly names kramgui.exe.
+    if !combined_app()
+        && GetFileAttributesW(manifest.as_mut_ptr()) != u32::MAX
         && GetFileAttributesW(dll_path.as_mut_ptr()) != u32::MAX
     {
         modern_attempted = true;
@@ -2934,19 +2956,36 @@ pub(crate) unsafe fn gui_shell_register(err_buf: *mut i8, err_cap: usize) -> boo
 }
 
 pub(crate) unsafe fn gui_shell_refresh_classic_menus() -> bool {
-    let mut st: GuiShellStatus = unsafe { core::mem::zeroed() };
-    gui_shell_get_status(&raw mut st);
-    if !st.classic_menu {
-        return true;
-    }
     let mut exe_path: [u16; 520] = [0; 520];
-    if GetModuleFileNameW(
+    let len = GetModuleFileNameW(
         ptr::null_mut::<HINSTANCE__>(),
         exe_path.as_mut_ptr(),
-        (MAX_PATH * 2) as u32,
-    ) == 0u32
-    {
+        exe_path.len() as u32,
+    ) as usize;
+    if len == 0 || len >= exe_path.len() {
         return false;
+    }
+    // Each menu's Icon contains the full path of the registering executable.
+    // Leave partial registrations and other installations to explicit setup.
+    let mut expected = [0u16; 536];
+    fmt_icon_ref(
+        exe_path.as_mut_ptr(),
+        KRAM_ICO_APP,
+        expected.as_mut_ptr(),
+        expected.len(),
+    );
+    for key in k_classic_menu_keys {
+        let mut icon = [0u16; 536];
+        if !reg_get_str(
+            18446744071562067969usize as *mut HKEY__,
+            key,
+            wide!("Icon"),
+            icon.as_mut_ptr(),
+            icon.len(),
+        ) || _wcsicmp(icon.as_mut_ptr(), expected.as_mut_ptr()) != 0
+        {
+            return true;
+        }
     }
     if !register_pack_menu(
         wide!("Software\\Classes\\*\\shell\\KRAM"),
@@ -2972,25 +3011,6 @@ pub(crate) unsafe fn gui_shell_refresh_classic_menus() -> bool {
         ) {
             return false;
         }
-    }
-    let mut exe_dir: [u16; 520] = [0; 520];
-    let mut dll_path: [u16; 520] = [0; 520];
-    wcsncpy(
-        exe_dir.as_mut_ptr(),
-        exe_path.as_mut_ptr(),
-        (MAX_PATH * 2 - 1) as usize,
-    );
-    *(exe_dir.as_mut_ptr()).wrapping_offset((MAX_PATH * 2 - 1) as isize) = 0u16;
-    let sl: *mut u16 = wcsrchr(exe_dir.as_mut_ptr(), b'\\' as u16);
-    if !sl.is_null() {
-        *sl = 0u16;
-        let _ = swprintf!(
-            &raw mut dll_path as *mut u16,
-            (MAX_PATH * 2) as usize,
-            wide!("%s\\KramShellExt.dll"),
-            &raw mut exe_dir as *mut u16
-        );
-        register_dragdrop_handler(dll_path.as_mut_ptr());
     }
     SHChangeNotify(
         134217728,

@@ -2440,7 +2440,9 @@ extern "C" {
         arg5: u32,
         arg6: *mut *mut i8,
     ) -> u32;
+    pub(crate) fn FreeConsole() -> i32;
     pub(crate) fn FreeLibrary(arg0: *mut HINSTANCE__) -> i32;
+    pub(crate) fn GetStartupInfoW(info: *mut _STARTUPINFOW);
     pub(crate) fn GetClassNameW(arg0: *mut HWND__, arg1: *mut u16, arg2: i32) -> i32;
     pub(crate) fn GetClientRect(arg0: *mut HWND__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn GetComboBoxInfo(arg0: *mut HWND__, arg1: *mut tagCOMBOBOXINFO) -> i32;

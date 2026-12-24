@@ -187,8 +187,8 @@ $sizes = foreach ($name in 'kram.exe', 'kramgui.exe', 'KramShellExt.dll', 'KramE
     $b = if ($name -eq 'kram.exe') { $exe.Rust } else { Join-Path (Split-Path $exe.Rust) $name }
     $hasA = [IO.File]::Exists($a)
     $hasB = [IO.File]::Exists($b)
-    # Include the shared engine once, even when only one build uses it.
-    if (($hasA -and $hasB) -or ($name -eq 'KramEngine.dll' -and ($hasA -or $hasB))) {
+    # Count each build's full set, even when one EXE serves both roles.
+    if ($hasA -or $hasB) {
         [pscustomobject]@{
             Name = $name
             C = if ($hasA) { (Get-Item -LiteralPath $a).Length } else { 0 }
@@ -212,8 +212,12 @@ try {
         $measurements += Measure-Operation 'verify'
         $measurements += Measure-Operation 'unpack'
     }
+    # A combined app replaces two executables. Compare the total instead
+    # of treating its desktop code as growth in the CLI.
+    $differentLayout = $sizes | Where-Object { $_.Name -eq 'kramgui.exe' -and (!$_.C -or !$_.Rust) }
     $passed = $total.Rust -le $total.C -and !($sizes | Where-Object {
-        $_.Name -ne 'KramEngine.dll' -and $_.Rust -gt $_.C
+        $_.C -gt 0 -and $_.Rust -gt $_.C -and
+            !($differentLayout -and $_.Name -in 'kram.exe', 'kramgui.exe')
     }) -and !($measurements | Where-Object {
         $_.Speedup -lt 1 -or $_.WorkingSetRatio -gt 1 -or $_.CommitRatio -gt 1
     })

@@ -359,12 +359,21 @@ fn resources(out: &Path, shell: bool) {
         if shell != (stem == "shell") {
             continue;
         }
+        let combined = stem == "kram_cli" && env::var_os("CARGO_FEATURE_STANDALONE").is_some();
+        let description = if combined {
+            "KRAM Archiver"
+        } else {
+            description
+        };
         let res = out.join(format!("{stem}.res"));
         let script = out.join(format!("{stem}_resources.rc"));
         let (kind, base) = if target == "cdylib" {
             ("VFT_DLL", "#include <windows.h>".to_string())
         } else {
-            ("VFT_APP", icon_resources(out, stem))
+            (
+                "VFT_APP",
+                icon_resources(out, if combined { "kram" } else { stem }),
+            )
         };
         fs::write(
             &script,
@@ -454,17 +463,16 @@ fn main() {
         // Restrict implicit DLL imports to the program directory and System32.
         println!("cargo:rustc-link-arg-bin=kramgui=/NODEFAULTLIB:libucrt.lib");
         println!("cargo:rustc-link-arg-bin=kramgui=ucrt.lib");
-        if env::var_os("CARGO_FEATURE_STANDALONE").is_some() {
-            println!("cargo:rustc-link-arg-bin=kram=libucrt.lib");
-        } else {
-            println!("cargo:rustc-link-arg-bin=kram=/NODEFAULTLIB:libucrt.lib");
-            println!("cargo:rustc-link-arg-bin=kram=ucrt.lib");
-        }
+        println!("cargo:rustc-link-arg-bin=kram=/NODEFAULTLIB:libucrt.lib");
+        println!("cargo:rustc-link-arg-bin=kram=ucrt.lib");
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0xA00");
         for lib in [
             "comctl32", "comdlg32", "msimg32", "winhttp", "wintrust", "crypt32",
         ] {
             println!("cargo:rustc-link-arg-bin=kramgui={lib}.lib");
+            if env::var_os("CARGO_FEATURE_STANDALONE").is_some() {
+                println!("cargo:rustc-link-arg-bin=kram={lib}.lib");
+            }
         }
         println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
     } else {

@@ -1,21 +1,27 @@
 #requires -Version 7.4
 # Compare startup through list layout. -Sort also times four Name header clicks per run.
+# -Combined checks the desktop launch modes of kram.exe, with an optional baseline.
 # No screenshot or first-paint timing.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Compare')]
 param(
-    [Parameter(Mandatory)] [string] $Baseline,
-    [string] $Candidate = (Join-Path (Split-Path $PSScriptRoot) 'kramgui.exe'),
+    [Parameter(Mandatory, ParameterSetName = 'Compare')]
+    [Parameter(ParameterSetName = 'Combined')] [string] $Baseline,
+    [string] $Candidate,
     [ValidateRange(100, 25000)] [int] $Files = 25000,
     [ValidateRange(1, 100)] [int] $Runs = 10,
-    [switch] $Sort
+    [switch] $Sort,
+    [Parameter(Mandatory, ParameterSetName = 'Combined')] [switch] $Combined
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
-$exe = @{
-    C = (Resolve-Path -LiteralPath $Baseline).ProviderPath
-    Rust = (Resolve-Path -LiteralPath $Candidate).ProviderPath
+if (!$Candidate) {
+    $Candidate = Join-Path (Split-Path $PSScriptRoot) $(if ($Combined) { 'kram.exe' } else { 'kramgui.exe' })
 }
-if ($exe.C -eq $exe.Rust) { throw 'Select two different builds.' }
+$exe = @{ Rust = (Resolve-Path -LiteralPath $Candidate).ProviderPath }
+if ($Baseline) {
+    $exe.C = (Resolve-Path -LiteralPath $Baseline).ProviderPath
+    if ($exe.C -eq $exe.Rust) { throw 'Select two different builds.' }
+}
 
 # Both versions use the same preferences. Do not change them for the test.
 $updates = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\KRAM', 'AutoUpdate', 1)
@@ -30,6 +36,8 @@ static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, stri
 static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
 [DllImport("user32.dll")]
 public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+[DllImport("user32.dll")]
+public static extern bool IsWindowVisible(IntPtr hwnd);
 [DllImport("user32.dll", CharSet=CharSet.Unicode)]
 static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, IntPtr l,
                                         uint flags, uint timeout, out IntPtr result);
@@ -56,28 +64,34 @@ public static long Send(IntPtr h, uint msg, long w, long l) {
 '@
 }
 
-function Measure-List([string] $Build) {
+function Measure-List([string] $Build, [string] $Launch = 'Archive') {
+    $folderView = $Launch -in 'Bare', 'Gui'
+    $rowsWanted = if ($folderView) { 1 } else { $expected }
+    $combinedApp = $Combined -and $Build -eq 'Rust'
     $p = [Diagnostics.Process]::new()
     $p.StartInfo.FileName = $exe[$Build]
-    $p.StartInfo.WorkingDirectory = [IO.Path]::GetTempPath()
+    $p.StartInfo.WorkingDirectory = if ($folderView) { $empty.FullName } else { [IO.Path]::GetTempPath() }
     $p.StartInfo.UseShellExecute = $false
     $p.StartInfo.WindowStyle = 'Hidden'
-    $p.StartInfo.ArgumentList.Add($archive)
+    $p.StartInfo.CreateNoWindow = $combinedApp
+    if ($Launch -in 'Gui','GuiArchive') { $p.StartInfo.ArgumentList.Add('gui') }
+    if (!$folderView) { $p.StartInfo.ArgumentList.Add($archive) }
     $started = $false
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $started = $p.Start()
         if (!$started) { throw "Cannot start $Build" }
-        $null = $p.WaitForInputIdle(600)
+        # Console applications can create a GUI without supporting WaitForInputIdle.
+        if (!$combinedApp) { $null = $p.WaitForInputIdle(600) }
         # Stay below the delayed update check when it is enabled.
         do {
             if ($p.HasExited -or $timer.ElapsedMilliseconds -gt $timeout) {
-                throw "List not ready in $Build. Retry with a smaller -Files value."
+                throw "List not ready in $Build ($Launch). Retry with a smaller -Files value."
             }
             $h = [Bench.KramWindow]::Main($p.Id)
             if ($h -ne 0) {
                 $list = [Bench.KramWindow]::GetDlgItem($h, 2003)
-                if ($list -ne 0 -and [Bench.KramWindow]::Send($list, 0x1004, 0, 0) -eq $expected) { break }
+                if ($list -ne 0 -and [Bench.KramWindow]::Send($list, 0x1004, 0, 0) -eq $rowsWanted) { break }
             }
             [Threading.Thread]::Sleep(3)
         } while ($true)
@@ -86,9 +100,10 @@ function Measure-List([string] $Build) {
         $p.Refresh()
         $peak = $p.PeakWorkingSet64
         $rows = [Bench.KramWindow]::Send($list, 0x1004, 0, 0)
-        if ($rows -ne $expected -or $peak -le 0) { throw "Invalid row count or peak memory for $Build." }
+        if ($rows -ne $rowsWanted -or $peak -le 0) { throw "Invalid row count or peak memory for $Build ($Launch)." }
+        if ($combinedApp -and [Bench.KramWindow]::IsWindowVisible($h)) { throw "Unexpected visible window for $Launch." }
         $sortMs = 0
-        if ($Sort) {
+        if ($Sort -and !$folderView) {
             $header = [IntPtr][Bench.KramWindow]::Send($list, 0x101F, 0, 0) # LVM_GETHEADER
             $preview = [Bench.KramWindow]::GetDlgItem($h, 2004)
             if ($header -eq 0 -or $preview -eq 0) { throw "Missing list header or preview for $Build." }
@@ -158,15 +173,26 @@ try {
         }
     } finally { $zip.Dispose() }
     $file.Dispose()
+    if ($Combined) {
+        # A new empty working directory has only the parent row. Do not
+        # browse or preview any of the user's files on bare launches.
+        $empty = [IO.Directory]::CreateTempSubdirectory('kram-empty-')
+        try {
+            foreach ($launch in 'Bare','Gui','GuiArchive') {
+                $null = Measure-List Rust $launch
+            }
+        } finally { $empty.Delete() }
+    }
     $samples = @{ C = @(); Rust = @() }
+    $builds = if ($Baseline) { 'C', 'Rust' } else { 'Rust' }
     foreach ($iteration in 0..$Runs) {
-        $order = if ($iteration % 2) { 'C', 'Rust' } else { 'Rust', 'C' }
+        $order = if ($Baseline -and !($iteration % 2)) { 'Rust', 'C' } else { $builds }
         foreach ($key in $order) {
             $measurement = Measure-List $key
             if ($iteration) { $samples[$key] += $measurement }
         }
     }
-    foreach ($key in 'C', 'Rust') {
+    foreach ($key in $builds) {
         $result = [ordered]@{
             Build = $key; Rows = $expected; Runs = $Runs
             MedianMs = [math]::Round((Get-Median $samples[$key].Ms), 2)

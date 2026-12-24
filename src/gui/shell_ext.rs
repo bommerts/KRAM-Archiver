@@ -1,5 +1,6 @@
 use crate::*;
 const MAX_PATH: i32 = 260;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -77,14 +78,25 @@ static mut g_cDllRef: i32 = 0;
 
 // Path & Selection Helpers
 unsafe fn get_kramgui_path(out: *mut u16, cap: usize) {
-    let mut r#mod: [u16; 520] = [0; 520];
-    r#mod[0] = 0u16;
-    GetModuleFileNameW(g_hModule, r#mod.as_mut_ptr(), (MAX_PATH * 2) as u32);
-    let sl: *mut u16 = wcsrchr(r#mod.as_mut_ptr(), b'\\' as u16);
-    if !sl.is_null() {
-        *sl.wrapping_add(1) = 0u16;
+    let mut dir = [0u16; 520];
+    let n = GetModuleFileNameW(g_hModule, dir.as_mut_ptr(), dir.len() as u32) as usize;
+    if n == 0 || n >= dir.len() {
+        return;
     }
-    let _ = swprintf!(out, cap, wide!("%skramgui.exe"), &raw mut r#mod as *mut u16);
+    let Some(slash) = dir[..n].iter().rposition(|&c| c == b'\\' as u16) else {
+        return;
+    };
+    dir[slash + 1] = 0;
+    // Prefer the installer's GUI. In a portable folder the same icons and
+    // Explorer commands are available in the combined executable.
+    let len = swprintf!(out, cap, wide!("%skramgui.exe"), dir.as_mut_ptr());
+    if len < 0 || len as usize >= cap {
+        *out = 0;
+        return;
+    }
+    if GetFileAttributesW(out) == u32::MAX {
+        let _ = swprintf!(out, cap, wide!("%skram.exe"), dir.as_mut_ptr());
+    }
 }
 
 unsafe fn has_ext_ci(path: *mut u16, ext: *mut u16) -> bool {
@@ -216,7 +228,7 @@ unsafe fn extract_stem_for_selection(
     ((*(*item).lpVtbl).Release).unwrap()(item);
 }
 
-// Launch kramgui.exe with All Selected Paths
+// Launch the desktop app with all selected paths.
 unsafe fn launch_kramgui(flag: *mut u16, extra_arg: *mut u16, arr: *mut IShellItemArray) {
     if arr.is_null() {
         return;
@@ -297,7 +309,7 @@ unsafe fn launch_kramgui(flag: *mut u16, extra_arg: *mut u16, arr: *mut IShellIt
         ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
         ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
         0,
-        0u32,
+        CREATE_NO_WINDOW,
         ptr::null_mut::<c_void>(),
         ptr::null_mut::<u16>(),
         &raw mut si,
@@ -474,7 +486,7 @@ unsafe extern "C" fn Cmd_GetIcon(
         return -2147467263;
     }
     let mut idx: i32 = 0;
-    // Embedded icon group index in kramgui.exe (matches kram.rc)
+    // Embedded desktop icon group index (matches kram.rc)
     match (*self_).cmd_id {
         CMD_ROOT | CMD_OPEN => {
             idx = 0;
@@ -1090,7 +1102,7 @@ unsafe fn dd_append_quoted_arg(buf: *mut u16, cap: usize, pos: *mut usize, arg: 
     true
 }
 
-// Convert an embedded icon resource from kramgui.exe into a 32-bit PARGB menu bitmap
+// Convert an embedded desktop icon resource into a 32-bit PARGB menu bitmap.
 unsafe fn dd_load_icon_pargb(exe_path: *mut u16, res_id: u16, mut sz: i32) -> *mut HBITMAP__ {
     if sz < 12 {
         sz = 16;
@@ -1691,7 +1703,7 @@ unsafe extern "C" fn DDMenu_InvokeCommand(
         ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
         ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
         0,
-        0u32,
+        CREATE_NO_WINDOW,
         ptr::null_mut::<c_void>(),
         ptr::null_mut::<u16>(),
         &raw mut si,

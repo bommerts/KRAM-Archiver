@@ -6292,20 +6292,14 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-// WinMain Entry Point (Handles Explorer Right-Click Menu Commands & Main GUI)
-#[no_mangle]
-pub unsafe extern "C" fn WinMain(
+// The combined executable borrows the CRT's wide arguments directly.
+pub(crate) unsafe fn run_desktop(
     hInstance: *mut HINSTANCE__,
-    hPrev: *mut HINSTANCE__,
-    lpCmdLine: *mut i8,
     nCmdShow: i32,
+    argc: i32,
+    wargv: *mut *mut u16,
+    explicit_gui: bool,
 ) -> i32 {
-    {
-        let _ = hPrev;
-    };
-    {
-        let _ = lpCmdLine;
-    };
     g_hinst = hInstance;
     CoInitializeEx(ptr::null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
     let mut icc: tagINITCOMMONCONTROLSEX = tagINITCOMMONCONTROLSEX {
@@ -6315,11 +6309,8 @@ pub unsafe extern "C" fn WinMain(
     InitCommonControlsEx(&raw mut icc);
     gui_theme_init();
     gui_icons_load_app_icons(hInstance);
-    // Parse wide command-line arguments cleanly
-    let mut argc: i32 = 0;
-    let wargv: *mut *mut u16 = CommandLineToArgvW(GetCommandLineW(), &raw mut argc);
-    // Handle direct Explorer right-click menu actions without opening the full browser!
-    if argc >= 2 {
+    // An argument following "gui" is a path, never an Explorer action.
+    if argc >= 2 && !explicit_gui {
         let mut cmd: [i8; 128] = [0; 128];
         gui_w2a(
             *wargv.wrapping_add(1),
@@ -6423,7 +6414,6 @@ pub unsafe extern "C" fn WinMain(
                     (if ok { 64 } else { 48 }) as u32,
                 );
             }
-            LocalFree(wargv.cast::<c_void>());
             gui_theme_shutdown();
             CoUninitialize();
             return exit_code;
@@ -6474,7 +6464,6 @@ pub unsafe extern "C" fn WinMain(
                     }) as u32,
                 );
             }
-            LocalFree(wargv.cast::<c_void>());
             gui_theme_shutdown();
             CoUninitialize();
             return if ok { 0 } else { 1 };
@@ -6527,7 +6516,6 @@ pub unsafe extern "C" fn WinMain(
                     (if ok { 64 } else { 16 }) as u32,
                 );
             }
-            LocalFree(wargv.cast::<c_void>());
             gui_theme_shutdown();
             CoUninitialize();
             return if ok { 0 } else { 1 };
@@ -6572,7 +6560,6 @@ pub unsafe extern "C" fn WinMain(
                 }
             }
             free(paths.cast::<c_void>());
-            LocalFree(wargv.cast::<c_void>());
             kram_neural_shutdown();
             gui_theme_shutdown();
             CoUninitialize();
@@ -6630,7 +6617,6 @@ pub unsafe extern "C" fn WinMain(
                     i += 1;
                 }
             }
-            LocalFree(wargv.cast::<c_void>());
             kram_neural_shutdown();
             gui_theme_shutdown();
             CoUninitialize();
@@ -6645,7 +6631,6 @@ pub unsafe extern "C" fn WinMain(
             );
             let ok: bool = arc[0] != 0
                 && action_verify_archive(ptr::null_mut::<HWND__>(), &raw mut arc as *mut i8);
-            LocalFree(wargv.cast::<c_void>());
             kram_neural_shutdown();
             gui_theme_shutdown();
             CoUninitialize();
@@ -6660,7 +6645,6 @@ pub unsafe extern "C" fn WinMain(
             );
             let ok: bool = arc[0] != 0
                 && action_convert_archive(ptr::null_mut::<HWND__>(), &raw mut arc as *mut i8, true);
-            LocalFree(wargv.cast::<c_void>());
             kram_neural_shutdown();
             gui_theme_shutdown();
             CoUninitialize();
@@ -6708,15 +6692,13 @@ pub unsafe extern "C" fn WinMain(
     );
     // Initial location: argument archive/folder, or current directory
     let mut init_path: [i8; 4096] = [0; 4096];
-    if argc >= 2 {
+    let path_index = if explicit_gui { 2 } else { 1 };
+    if argc > path_index {
         gui_w2a(
-            *wargv.wrapping_add(1),
+            *wargv.add(path_index as usize),
             init_path.as_mut_ptr(),
             size_of::<[i8; 4096]>() as i32,
         );
-    }
-    if !wargv.is_null() {
-        LocalFree(wargv.cast::<c_void>());
     }
     let iattr: u32 = if init_path[0] != 0 {
         GetFileAttributesA(init_path.as_mut_ptr())

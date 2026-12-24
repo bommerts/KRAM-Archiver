@@ -1,6 +1,24 @@
 # Kram on Windows, December 24, 2026
 
-These results compare the original Windows x64 build of Kram 1.3.0 at commit b8953c7 with the locally optimized build of the same version. Both use Rust. The published packages are unchanged.
+The original Windows x64 build of Kram 1.3.0 at commit b8953c7 is the baseline. Both the portable and shared builds use Rust and keep that version. Published packages are unchanged.
+
+## Portable desktop and command line
+
+The default Windows build produces one `kram.exe` at 1,388,544 bytes. That is 53.1% smaller than the original two EXEs together (2,963,456 bytes) and 15.3% smaller than the original desktop EXE alone. The combined EXE is 4.8% larger than the old CLI alone. Neither Kram DLL is required. This comparison excludes optional Explorer and NVIDIA components.
+
+For the portable test, `git archive 125c56f src vendor` supplied 410 files (8,479,012 bytes on this machine). The original installed binaries matched the baseline SHA-256 hashes. The comparison used Balanced KRM with 16 paired runs. Both versions restored each other's archives with matching file names and SHA-256 hashes.
+
+| Measure | Original | Portable | Change |
+| --- | ---: | ---: | ---: |
+| Compression time | 261.13 ms | 172.84 ms | 51.1% more throughput |
+| Peak RAM while compressing | 169.88 MiB | 80.98 MiB | 52.3% less |
+| Archive size | 1,391,768 bytes | 1,462,808 bytes | 5.1% larger |
+| Verification time | 46.54 ms | 51.39 ms | 10.4% longer |
+| Extraction time | 189.00 ms | 124.66 ms | 34.0% shorter |
+
+Verification and extraction peaked near 20 MiB each, up from about 15 MiB. These increases and the slower verification kept this run from passing the optional strict check. In ten desktop runs the ZIP list opened in 52.50 ms versus 45.21 ms originally, and sorting took 6.73 ms versus 14.61 ms per click.
+
+The remaining sections describe the shared-engine build at 125c56f. Its measurements cover a wider range of workloads.
 
 ## Balanced KRM on 556 mixed files
 
@@ -35,13 +53,9 @@ On Kram source and codec files, throughput rose 59.1% and peak RAM fell 54.8%. T
 | KramEngine.dll | 0 | 913,408 | New shared library |
 | Total | 2,999,808 | 1,490,432 | 50.3% |
 
-These timings and the 50.3% size reduction are for the default shared-engine build. Keep KramEngine.dll beside both programs in that build. The total includes one copy of the shared codecs and the Explorer extension. The unchanged optional NVIDIA runtime and model are excluded from both builds.
+These timings and the 50.3% size reduction are for the shared-engine build (`.\build.ps1 -Shared`). Keep KramEngine.dll beside both programs in that build. The total includes one copy of the shared codecs and the Explorer extension. The unchanged optional NVIDIA runtime and model are excluded from both builds.
 
 If you only use one program, the desktop app plus its engine takes 1,410,048 bytes (14.0% smaller), and the CLI plus its engine takes 957,440 bytes (27.7% smaller).
-
-## Standalone alternative
-
-With `.\build.ps1 -Standalone`, the desktop app runs from one 1,370,112-byte EXE (16.4% smaller than the original). The optional standalone CLI is 1,128,960 bytes (14.8% smaller). Keeping both programs and the Explorer extension takes 2,535,424 bytes (15.5% smaller), since each EXE contains its own codecs.
 
 ## Desktop
 
