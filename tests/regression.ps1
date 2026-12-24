@@ -21,6 +21,32 @@ function Assert-SameFile($First, $Second) {
     }
 }
 
+function Assert-RejectedBlocks($Archive, $Destination) {
+    $null = Invoke-KramTest @('verify', $Archive) 1
+    # A failed decoder must release workers waiting for their turn to write.
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+    foreach ($item in 'unpack', $Archive, $Destination) { $start.ArgumentList.Add($item) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(30000)) {
+            $process.Kill()
+            [void]$process.WaitForExit(5000)
+            throw "Timed out restoring damaged archive $Archive"
+        }
+        if ($process.ExitCode -ne 1) {
+            throw "Unexpected exit $($process.ExitCode) restoring $Archive. $($output.Result) $($errors.Result)"
+        }
+    } finally { $process.Dispose() }
+    if (Get-ChildItem -LiteralPath $Destination -File -Force -ErrorAction SilentlyContinue) {
+        throw "Damaged archive left output behind in $Destination"
+    }
+}
+
 New-Item -ItemType Directory -Path $root | Out-Null
 try {
     New-Item -ItemType Directory -Path "$src/sub" | Out-Null
@@ -499,12 +525,93 @@ try {
                 $file.Position--
                 $file.WriteByte($old -bxor 128)
             } finally { $file.Dispose() }
-            $null = Invoke-KramTest @('verify', $archive) 1
-            $null = Invoke-KramTest @('unpack', $archive, "$root/blocks-bad-$delta") 1
-            if (Test-Path -LiteralPath "$root/blocks-bad-$delta/blocks.bin") {
-                throw 'A damaged block was published'
-            }
+            Assert-RejectedBlocks $archive "$root/blocks-bad-$delta"
         }
+
+        # Alternate stored data and compressed frames, with a short final
+        # range. Exercise the direct writer and the parallel restore path.
+        $file = [IO.File]::Open($direct, [IO.FileMode]::Open)
+        try {
+            $file.SetLength(72MB + 37)
+            $random.NextBytes($block)
+            $file.Write($block)
+            $file.Write([byte[]]::new(8MB))
+        } finally { $file.Dispose() }
+        $archive = "$root/mixed-blocks.krm"
+        Invoke-KramTest @('pack', $direct, $archive, '--mode', 'balanced')
+        $layout = Invoke-KramTest @('info', $archive)
+        if ($layout -notmatch 'RawBinary\s+Store' -or $layout -notmatch 'RawBinary\s+Zstd') {
+            throw 'Expected both stored and compressed frames'
+        }
+        Invoke-KramTest @('unpack', $archive, "$root/mixed-blocks")
+        Assert-SameFile $direct "$root/mixed-blocks/blocks.bin"
+        $null = Invoke-KramTest @('unpack', $archive, "$root/mixed-blocks") 1
+        Assert-SameFile $direct "$root/mixed-blocks/blocks.bin"
+        $file = [IO.File]::Open($archive, [IO.FileMode]::Open)
+        try {
+            $file.Position = 1MB
+            $old = $file.ReadByte()
+            $file.Position--
+            $file.WriteByte($old -bxor 1)
+        } finally { $file.Dispose() }
+        Assert-RejectedBlocks $archive "$root/mixed-damaged"
+
+        # Repair the stored range, then damage the magic of the next frame.
+        # This fails during decoding, before the final file digest check.
+        $file = [IO.File]::Open($archive, [IO.FileMode]::Open)
+        try {
+            $file.Position = 1MB
+            $file.WriteByte($old)
+            $file.Position = 0
+            $header = [byte[]]::new(11)
+            if ($file.Read($header, 0, 11) -ne 11) { throw 'Missing archive header' }
+            $file.Position = 11 + [BitConverter]::ToUInt32($header, 7) + 8MB
+            if ($file.ReadByte() -ne 0x28) { throw 'Expected a Zstd frame after the stored block' }
+            $file.Position--
+            $file.WriteByte(0)
+        } finally { $file.Dispose() }
+        Assert-RejectedBlocks $archive "$root/mixed-bad-frame"
+
+        # Nine identical blocks fit a direct batch on a large host. The
+        # Balanced encoder must still share repeats across block boundaries.
+        $file = [IO.File]::Create($direct)
+        try {
+            foreach ($i in 1..9) { $file.Write($block) }
+        } finally { $file.Dispose() }
+        $archive = "$root/shared-blocks.krm"
+        Invoke-KramTest @('pack', $direct, $archive, '--mode', 'balanced')
+        $layout = Invoke-KramTest @('info', $archive)
+        # Four workers need 96 MiB from the one-eighth memory budget.
+        # Allow for memory use changing between packing and this check.
+        $available = if ($IsWindows) {
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem
+            [math]::Min($os.FreePhysicalMemory, $os.FreeVirtualMemory) * 1KB
+        } else {
+            [long]((Select-String '^MemFree:\s+(\d+)' /proc/meminfo).Matches.Groups[1].Value) * 1KB
+        }
+        if ([Environment]::ProcessorCount -ge 4 -and $available -ge 1GB -and
+            ($layout -notmatch 'dedup saved [1-9]' -or (Get-Item -LiteralPath $archive).Length -ge 36MB)) {
+            throw "Expected repeated blocks to share storage. $layout"
+        }
+        Invoke-KramTest @('unpack', $archive, "$root/shared-blocks")
+        Assert-SameFile $direct "$root/shared-blocks/blocks.bin"
+
+        # Keep the sampled prefixes intact. The rest of every range must
+        # still be compared, including the last byte and a partial tail.
+        $file = [IO.File]::Open($direct, [IO.FileMode]::Open)
+        try {
+            $file.Position = 16MB - 1
+            $file.WriteByte($block[-1] -bxor 1)
+            $file.Position = 32MB + 4095
+            $file.WriteByte($block[4095] -bxor 1)
+            $file.Position = $file.Length
+            $file.Write($block, 0, 129)
+            $file.WriteByte($block[129] -bxor 1)
+        } finally { $file.Dispose() }
+        $archive = "$root/edited-blocks.krm"
+        Invoke-KramTest @('pack', $direct, $archive, '--mode', 'balanced')
+        Invoke-KramTest @('unpack', $archive, "$root/edited-blocks")
+        Assert-SameFile $direct "$root/edited-blocks/blocks.bin"
 
         # End a full set of 16 blocks with a short, separate final read.
         $file = [IO.File]::Open("$root/tail.bin", [IO.FileMode]::CreateNew)

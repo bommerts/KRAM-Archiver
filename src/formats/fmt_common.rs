@@ -1172,12 +1172,14 @@ pub(crate) unsafe fn kram_arc_listing_free(lst: *mut KramArcListing) {
     if lst.is_null() {
         return;
     }
-    {
+    if (*lst).paths.is_null() {
         let mut i: usize = 0;
         while i < (*lst).n_entries {
             free((*(*lst).entries.wrapping_add(i)).path as *mut c_void);
             i += 1usize;
         }
+    } else {
+        free((*lst).paths.cast());
     }
     free((*lst).entries as *mut c_void);
     free((*lst).buckets as *mut c_void);

@@ -780,39 +780,30 @@ unsafe fn temporary_name(path: *mut i8, temp: &mut [i8; 4096]) -> bool {
     n > 0 && (n as usize) < temp.len()
 }
 
-// Small decoded entries are already contiguous and verified. Write once,
-// then rename the open sibling without a second open by name. The regular
-// streaming path handles directories without delete access on creation.
+// Small entries can be checked in memory before opening a destination.
+// Oversized entries still use the streaming writer.
+pub(crate) const BUFFERED_ENTRY_LIMIT: u64 = 64 << 10;
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
+    kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
+}
+
+// Create exclusively. Until the entire verified buffer is written, closing
+// the handle (including on process exit) discards the file. Fall back to
+// the temporary sibling writer if the filesystem cannot clear that flag.
 #[cfg(windows)]
 pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
-    #[repr(C)]
-    struct RenameInfo {
-        replace: u32,
-        reserved: u32,
-        root: *mut c_void,
-        length: u32,
-        name: [u16; 4096],
-    }
-    const FILE_RENAME_INFO: i32 = 3;
+    const FILE_DISPOSITION_INFO_EX: i32 = 21;
+    const FILE_DISPOSITION_ON_CLOSE: u32 = 8;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const WRITE_DELETE: u32 = 0x4001_0000;
     const CREATE_NEW: u32 = 1;
-    let mut dest: RenameInfo = core::mem::zeroed();
-    if !prepare_path(path, &mut dest.name) {
-        return false;
+    if bytes.len() > 2 << 20 {
+        return kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len());
     }
-    if GetFileAttributesW(dest.name.as_mut_ptr()) != u32::MAX {
-        fprintf!(
-            error_stream(),
-            cstr!("Destination already exists, choose another path: %s\n"),
-            path
-        );
-        return false;
-    }
-    let mut temp = [0; 4096];
-    let mut wide = [0; 4096];
-    if !temporary_name(path, &mut temp)
-        || !kram_wpath(temp.as_mut_ptr(), wide.as_mut_ptr(), wide.len())
-    {
+    let mut wide = [0; KRAM_PATH_CAP as usize];
+    if !prepare_path(path, &mut wide) {
         return false;
     }
     let file = CreateFileW(
@@ -821,42 +812,43 @@ pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
         0,
         ptr::null_mut(),
         CREATE_NEW,
-        0,
+        DELETE_ON_CLOSE,
         ptr::null_mut(),
     );
-    if file == -1isize as *mut c_void {
-        return kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len());
-    }
-    let mut written = 0;
-    let ok = bytes.is_empty()
-        || (WriteFile(
-            file,
-            bytes.as_ptr().cast_mut().cast(),
-            bytes.len() as u32,
-            &mut written,
-            ptr::null_mut(),
-        ) != 0
-            && written as usize == bytes.len());
-    // FileRenameInfo with a null root requires an absolute target. Keep
-    // MoveFileExW for relative paths and unsupported file systems.
-    if ok && dest.name[1] == b':' as u16 && dest.name[2] == b'\\' as u16 {
-        dest.length = (2 * dest.name.iter().position(|&v| v == 0).unwrap()) as u32;
-        if SetFileInformationByHandle(
-            file,
-            FILE_RENAME_INFO,
-            (&raw mut dest).cast(),
-            size_of::<RenameInfo>() as u32,
-        ) != 0
-        {
-            return CloseHandle(file) != 0;
+    if file != -1isize as *mut c_void {
+        let mut written = 0;
+        let complete = bytes.is_empty()
+            || (WriteFile(
+                file,
+                bytes.as_ptr().cast_mut().cast(),
+                bytes.len() as u32,
+                &mut written,
+                ptr::null_mut(),
+            ) != 0
+                && written as usize == bytes.len());
+        let mut keep = FILE_DISPOSITION_ON_CLOSE;
+        let saved = complete
+            && SetFileInformationByHandle(
+                file,
+                FILE_DISPOSITION_INFO_EX,
+                (&raw mut keep).cast(),
+                size_of::<u32>() as u32,
+            ) != 0;
+        if CloseHandle(file) == 0 || !complete {
+            return false;
+        }
+        if saved {
+            // Some filesystems may not honor the on-close flag. Check the
+            // final length before reporting success, including empty files.
+            let mut attr: _WIN32_FILE_ATTRIBUTE_DATA = core::mem::zeroed();
+            if GetFileAttributesExW(wide.as_mut_ptr(), 0, (&raw mut attr).cast()) != 0 {
+                return attr.dwFileAttributes & (16 | 1024) == 0
+                    && attr.nFileSizeHigh == 0
+                    && attr.nFileSizeLow as usize == bytes.len();
+            }
         }
     }
-    let closed = CloseHandle(file) != 0;
-    if ok && closed && MoveFileExW(wide.as_mut_ptr(), dest.name.as_mut_ptr(), 8) != 0 {
-        return true;
-    }
-    DeleteFileW(wide.as_mut_ptr());
-    false
+    kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
 }
 
 #[cfg(windows)]

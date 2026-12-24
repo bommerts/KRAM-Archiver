@@ -61,24 +61,32 @@ unsafe fn backend_prog_credit(cb: *mut BackendProgCb, delta_bytes: u64) {
     }
 }
 
+// A full frame needs just over 8 MiB. Avoid rounding that up to 16 MiB
+// per worker, and let the caller store the original on allocation failure.
+unsafe fn reserve_frame(dst: &mut KramBuf, bytes: usize) -> bool {
+    let Some(need) = dst.len.checked_add(bytes) else {
+        return false;
+    };
+    if dst.cap < need {
+        let p = realloc(dst.data.cast(), need);
+        if p.is_null() {
+            return false;
+        }
+        dst.data = p.cast();
+        dst.cap = need;
+    }
+    true
+}
+
 unsafe fn zstd_compress_frame(
     cctx: *mut c_void,
     src: *mut u8,
     len: usize,
     dst: *mut KramBuf,
 ) -> bool {
-    let bound: usize = ZSTD_compressBound(len);
-    if bound == 0 || ZSTD_isError(bound) != 0 || bound > (u64::MAX - (*dst).len as u64) as usize {
+    let bound = ZSTD_compressBound(len);
+    if bound == 0 || ZSTD_isError(bound) != 0 || !reserve_frame(&mut *dst, bound) {
         return false;
-    }
-    // The bound is just over 8 MiB for a full block. Avoid rounding it up to 16 MiB per worker.
-    if (*dst).cap < (*dst).len + bound {
-        let p: *mut u8 = realloc((*dst).data as *mut c_void, (*dst).len + bound).cast::<u8>();
-        if p.is_null() {
-            return false;
-        }
-        (*dst).data = p;
-        (*dst).cap = (*dst).len + bound;
     }
     let res: usize = ZSTD_compress2(
         cctx,
@@ -336,6 +344,42 @@ pub(crate) unsafe fn zstd_compress_folder_block(
     true
 }
 
+// Fixed-width data such as UTF-16 can have many short, misleading matches.
+// Compare both searches on the same prefix and require a clear win before
+// using the smaller table. Skip the trial for ordinary text and binaries.
+unsafe fn prefer_short_matches(
+    cctx: *mut c_void,
+    src: *mut u8,
+    len: usize,
+    dst: *mut KramBuf,
+) -> bool {
+    const SAMPLE: usize = 256 << 10;
+    let strided = |at| {
+        let data = core::slice::from_raw_parts(src.add(at), 4096);
+        data.iter().zip(&data[2..]).filter(|(x, y)| x == y).count() >= 1536
+    };
+    if !strided(0) || !strided(len - 4096) {
+        return false;
+    }
+    let trial = |strategy, table, min_match| {
+        if ZSTD_isError(ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters)) != 0
+            || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 7)) != 0
+            || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_strategy, strategy)) != 0
+            || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 23)) != 0
+            || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_searchLog, 2)) != 0
+            || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_hashLog, table)) != 0
+            || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_minMatch, min_match)) != 0
+            || !zstd_compress_frame(cctx, src, SAMPLE, dst)
+        {
+            return None;
+        }
+        let size = (*dst).len;
+        (*dst).len = 0;
+        Some(size)
+    };
+    matches!((trial(ZSTD_lazy2, 0, 0), trial(ZSTD_fast, 16, 5)), (Some(a), Some(b)) if b * 100 < a * 98)
+}
+
 pub(crate) unsafe fn zstd_compress_block(
     context: *mut *mut c_void,
     src: *mut u8,
@@ -352,6 +396,20 @@ pub(crate) unsafe fn zstd_compress_block(
         *context = ZSTD_createCCtx();
     }
     let cctx: *mut c_void = *context;
+    if !cctx.is_null() && level == 7 && len >= 2 << 20 && prefer_short_matches(cctx, src, len, dst)
+    {
+        // Most such blocks fit in half the usual allocation. Retry with
+        // the full compression bound if the rest differs from the sample.
+        if !reserve_frame(&mut *dst, len / 2) {
+            return false;
+        }
+        let n = ZSTD_compress2(cctx, (*dst).data.cast(), (*dst).cap, src.cast(), len);
+        if ZSTD_isError(n) == 0 {
+            (*dst).len = n;
+            return true;
+        }
+        return zstd_compress_frame(cctx, src, len, dst);
+    }
     if cctx.is_null()
         || ZSTD_isError(ZSTD_CCtx_reset(cctx, ZSTD_reset_session_and_parameters)) != 0
         || ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level)) != 0
@@ -397,6 +455,28 @@ pub(crate) unsafe fn zstd_free_block_context(context: *mut c_void) {
     ZSTD_freeCCtx(context);
 }
 
+// Deep searches can spend most of their time exploring equivalent matches
+// on repetitive binary records. Only shorten the search if two separated
+// samples both shrink at least eightfold using the default fast encoder.
+unsafe fn repetitive_records(
+    cctx: *mut c_void,
+    src: *mut u8,
+    len: usize,
+    dst: *mut KramBuf,
+) -> bool {
+    const SAMPLE: usize = 128 << 10;
+    let start = (*dst).len;
+    for offset in [len / 4, len / 4 * 3] {
+        let ok = zstd_compress_frame(cctx, src.add(offset), SAMPLE, dst);
+        let size = (*dst).len - start;
+        (*dst).len = start;
+        if !ok || size > SAMPLE / 8 {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe fn zstd_compress_buf_prog(
     src: *mut u8,
     len: usize,
@@ -409,13 +489,14 @@ unsafe fn zstd_compress_buf_prog(
     if cctx.is_null() {
         return false;
     }
+    let wide = !cb.is_null() && (*cb).binary && len >= 2 << 20;
+    let repetitive = wide && ldm && level == 17 && repetitive_records(cctx, src, len, dst);
     ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
     if ldm && len >= 65536usize {
         ZSTD_CCtx_setParameter(cctx, ZSTD_c_enableLongDistanceMatching, 1);
         ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 27);
     }
     if !cb.is_null() && ldm && len >= 65536usize {
-        let wide: bool = (*cb).binary && len >= (2u32 * 1024u32 * 1024u32) as usize;
         let hash_log: i32 = if wide {
             20
         } else {
@@ -425,7 +506,21 @@ unsafe fn zstd_compress_buf_prog(
                 17
             }
         };
-        ZSTD_CCtx_setParameter(cctx, ZSTD_c_chainLog, if wide { 22 } else { hash_log + 1 });
+        let chain = if repetitive {
+            20
+        } else if wide {
+            22
+        } else {
+            hash_log + 1
+        };
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_chainLog, chain);
+        if repetitive {
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_strategy, ZSTD_btlazy2);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_minMatch, 4);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_searchLog, 1);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_targetLength, 32);
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_ldmMinMatch, 18);
+        }
         ZSTD_CCtx_setParameter(cctx, ZSTD_c_hashLog, hash_log);
         ZSTD_CCtx_setParameter(cctx, ZSTD_c_ldmHashLog, if wide { 18 } else { 15 });
         ZSTD_CCtx_setParameter(
@@ -592,6 +687,28 @@ unsafe fn compress_piece(i: usize, jobs: *mut LzmaJobs) {
         (*jobs).overlap
     };
     let mut opt = (*jobs).options;
+    let input = (*jobs).src.add(offset);
+    let part = (*jobs).parts.add(i);
+    // The low bytes of a floating point stream often have no usable
+    // matches. Emit standard uncompressed LZMA2 chunks for independent
+    // pieces that resist both the distribution check and a Zstd trial.
+    if (*jobs).overlap == 0 && opt.mf == LZMA_MF_HC4 && n >= 128 << 10 {
+        let bytes = core::slice::from_raw_parts(input, n);
+        let mut raw = alloc::vec::Vec::new();
+        if resists_compression(bytes)
+            && raw.try_reserve_exact(n + 3 * n.div_ceil(65536) + 1).is_ok()
+        {
+            for (index, chunk) in bytes.chunks(65536).enumerate() {
+                raw.push(if index == 0 { 1 } else { 2 });
+                raw.extend_from_slice(&((chunk.len() - 1) as u16).to_be_bytes());
+                raw.extend_from_slice(chunk);
+            }
+            raw.push(0);
+            *part = KramBuf::from_vec(raw);
+            kram_prog_span_add((*jobs).span, n as u64 * (*jobs).weight);
+            return;
+        }
+    }
     // First and last pieces rarely fill the nominal history. Trim the tree
     // to the available data, keeping liblzma's BT4 hash mask unchanged so
     // collisions, match decisions and the advertised XZ window stay identical.
@@ -618,7 +735,6 @@ unsafe fn compress_piece(i: usize, jobs: *mut LzmaJobs) {
             options: ptr::null_mut::<c_void>(),
         },
     ];
-    let part: *mut KramBuf = (*jobs).parts.wrapping_add(i);
     // Raw LZMA2 has no API for its exact bound. Retry a short output
     // buffer once, then let the other codecs compete if this part fails.
     let mut cap: usize = n + 1024usize;
@@ -631,7 +747,6 @@ unsafe fn compress_piece(i: usize, jobs: *mut LzmaJobs) {
             }
             // The bundled encoder can borrow a complete window, including
             // its history. Leave the last piece to the padded stream API.
-            let input = (*jobs).src.add(offset);
             let mut ret = LZMA_BUF_ERROR;
             #[cfg(windows)]
             if (*jobs).len - offset - n >= 8 {
@@ -1091,38 +1206,70 @@ const NUM_TRIALS: i32 = 4;
 // Give each worker the suffix of the history the decoder will have
 // at this offset. KiB-aligned cuts also preserve LZMA position contexts.
 unsafe fn setup_pieces(ctx: &CpuCompetition, jobs: &mut LzmaJobs) -> bool {
-    if ctx.len < 2 << 20 {
+    let high = ctx.mode == MODE_MAX;
+    let threshold = if high || ctx.sc == SCLASS_TEXT_PROSE {
+        2 << 20
+    } else {
+        512 << 10
+    };
+    if ctx.len < threshold {
         return false;
     }
-    let high = ctx.mode == MODE_MAX;
     let mut opt: lzma_options_lzma = core::mem::zeroed();
     if lzma_lzma_preset(&mut opt, if high { 9 } else { 6 }) != 0 {
         return false;
     }
-    opt.nice_len = if high { 96 } else { 64 };
-    opt.depth = if high { 64 } else { 28 };
+    opt.nice_len = if high { 96 } else { 32 };
+    opt.depth = if high { 64 } else { 12 };
     let (size_kib, history_kib) = match ctx.sc {
         SCLASS_TEXT_PROSE => {
-            opt.nice_len = if high { 128 } else { 72 };
-            opt.depth = if high { 80 } else { 40 };
             opt.pb = if aligned_records(ctx.raw) { 4 } else { 0 };
             if high {
+                opt.nice_len = 128;
+                opt.depth = 80;
                 (960, 1408)
             } else {
-                (672, 672)
+                opt.mf = LZMA_MF_BT3;
+                opt.depth = 20;
+                (288, 192)
             }
         }
         SCLASS_EXECUTABLE_CODE | SCLASS_EXECUTABLE_DATA => {
             if high {
                 (1024, 1024)
             } else {
-                (832, 512)
+                opt.mf = LZMA_MF_HC4;
+                opt.nice_len = 48;
+                opt.depth = 20;
+                if ctx.sc == SCLASS_EXECUTABLE_DATA {
+                    opt.lc = 1;
+                }
+                (320, 192)
             }
         }
         SCLASS_PIXEL_RESIDUALS | SCLASS_FLOAT_PLANES => {
             opt.lc = 0;
             opt.pb = 0;
-            (if high { 768 } else { 512 }, 0)
+            if high {
+                (768, 0)
+            } else if ctx.sc == SCLASS_FLOAT_PLANES {
+                opt.mf = LZMA_MF_HC4;
+                (256, 0)
+            } else {
+                opt.mode = LZMA_MODE_FAST;
+                opt.nice_len = 96;
+                opt.depth = 32;
+                (320, 192)
+            }
+        }
+        SCLASS_XML_MARKUP | SCLASS_COLUMN_NUMERIC | SCLASS_COLUMN_SMALL_IDS if !high => {
+            opt.mf = LZMA_MF_HC4;
+            opt.pb = 0;
+            if ctx.sc == SCLASS_COLUMN_NUMERIC {
+                (256, 0)
+            } else {
+                (384, 128)
+            }
         }
         SCLASS_AUDIO_RESIDUALS => (1024, 0),
         _ => return false,
@@ -1179,8 +1326,12 @@ unsafe extern "C" fn compress_candidate(index: usize, arg: *mut c_void) {
             };
             // On transformed streams LZMA does the deep search. Keep a
             // faster Zstd candidate to catch distant matches.
-            if (*ctx).fast_zstd && (*ctx).len >= (2u32 * 1024u32 * 1024u32) as usize {
-                level = if (*ctx).mode == MODE_MAX { 9 } else { 5 };
+            if (*ctx).fast_zstd {
+                if (*ctx).mode == MODE_MAX && (*ctx).len >= 2 << 20 {
+                    level = 9;
+                } else if (*ctx).mode == MODE_BALANCED && (*ctx).len >= 512 << 10 {
+                    level = 4;
+                }
             }
             // Balanced relies on Zstd alone for untransformed binary data.
             if cb.binary && level == 15 && (*ctx).len >= (2u32 * 1024u32 * 1024u32) as usize {
@@ -1406,8 +1557,8 @@ pub(crate) unsafe fn backend_compress_batch(
     span: *mut KramProgSpan,
     work_mib: u32,
 ) {
-    // Each stream class has at most one bucket. Neither array can move
-    // while workers hold pointers to its entries.
+    // A solid batch holds up to 16 buckets. Neither array can move while
+    // workers hold pointers to its entries.
     let mut trials: [CpuCompetition; 16] = core::mem::zeroed();
     let mut jobs: [LzmaJobs; 16] = core::mem::zeroed();
     let count = buckets.len();
@@ -1466,9 +1617,9 @@ pub(crate) unsafe fn backend_compress_batch(
     let (per_worker, ceiling) = if mode == MODE_MAX {
         (1280 << 10, 20)
     } else {
-        (1 << 20, 28)
+        (768 << 10, 30)
     };
-    let base = longest_split.clamp(8, 12) as u64;
+    let base = longest_split.clamp(8, if mode == MODE_BALANCED { 14 } else { 12 }) as u64;
     let searches = input_bytes.div_ceil(per_worker).clamp(base, ceiling);
     let budget = u64::from(work_mib) << 20;
     let workers = (budget.saturating_sub(retained) / peak).clamp(1, searches) as i32;
@@ -1489,8 +1640,23 @@ pub(crate) unsafe fn backend_compress_batch(
                     let offset = index * j.step;
                     // Warming a history is cheaper than encoding new bytes.
                     let mut cost = (j.len - offset).min(j.step) + offset.min(j.overlap) / 2;
-                    if (*ctx).sc == SCLASS_FLOAT_PLANES {
-                        cost = cost * 2 / 3;
+                    if mode == MODE_BALANCED && (*ctx).sc == SCLASS_PIXEL_RESIDUALS {
+                        // Even short residual runs need a lot of match probes.
+                        cost *= 2;
+                    } else if (*ctx).sc == SCLASS_FLOAT_PLANES {
+                        if mode == MODE_BALANCED && cost >= 128 << 10 {
+                            // Uniform low bytes tend to be stored directly.
+                            // Queue the other planes early so a slow match
+                            // search is never the last job to start.
+                            let sample = core::slice::from_raw_parts(j.src.add(offset), 16 << 10);
+                            cost = if even_distribution(sample) {
+                                cost / 8
+                            } else {
+                                cost * 5 / 4
+                            };
+                        } else {
+                            cost = cost * 2 / 3;
+                        }
                     }
                     if queued {
                         tasks.push(CpuTask {
@@ -1653,6 +1819,80 @@ pub(crate) unsafe fn backend_decompress_cpu(
             rans_decode(comp, len, out_raw, codec == CODEC_RANS_O1, limit)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn short_search_requires_two_repetitive_samples() {
+    let mut src = alloc::vec![0; 2 << 20];
+    let mut dst = KramBuf::EMPTY;
+    unsafe {
+        let ctx = ZSTD_createCCtx();
+        assert!(!ctx.is_null());
+        assert!(repetitive_records(
+            ctx,
+            src.as_mut_ptr(),
+            src.len(),
+            &mut dst
+        ));
+        let mut rng = 8137u32;
+        let last = src.len() * 3 / 4;
+        for b in &mut src[last..] {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            *b = rng as u8;
+        }
+        assert!(!repetitive_records(
+            ctx,
+            src.as_mut_ptr(),
+            src.len(),
+            &mut dst
+        ));
+        assert_eq!(dst.len, 0);
+        ZSTD_freeCCtx(ctx);
+        buf_free(&mut dst);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn literal_lzma2_pieces_mix_with_compressed_pieces() {
+    const WIDTH: usize = 256 << 10;
+    let mut data = alloc::vec![0u8; 2 * WIDTH + 73];
+    let mut seed = 7859u32;
+    for byte in &mut data[WIDTH..2 * WIDTH] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *byte = seed as u8;
+    }
+    let mut parts = [KramBuf::EMPTY; 3];
+    let mut jobs: LzmaJobs = unsafe { core::mem::zeroed() };
+    jobs.src = data.as_mut_ptr();
+    jobs.len = data.len();
+    jobs.step = WIDTH;
+    jobs.parts = parts.as_mut_ptr();
+    unsafe {
+        assert_eq!(lzma_lzma_preset(&mut jobs.options, 6), 0);
+        jobs.options.mf = LZMA_MF_HC4;
+        jobs.options.dict_size = WIDTH as u32;
+        for i in 0..3 {
+            compress_piece(i, &mut jobs);
+        }
+        assert_eq!(parts[1].len, WIDTH + 4 * 3 + 1);
+        assert_eq!(&parts[1].bytes()[..3], &[1, 255, 255]);
+        let mut packed = KramBuf::EMPTY;
+        let mut restored = KramBuf::EMPTY;
+        assert!(wrap_pieces(&mut jobs, 3, data.len(), &mut packed));
+        assert!(lzma2_decompress_buf(packed.data, packed.len, &mut restored));
+        assert_eq!(restored.bytes(), data);
+        for buf in &mut parts {
+            buf_free(buf);
+        }
+        buf_free(&mut restored);
+        buf_free(&mut packed);
     }
 }
 

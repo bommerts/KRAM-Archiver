@@ -606,6 +606,7 @@ unsafe fn zip_next(
     cursor: *mut usize,
     e: *mut ZipEntry,
     copy_name: bool,
+    paths: Option<&mut &mut [i8]>,
 ) -> bool {
     let mut pos: usize = *cursor;
     if pos > (*z).end || (*z).end - pos < 46usize {
@@ -648,7 +649,14 @@ unsafe fn zip_next(
         || *name.wrapping_add(nlen - 1usize) as i32 == b'\\' as i32;
     (*e).name = ptr::null_mut::<i8>();
     if copy_name {
-        (*e).name = malloc(nlen + 1usize).cast::<i8>();
+        (*e).name = if let Some(pool) = paths {
+            let Some(bytes) = pool.split_off_mut(..nlen + 1) else {
+                return false;
+            };
+            bytes.as_mut_ptr()
+        } else {
+            malloc(nlen + 1usize).cast::<i8>()
+        };
         if (*e).name.is_null() {
             return false;
         }
@@ -700,11 +708,22 @@ unsafe fn zip_open(
         if !zip_parse_cd(z) {
             break 'fail;
         }
+        let mut paths = None;
         if !list.is_null() && (*z).count != 0 {
             (*list).entries =
                 calloc((*z).count, size_of::<KramListEntry>()).cast::<KramListEntry>();
             if (*list).entries.is_null() {
                 break 'fail;
+            }
+            // Each record spends at least 46 bytes on its fixed fields.
+            // Use the remainder plus one terminator per name as a bound.
+            // Fall back to exact allocations for long comments and extras.
+            let space = (*z).end - (*z).start - 45 * (*z).count;
+            if space <= 128 * (*z).count {
+                (*list).paths = calloc(space, 1).cast();
+                if !(*list).paths.is_null() {
+                    paths = Some(core::slice::from_raw_parts_mut((*list).paths, space));
+                }
             }
         }
         let mut pos: usize = (*z).start;
@@ -717,12 +736,15 @@ unsafe fn zip_open(
                     &raw mut pos,
                     &raw mut e,
                     !list.is_null() || !r#match.is_null() && (*r#match).name.is_null(),
+                    paths.as_mut(),
                 ) {
                     break 'fail;
                 }
                 if !e.is_dir {
                     if e.uncomp_size > u64::MAX - (*z).total_raw {
-                        free(e.name.cast::<c_void>());
+                        if paths.is_none() {
+                            free(e.name.cast::<c_void>());
+                        }
                         break 'fail;
                     }
                     (*z).total_raw += e.uncomp_size;
@@ -739,12 +761,8 @@ unsafe fn zip_open(
                     (*item).packed_size = e.comp_size;
                     (*item).checksum = e.crc32;
                     (*item).is_dir = e.is_dir;
-                    snprintf!(
-                        &raw mut (*item).method as *mut i8,
-                        size_of::<[i8; 24]>(),
-                        cstr!("%s"),
-                        zip_method_name(e.method)
-                    );
+                    // The longest label is "Deflate". No formatting is needed.
+                    strcpy((*item).method.as_mut_ptr(), zip_method_name(e.method));
                 } else if !r#match.is_null()
                     && !e.name.is_null()
                     && !e.is_dir
@@ -950,7 +968,8 @@ unsafe extern "C" fn par_zip_unpack(i: usize, arg: *mut c_void) {
     let ctx: *mut ZipUnpackCtx = arg.cast::<ZipUnpackCtx>();
     let e: *mut ZipEntry = (&raw mut (*ctx).entries as *mut ZipEntry).wrapping_add(i);
     let mut dst: [i8; 4096] = [0; 4096];
-    *(&raw mut (*ctx).ok as *mut bool).wrapping_add(i) = false;
+    let ok = (&raw mut (*ctx).ok).cast::<bool>().add(i);
+    *ok = false;
     if !(*ctx).dir.is_null()
         && !kram_safe_out_path(
             (*ctx).dir,
@@ -962,13 +981,24 @@ unsafe extern "C" fn par_zip_unpack(i: usize, arg: *mut c_void) {
         return;
     }
     if (*e).is_dir {
-        *(&raw mut (*ctx).ok as *mut bool).wrapping_add(i) = (*ctx).dir.is_null()
+        *ok = (*ctx).dir.is_null()
             || kram_mkdirs_for_file(&raw mut dst as *mut i8) && kram_mkdir(&raw mut dst as *mut i8);
         return;
     }
     let mut pos: usize = 0;
     if !zip_payload((*ctx).reader, e, &raw mut pos) {
         return;
+    }
+    #[cfg(windows)]
+    if !(*ctx).dir.is_null() && (*e).uncomp_size <= BUFFERED_ENTRY_LIMIT {
+        let mut data = alloc::vec::Vec::new();
+        if data.try_reserve_exact((*e).uncomp_size as usize).is_ok() {
+            let mut buffer = KramBuf::from_vec(data);
+            *ok = zip_stream((*ctx).reader, e, pos, ptr::null_mut(), &mut buffer)
+                && write_verified(dst.as_mut_ptr(), buffer.bytes());
+            buf_free(&mut buffer);
+            return;
+        }
     }
     let mut file: KramOutput = unsafe { core::mem::zeroed() };
     if !(*ctx).dir.is_null() && !kram_output_open(&raw mut file, dst.as_mut_ptr()) {
@@ -980,8 +1010,7 @@ unsafe extern "C" fn par_zip_unpack(i: usize, arg: *mut c_void) {
         }
         return;
     }
-    *(&raw mut (*ctx).ok as *mut bool).wrapping_add(i) =
-        (*ctx).dir.is_null() || kram_output_finish(&raw mut file, 0usize, 0u64);
+    *ok = (*ctx).dir.is_null() || kram_output_finish(&raw mut file, 0usize, 0u64);
 }
 
 pub(crate) unsafe fn zip_arc_unpack(
@@ -1024,6 +1053,7 @@ pub(crate) unsafe fn zip_arc_unpack(
                     &raw mut pos,
                     (&raw mut ctx.entries as *mut ZipEntry).wrapping_add(n),
                     true,
+                    None,
                 ) {
                     {
                         let mut i: usize = 0;
@@ -1144,7 +1174,7 @@ pub(crate) unsafe fn zip_arc_info(archive_path: *mut i8) -> bool {
         let mut i: usize = 0;
         while i < z.count {
             let mut e: ZipEntry = unsafe { core::mem::zeroed() };
-            if !zip_next(&raw mut z, &raw mut pos, &raw mut e, true) {
+            if !zip_next(&raw mut z, &raw mut pos, &raw mut e, true, None) {
                 kram_input_close(&raw mut z.r#in);
                 return false;
             }

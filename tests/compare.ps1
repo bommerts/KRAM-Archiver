@@ -182,12 +182,24 @@ if ([IO.DriveInfo]::new($root).AvailableFreeSpace -lt 4 * $inputBytes + 128MB) {
     throw "Not enough space in $temp for the test"
 }
 $expected = @(Get-Listing $source)
-$sizes = foreach ($name in 'kram.exe', 'kramgui.exe', 'KramShellExt.dll') {
+$sizes = foreach ($name in 'kram.exe', 'kramgui.exe', 'KramShellExt.dll', 'KramEngine.dll') {
     $a = if ($name -eq 'kram.exe') { $exe.C } else { Join-Path (Split-Path $exe.C) $name }
     $b = if ($name -eq 'kram.exe') { $exe.Rust } else { Join-Path (Split-Path $exe.Rust) $name }
-    if ([IO.File]::Exists($a) -and [IO.File]::Exists($b)) {
-        [pscustomobject]@{ Name = $name; C = (Get-Item -LiteralPath $a).Length; Rust = (Get-Item -LiteralPath $b).Length }
+    $hasA = [IO.File]::Exists($a)
+    $hasB = [IO.File]::Exists($b)
+    # Include the shared engine once, even when only one build uses it.
+    if (($hasA -and $hasB) -or ($name -eq 'KramEngine.dll' -and ($hasA -or $hasB))) {
+        [pscustomobject]@{
+            Name = $name
+            C = if ($hasA) { (Get-Item -LiteralPath $a).Length } else { 0 }
+            Rust = if ($hasB) { (Get-Item -LiteralPath $b).Length } else { 0 }
+        }
     }
+}
+$total = [pscustomobject]@{
+    Name = 'Total'
+    C = ($sizes | Measure-Object C -Sum).Sum
+    Rust = ($sizes | Measure-Object Rust -Sum).Sum
 }
 $null = New-Item -Path $root -ItemType Directory
 try {
@@ -200,13 +212,15 @@ try {
         $measurements += Measure-Operation 'verify'
         $measurements += Measure-Operation 'unpack'
     }
-    $passed = !($sizes | Where-Object { $_.Rust -gt $_.C }) -and !($measurements | Where-Object {
+    $passed = $total.Rust -le $total.C -and !($sizes | Where-Object {
+        $_.Name -ne 'KramEngine.dll' -and $_.Rust -gt $_.C
+    }) -and !($measurements | Where-Object {
         $_.Speedup -lt 1 -or $_.WorkingSetRatio -gt 1 -or $_.CommitRatio -gt 1
     })
     $report = [pscustomobject]@{
         Source = $source; FileCount = $expected.Count; InputBytes = $inputBytes
         Format = $Format; Mode = $Mode; Runs = $Runs
-        Binaries = @($sizes); CPath = $exe.C; RustPath = $exe.Rust
+        Binaries = @($sizes); TotalBytes = $total; CPath = $exe.C; RustPath = $exe.Rust
         CrossRead = $true; IdenticalArchives = $identical
         Results = $measurements; Passed = $passed
     }
@@ -217,24 +231,25 @@ try {
         Write-Output "Both builds read each other's archives and matched all original hashes."
         $cBytes = (Get-Item -LiteralPath $archives.C).Length
         $rustBytes = (Get-Item -LiteralPath $archives.Rust).Length
-        Write-Output "C wrote $cBytes bytes and Rust wrote $rustBytes bytes. Identical archives = $identical"
-        $sizes | Format-Table Name, C, Rust, @{Name='Bytes saved'; Expression={ $_.C - $_.Rust }}
+        Write-Output "Baseline wrote $cBytes bytes and candidate wrote $rustBytes bytes. Identical archives = $identical"
+        @($sizes) + $total | Format-Table Name, @{Name='Baseline'; Expression={$_.C}},
+            @{Name='Candidate'; Expression={$_.Rust}}, @{Name='Bytes saved'; Expression={ $_.C - $_.Rust }}
         $measurements | ForEach-Object {
             [pscustomobject]@{
                 Operation = $_.Op
-                'C ms' = [math]::Round($_.C.MedianMs, 2)
-                'Rust ms' = [math]::Round($_.Rust.MedianMs, 2)
-                'C/Rust' = [math]::Round($_.Speedup, 3)
-                'C RAM MiB' = [math]::Round($_.C.MedianPeakWorkingSet / 1MB, 2)
-                'Rust RAM MiB' = [math]::Round($_.Rust.MedianPeakWorkingSet / 1MB, 2)
-                'C commit MiB' = [math]::Round($_.C.MedianPeakCommit / 1MB, 2)
-                'Rust commit MiB' = [math]::Round($_.Rust.MedianPeakCommit / 1MB, 2)
+                'Base ms' = [math]::Round($_.C.MedianMs, 2)
+                'New ms' = [math]::Round($_.Rust.MedianMs, 2)
+                'Speedup' = [math]::Round($_.Speedup, 3)
+                'Base RAM MiB' = [math]::Round($_.C.MedianPeakWorkingSet / 1MB, 2)
+                'New RAM MiB' = [math]::Round($_.Rust.MedianPeakWorkingSet / 1MB, 2)
+                'Base commit MiB' = [math]::Round($_.C.MedianPeakCommit / 1MB, 2)
+                'New commit MiB' = [math]::Round($_.Rust.MedianPeakCommit / 1MB, 2)
             }
         } | Format-Table -AutoSize
-        Write-Output 'Times and peak memory are medians. A time ratio above 1 means Rust finished faster.'
-        Write-Output "All measured medians and binary sizes at or below C = $passed"
+        Write-Output 'Times and peak memory are medians. A speedup above 1 means the candidate finished faster.'
+        Write-Output "All measured medians, program sizes and total bytes at or below baseline = $passed"
     }
-    if ($Strict -and !$passed) { throw 'At least one median time, median memory peak or binary size exceeded the C build.' }
+    if ($Strict -and !$passed) { throw 'At least one median time, median memory peak or binary size exceeded the baseline.' }
 } finally {
     $resolved = (Resolve-Path -LiteralPath $root).ProviderPath
     if ($root -eq $resolved -and (Split-Path $resolved -Leaf) -match '^kram-compare-[0-9a-f]{32}$') {

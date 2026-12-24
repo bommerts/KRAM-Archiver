@@ -3,6 +3,9 @@
 #![allow(dead_code, unused_imports, unused_assignments, unused_macros)]
 #![no_main]
 
+#[cfg(not(feature = "standalone"))]
+include!("client.rs");
+#[cfg(feature = "standalone")]
 include!("engine.rs");
 #[path = "gui/gui_internal.rs"]
 mod gui_internal;

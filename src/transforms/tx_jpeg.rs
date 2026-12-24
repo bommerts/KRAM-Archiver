@@ -13,6 +13,7 @@ const BAND: [usize; 64] = [
 
 struct Huffman<'a> {
     symbols: &'a [u8],
+    unique: bool,
     // Packed (code << 8) | length for writing and (symbol << 8) | length
     // for decoding a complete code in the next byte. Zero means unavailable.
     write: [u32; 256],
@@ -31,6 +32,7 @@ impl<'a> Huffman<'a> {
         let symbols = input.read(total)?;
         let mut table = Self {
             symbols,
+            unique: true,
             write: [0; 256],
             short: [0; 256],
             upper: [-1; 17],
@@ -49,6 +51,7 @@ impl<'a> Huffman<'a> {
             table.offset[len] = index as i32 - code as i32;
             while code < end {
                 let symbol = symbols[index];
+                table.unique &= table.write[symbol as usize] == 0;
                 table.write[symbol as usize] = (code << 8 | len) as u32;
                 if len <= 8 {
                     let first = code << (8 - len);
@@ -275,8 +278,7 @@ impl<'a> Scan<'a> {
         }
         while self.count <= 24 {
             let Some(&byte) = self.data.get(self.pos) else {
-                self.bits = (self.bits << 8) | 255;
-                self.count += 8;
+                self.marker = true;
                 break;
             };
             if byte == 255 {
@@ -352,9 +354,9 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn restart(&mut self) -> Option<u8> {
+    fn restart(&mut self, number: usize) -> Option<u8> {
         let marker = self.data.get(self.pos..self.pos + 2)?;
-        if self.count > 7 || marker[0] != 255 || marker[1] & 0xf8 != 0xd0 {
+        if self.count > 7 || marker != [255, 0xd0 + (number & 7) as u8] {
             return None;
         }
         let pad = self.pad();
@@ -439,16 +441,6 @@ impl<'a> Writer<'a> {
         self.output
             .extend_from_slice(&[0xff, 0xd0 + (number & 7) as u8]);
     }
-
-    fn check(&mut self, original: &[u8], at: &mut usize) -> Option<()> {
-        let end = *at + self.output.len();
-        if original.get(*at..end)? != self.output.as_slice() {
-            return None;
-        }
-        *at = end;
-        self.output.clear();
-        Some(())
-    }
 }
 
 struct Block {
@@ -487,7 +479,9 @@ impl Block {
             self.last = k;
             k += 1;
         }
-        Some(())
+        // A trailing ZRL would be lost when the writer emits the usual
+        // single end-of-block code. Leave such scans in their original form.
+        (k == self.last + 1).then_some(())
     }
 
     fn write(&self, writer: &mut Writer, dc: &Huffman, ac: &Huffman, diff: i32) -> Option<()> {
@@ -601,7 +595,11 @@ fn pack_band(input: &[u8], payload: &mut Vec<u8>, scratch: &mut [Vec<u8>; 2]) ->
 
 fn encode(data: &[u8]) -> Option<KramTxOut> {
     let hdr = Header::parse(data)?;
-    if hdr.blocks > 4_000_000 {
+    // For a one-to-one code table, canonical zero runs, the original pad
+    // bits and the expected restart sequence determine the exact encoding.
+    // Check those conditions during parsing to avoid encoding every block
+    // twice. The archive verifier still reconstructs and hashes every file.
+    if hdr.blocks > 4_000_000 || hdr.dc.iter().chain(&hdr.ac).flatten().any(|t| !t.unique) {
         return None;
     }
     let mut dc = Vec::new();
@@ -612,15 +610,11 @@ fn encode(data: &[u8]) -> Option<KramTxOut> {
     eob.resize(hdr.blocks, 0u8);
     let mut parts = [Tokens::default(), Tokens::default(), Tokens::default()];
     let mut pads = Vec::new();
-    let mut compare = Vec::with_capacity(4608);
-    let mut writer = Writer::new(&mut compare);
     let mut scan = Scan::new(data, hdr.start);
-    let mut checked = hdr.start;
     let mut previous = [0; 3];
     for unit in 0..hdr.units {
         if hdr.is_restart(unit) {
-            let pad = scan.restart()?;
-            writer.restart(pad, pads.len());
+            let pad = scan.restart(pads.len())?;
             pads.push(pad);
             previous.fill(0);
         }
@@ -636,26 +630,22 @@ fn encode(data: &[u8]) -> Option<KramTxOut> {
                 let diff = scan.value(len)?;
                 let mut block = Block::new();
                 block.read(&mut scan, ach)?;
-                block.write(&mut writer, dch, ach, diff)?;
                 previous[i] += diff;
                 dc[comp.index(hdr.columns, unit, sub)] = i16::try_from(previous[i]).ok()? as i64;
                 eob[comp.first + unit * n + sub] = block.last as u8;
                 parts[i].push(&block);
-                if writer.output.len() >= 4096 {
-                    writer.check(data, &mut checked)?;
-                }
             }
         }
     }
-    let pad = scan.pad();
-    pads.push(pad);
-    writer.align(pad);
-    writer.check(data, &mut checked)?;
-    let tail = data.get(checked..)?;
+    if scan.count > 7 {
+        return None;
+    }
+    pads.push(scan.pad());
+    let tail = data.get(scan.pos..)?;
     if !tail.is_empty() && (tail.len() < 2 || tail[0] != 255 || tail[1] == 0) {
         return None;
     }
-    let scan_size = checked - hdr.start;
+    let scan_size = scan.pos - hdr.start;
 
     let mut payload = Vec::with_capacity(scan_size);
     let mut scratch = [Vec::new(), Vec::new()];
@@ -902,6 +892,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ambiguous_codes_and_redundant_zero_runs_do_not_get_rewritten() {
+        let mut codes = [0; 18];
+        codes[0] = 2;
+        let duplicate = Huffman::read(&mut Decoder::new(&codes)).unwrap();
+        assert!(!duplicate.unique);
+        // One-bit codes 0 and 1 now mean ZRL and EOB, respectively.
+        codes[16] = 240;
+        let ac = Huffman::read(&mut Decoder::new(&codes)).unwrap();
+        assert!(ac.unique);
+        assert!(Block::new()
+            .read(&mut Scan::new(&[0b1000_0000], 0), &ac)
+            .is_some());
+        assert!(Block::new()
+            .read(&mut Scan::new(&[0b0100_0000], 0), &ac)
+            .is_none());
+        assert!(Block::new().read(&mut Scan::new(&[], 0), &ac).is_none());
+    }
+
+    #[test]
     fn refill_never_discards_partial_bytes() {
         for tail in [
             [18, 52, 86, 120],
@@ -915,12 +924,11 @@ mod tests {
                 scan.bits = 0x7fd5;
                 let mut reference = (scan.bits, scan.count, 0, false);
                 while reference.1 <= 24 {
-                    let b = tail.get(reference.2).copied().unwrap_or(255);
-                    if reference.2 == tail.len() {
-                        reference.0 = (reference.0 << 8) | 255;
-                        reference.1 += 8;
+                    let Some(&b) = tail.get(reference.2) else {
+                        reference.3 = true;
                         break;
-                    } else if b == 255 {
+                    };
+                    if b == 255 {
                         if tail.get(reference.2 + 1) != Some(&0) {
                             reference.3 = true;
                             break;
@@ -971,6 +979,8 @@ mod tests {
         let payload = &tx.streams[1].data;
         decode(&tx.meta, &tx.streams[0].data, payload, &mut result).unwrap();
         assert_eq!(result, data);
+        // Removing a scan byte must not let the decoder invent zero bits.
+        assert!(encode(&data[..data.len() - 3]).is_none());
         assert!(decode(
             &tx.meta,
             &tx.streams[0].data,

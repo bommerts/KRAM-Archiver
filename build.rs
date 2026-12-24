@@ -183,15 +183,28 @@ fn windows_codecs() {
     }
     parser.file("vendor/zstd/compress/zstd_opt.c");
     b.objects(parser.compile_intermediates());
-    for dir in ["common", "compress"] {
-        let files = sources(&format!("vendor/zstd/{dir}"));
-        b.files(files.into_iter().filter(|p| !p.ends_with("zstd_opt.c")));
+    // The generic match finders otherwise inline the full search loop for
+    // every strategy, dictionary type and minimum match length.
+    let mut matches = b.clone();
+    matches.define("ZSTD_NO_INLINE", None);
+    if let Some(cc) = &clang {
+        matches.compiler(cc).flag("/clang:-Os").flag("/arch:AVX2");
     }
+    for dir in ["common", "compress"] {
+        for path in sources(&format!("vendor/zstd/{dir}")) {
+            match path.file_name().and_then(|s| s.to_str()) {
+                Some("zstd_opt.c") => continue,
+                Some("zstd_fast.c" | "zstd_double_fast.c" | "zstd_lazy.c") => matches.file(path),
+                _ => b.file(path),
+            };
+        }
+    }
+    b.objects(matches.compile_intermediates());
     b.compile("zstd");
 
     let mut b = build();
-    if let Some(cc) = clang {
-        b.compiler(cc).flag("/clang:-O3");
+    if let Some(cc) = &clang {
+        b.compiler(cc).flag("/clang:-Os").flag("/arch:AVX2");
     }
     b.define("NDEBUG", None)
         .define("KRAM_LZMA_WINDOW", None)
@@ -216,7 +229,17 @@ fn windows_codecs() {
     ] {
         b.include(format!("vendor/lzma/liblzma/{dir}"));
     }
-    for dir in ["common", "lzma", "lz", "delta", "simple"] {
+    // Keep the match finder, range coder and optimal parser at full speed.
+    // The XZ container and filter setup run just once per stream.
+    let mut coding = b.clone();
+    if clang.is_some() {
+        coding.flag("/clang:-O3");
+    }
+    for dir in ["lzma", "lz"] {
+        coding.files(sources(&format!("vendor/lzma/liblzma/{dir}")));
+    }
+    b.objects(coding.compile_intermediates());
+    for dir in ["common", "delta", "simple"] {
         b.files(sources(&format!("vendor/lzma/liblzma/{dir}")));
     }
     for file in [
@@ -253,21 +276,79 @@ fn resource_compiler() -> Command {
     rc
 }
 
-fn resources(out: &Path) {
+// Copy selected PNG frames verbatim. Explorer commands only use small
+// icons. Keep the full 256px artwork for the app and file associations,
+// which Windows can also scale down to the intermediate 128px size.
+fn icon_resources(out: &Path, stem: &str) -> String {
+    let source = fs::read_to_string(format!("resources/{stem}.rc")).expect("read icon list");
+    let mut script = String::new();
+    for line in source.lines() {
+        if let Some((id, name)) = line.split_once(" ICON ") {
+            let path = name.trim_matches('"').replace("\\\\", "/");
+            let bytes = fs::read(Path::new("resources").join(&path)).expect("read icon");
+            assert_eq!(&bytes[..4], &[0, 0, 1, 0]);
+            let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+            let entries: Vec<_> = bytes[6..6 + 16 * count]
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .filter(|entry| match entry[0] {
+                    0 => stem != "kram_cli" && !path.starts_with("icons/cmd_"),
+                    128 => false,
+                    size => stem != "kram_cli" || size <= 48,
+                })
+                .collect();
+            assert!(!entries.is_empty());
+            let mut icon = bytes[..4].to_vec();
+            icon.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            icon.resize(6 + 16 * entries.len(), 0);
+            for (dest, entry) in entries.into_iter().enumerate() {
+                let at = 6 + dest * 16;
+                let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+                let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+                let new_offset = icon.len() as u32;
+                icon[at..at + 12].copy_from_slice(&entry[..12]);
+                icon[at + 12..at + 16].copy_from_slice(&new_offset.to_le_bytes());
+                icon.extend_from_slice(&bytes[offset..offset + size]);
+            }
+            let name = format!("{stem}_{id}.ico");
+            fs::write(out.join(&name), icon).expect("write icon resource");
+            script.push_str(&format!("{id} ICON \"{name}\""));
+        } else {
+            script.push_str(line);
+        }
+        script.push('\n');
+    }
+    script
+}
+
+fn resources(out: &Path, shell: bool) {
     let version = env!("CARGO_PKG_VERSION");
     let numbers = version.replace('.', ",");
+    let root = if shell {
+        Path::new("..")
+    } else {
+        Path::new(".")
+    };
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("resources").display()
+    );
     for file in ["resources/kram.manifest", "shell_pkg/AppxManifest.xml"] {
-        let xml = fs::read_to_string(file).expect("read Windows manifest");
+        let file = root.join(file);
+        let xml = fs::read_to_string(&file).expect("read Windows manifest");
         assert!(
             xml.contains(&format!("\"{version}.0\"")),
-            "{file} does not match Cargo.toml"
+            "{} does not match Cargo.toml",
+            file.display()
         );
-        println!("cargo:rerun-if-changed={file}");
+        println!("cargo:rerun-if-changed={}", file.display());
     }
 
     for (target, name, stem, description) in [
         ("bin=kram", "kram.exe", "kram_cli", "KRAM command line"),
         ("bin=kramgui", "kramgui.exe", "kram", "KRAM Archiver"),
+        ("cdylib", "KramEngine.dll", "engine", "KRAM archive engine"),
         (
             "cdylib",
             "KramShellExt.dll",
@@ -275,12 +356,15 @@ fn resources(out: &Path) {
             "KRAM Explorer extension",
         ),
     ] {
+        if shell != (stem == "shell") {
+            continue;
+        }
         let res = out.join(format!("{stem}.res"));
         let script = out.join(format!("{stem}_resources.rc"));
         let (kind, base) = if target == "cdylib" {
             ("VFT_DLL", "#include <windows.h>".to_string())
         } else {
-            ("VFT_APP", format!("#include \"{stem}.rc\""))
+            ("VFT_APP", icon_resources(out, stem))
         };
         fs::write(
             &script,
@@ -297,8 +381,10 @@ fn resources(out: &Path) {
         )
         .expect("write resource definitions");
         let status = resource_compiler()
-            .current_dir("resources")
-            .args(["/nologo", "/I.", "/fo"])
+            .current_dir(root.join("resources"))
+            .args(["/nologo", "/I.", "/I"])
+            .arg(out)
+            .arg("/fo")
             .arg(&res)
             .arg(&script)
             .status()
@@ -309,9 +395,6 @@ fn resources(out: &Path) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=vendor");
-    println!("cargo:rerun-if-changed=resources");
-    println!("cargo:rerun-if-changed=build.rs");
     let target = env::var("TARGET").unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let win = target == "x86_64-pc-windows-msvc";
@@ -319,31 +402,9 @@ fn main() {
         win || target == "x86_64-unknown-linux-gnu",
         "Kram requires Windows x64 MSVC or x86-64 Linux with glibc"
     );
-    kernels(&out);
-    blake3(win);
-    println!("cargo:rustc-link-search=native={}", out.display());
-    let mut hashes = vec!["blake3"];
-    if !win {
-        hashes.push("blake3_sse2");
-    }
-    hashes.extend(["blake3_sse41", "blake3_avx2", "blake3_avx512"]);
+    let shell = env!("CARGO_PKG_NAME") == "kram-shell";
     if win {
-        windows_codecs();
-        resources(&out);
-        // Let the OS pass the normal WinMain arguments through MSVC startup.
-        println!("cargo:rustc-link-arg-bin=kramgui=/SUBSYSTEM:WINDOWS");
-        println!("cargo:rustc-link-arg-bin=kramgui=/ENTRY:WinMainCRTStartup");
-        for lib in hashes.into_iter().chain(["zlib", "zstd", "lzma"]) {
-            println!("cargo:rustc-link-arg-bins={lib}.lib");
-        }
-        // Keep the CLI self-contained for quick startup and low resident memory.
-        // The desktop and Explorer already load the Universal CRT from Windows.
-        // All targets include VCRuntime and need no redistributable.
-        println!("cargo:rustc-link-arg-bin=kram=libucrt.lib");
-        for target in ["bin=kramgui=", "cdylib="] {
-            println!("cargo:rustc-link-arg-{target}/NODEFAULTLIB:libucrt.lib");
-            println!("cargo:rustc-link-arg-{target}ucrt.lib");
-        }
+        resources(&out, shell);
         for lib in [
             "libcmt",
             "libvcruntime",
@@ -358,17 +419,54 @@ fn main() {
         ] {
             println!("cargo:rustc-link-arg={lib}.lib");
         }
+        println!("cargo:rustc-link-arg=/OPT:REF,ICF");
+        println!("cargo:rustc-link-arg=/Brepro");
+        println!("cargo:rustc-link-arg-cdylib=/IGNORE:4104");
+        println!("cargo:rustc-link-arg-cdylib=/NODEFAULTLIB:libucrt.lib");
+        println!("cargo:rustc-link-arg-cdylib=ucrt.lib");
+    }
+    // Explorer stays independent. Loading a context menu never loads the codecs.
+    if shell {
+        println!("cargo:rerun-if-changed=../build.rs");
+        return;
+    }
+    println!("cargo:rerun-if-changed=vendor");
+    println!("cargo:rerun-if-changed=build.rs");
+    kernels(&out);
+    blake3(win);
+    println!("cargo:rustc-link-search=native={}", out.display());
+    let mut hashes = vec!["blake3"];
+    if !win {
+        hashes.push("blake3_sse2");
+    }
+    hashes.extend(["blake3_sse41", "blake3_avx2", "blake3_avx512"]);
+    if win {
+        windows_codecs();
+        // Let the OS pass the normal WinMain arguments through MSVC startup.
+        println!("cargo:rustc-link-arg-bin=kramgui=/SUBSYSTEM:WINDOWS");
+        println!("cargo:rustc-link-arg-bin=kramgui=/ENTRY:WinMainCRTStartup");
+        for lib in hashes.into_iter().chain(["zlib", "zstd", "lzma"]) {
+            println!("cargo:rustc-link-arg-cdylib={lib}.lib");
+            // The unit test binary and portable builds use the static engine.
+            println!("cargo:rustc-link-arg-bins={lib}.lib");
+        }
+        // All three modules use Windows' UCRT, including for shared buffers.
+        // Restrict implicit DLL imports to the program directory and System32.
+        println!("cargo:rustc-link-arg-bin=kramgui=/NODEFAULTLIB:libucrt.lib");
+        println!("cargo:rustc-link-arg-bin=kramgui=ucrt.lib");
+        if env::var_os("CARGO_FEATURE_STANDALONE").is_some() {
+            println!("cargo:rustc-link-arg-bin=kram=libucrt.lib");
+        } else {
+            println!("cargo:rustc-link-arg-bin=kram=/NODEFAULTLIB:libucrt.lib");
+            println!("cargo:rustc-link-arg-bin=kram=ucrt.lib");
+        }
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0xA00");
         for lib in [
             "comctl32", "comdlg32", "msimg32", "winhttp", "wintrust", "crypt32",
         ] {
             println!("cargo:rustc-link-arg-bin=kramgui={lib}.lib");
         }
         println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
-        println!("cargo:rustc-link-arg=/OPT:REF,ICF");
-        // rustc emits a public import library for cdylib exports. Explorer loads
-        // these COM entry points by name and never consumes the import library.
-        println!("cargo:rustc-link-arg-cdylib=/IGNORE:4104");
-        println!("cargo:rustc-link-arg=/Brepro");
     } else {
         for lib in hashes
             .into_iter()

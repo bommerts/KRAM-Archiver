@@ -68,33 +68,35 @@ Use 64-bit Windows 10 or 11, an AVX2-capable CPU, stable Rust for the x64 MSVC t
 pwsh -NoProfile -File .\build.ps1
 ```
 
-The CLI links its C runtime statically. The desktop app and Explorer library use the Universal C Runtime included with Windows. No separate Visual C++ redistributable is required.
+The Windows source build puts `kramgui.exe`, `kram.exe`, `KramEngine.dll` and `KramShellExt.dll` in the project root. Keep the engine DLL beside both programs. They share one copy of the codecs and use the Universal C Runtime included with Windows. Explorer can load the shell extension independently. No separate Visual C++ redistributable is required.
 
-If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and the Zstandard optimal parser. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
+For single-file programs without the shared engine, use `cargo build -p kram --release --locked --bins --features standalone`. These larger builds go to Cargo's build directory and leave the root copies alone.
+
+If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
 To produce `dist/KRAM-Setup-1.3.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
-The build puts the desktop app, CLI and Explorer library in the project root. The target directory is Cargo's build cache. The script does not register Explorer commands, install a package or change your default archive handler. The shell package assets are in shell_pkg.
+The target directory is Cargo's build cache. The script does not register Explorer commands, install a package or change your default archive handler. The shell package assets are in shell_pkg.
 
 ## Test the Windows build
 
-The comparison examples assume a second checkout containing the older C binaries and a sample corpus. You can substitute your own paths. The regular tests exercise all four formats, damaged input, Unicode names, duplicate files, parallel work, conversion and refusal to replace existing files. The optional large test writes a file over 4 GiB. Allow at least 12 GiB free. The GPU test checks for actual neural output and exact recovery, including the error shown without the model.
+The comparison examples assume a separate folder containing the baseline programs and a sample corpus. You can substitute your own paths. The regular tests exercise all four formats, damaged input, Unicode names, duplicate files, parallel work, conversion and refusal to replace existing files. The optional large test writes a file over 4 GiB. Allow at least 12 GiB free. The GPU test checks for actual neural output and exact recovery, including the error shown without the model.
 
 ```powershell
 cargo test --release --locked --bin kram
 pwsh -NoProfile -File .\tests\regression.ps1
 pwsh -NoProfile -File .\tests\regression.ps1 -Large -Neural
-.\tests\compare.ps1 -Baseline '..\Kram Archiver\kram.exe' -InputPath '..\Kram Archiver\bench\corpus' -Mode balanced -Runs 6
-.\tests\desktop.ps1 -Baseline '..\Kram Archiver\kramgui.exe'
+.\tests\compare.ps1 -Baseline '..\baseline\kram.exe' -InputPath '..\baseline\bench\corpus' -Mode balanced -Runs 6
+.\tests\desktop.ps1 -Baseline '..\baseline\kramgui.exe'
 ```
 
 The comparison uses a warm file cache, reverses the run order each time and includes process startup. It times both readers on the same archive. It checks the relative paths, lengths and SHA-256 hashes after cross-version extraction. Reported memory is for the CLI process on the host. It excludes GPU memory and the operating system's file cache.
 
-Use `-Mode fast`, `-Mode max` or `-Mode neural` to change compression. For neural tests use a text file and a local model. Use `-Format zip`, `-Format rar` or `-Format arj` to measure other formats. Add `-Strict` to fail the run if a median time, a median memory peak or a compared binary size exceeds the C build. `-AsObject` returns the raw samples as well as medians.
+Use `-Mode fast`, `-Mode max` or `-Mode neural` to change compression. For neural tests use a text file and a local model. Use `-Format zip`, `-Format rar` or `-Format arj` to measure other formats. The total counts the shared engine once. Add `-Strict` to fail the run if a median time, a median memory peak, a comparable binary size or the total size exceeds the baseline. `-AsObject` returns the raw samples as well as medians.
 
-The desktop test needs 64-bit PowerShell 7.4 or newer. It generates a temporary ZIP with 25,000 entries, opens each build in a hidden window, checks the list length and closes that window. It discards one warm-up per build and alternates the order for ten measured runs. If automatic updates are enabled, the test uses a short timeout to finish before an update check. Use `-Files 1000` if the list takes too long to load.
+The desktop test needs 64-bit PowerShell 7.4 or newer. It generates a temporary ZIP with 25,000 entries, opens each build in a hidden window, checks the list length and closes that window. It discards one warm-up per build and alternates the order for ten measured runs. Add `-Sort` to time four clicks on the Name column per run and verify that the preview changes with the order. If automatic updates are enabled, the test uses a short timeout to finish before an update check. Use `-Files 1000` if the list takes too long to load.
 
-## Windows performance in 1.3.0
+## Published Windows 1.3.0 performance
 
 We tested the Windows x64 binaries packaged in 1.3.0 against the [previous C implementation](https://github.com/bommerts/KRAM-Archiver/tree/7caebdf7e18adedf722164b373908095db761174). The tests ran on a Ryzen 9 9950X3D with 128 GiB of RAM and an RTX 5090. We built with Rust 1.99.1, MSVC and clang-cl.
 

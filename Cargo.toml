@@ -1,9 +1,21 @@
+[workspace]
+members = ["shell_pkg"]
+default-members = [".", "shell_pkg"]
+resolver = "2"
+
+[workspace.package]
+version = "1.3.0"
+
 [package]
 name = "kram"
-version = "1.3.0"
+version.workspace = true
 edition = "2021"
 autobins = false
 publish = false
+
+[features]
+# Keep a single-file Windows build available for portable use.
+standalone = []
 
 [[bin]]
 name = "kram"
@@ -18,8 +30,8 @@ test = false
 bench = false
 
 [lib]
-name = "KramShellExt"
-path = "src/explorer.rs"
+name = "KramEngine"
+path = "src/library.rs"
 crate-type = ["cdylib"]
 test = false
 bench = false

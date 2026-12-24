@@ -86,11 +86,32 @@ fn word(data: &[u8]) -> u64 {
     u64::from_le_bytes(data.first_chunk().copied().unwrap_or_default())
 }
 
-// MIX is odd, so the low five bits of the hash are zero exactly when
-// the first bytes of the two little-endian words agree in those bits.
-// Check sixteen starting positions together, preserving sample order.
-fn text_samples(bytes: &[u8], mut sample: impl FnMut(usize, usize)) {
+// Count just one span per hash slot. Equal spans always use the same bit.
+// A collision can only send us back to full byte comparisons. Once this
+// lower bound exceeds half the file, pool_share_blocks cannot compact it.
+pub(crate) fn minimum_unique(mut bytes: &[u8], seen: &[core::sync::atomic::AtomicU64]) -> usize {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut total = 0;
+    while !bytes.is_empty() {
+        let (span, tail) = bytes.split_at(cut_chunk(bytes));
+        let key = (word(span) ^ word(&span[span.len() / 2..]).rotate_left(23))
+            .wrapping_add(span.len() as u64)
+            .wrapping_mul(MIX)
+            >> 48;
+        let bit = 1 << (key & 63);
+        if seen[key as usize >> 6].fetch_or(bit, Relaxed) & bit == 0 {
+            total += span.len();
+        }
+        bytes = tail;
+    }
+    total
+}
+
+// Check sixteen starts together. Balanced samples contrasting bytes
+// to avoid over-sampling spaces, runs of padding and repeated digits.
+fn text_samples(bytes: &[u8], balanced: bool, mut sample: impl FnMut(usize, usize)) {
     use core::arch::x86_64::*;
+    let target = if balanced { 31 } else { 0 };
     let mut emit = |i: usize| {
         let h = (word(&bytes[i..]) ^ word(&bytes[i + 8..])).wrapping_mul(MIX);
         sample(i, (h >> 46) as usize);
@@ -104,7 +125,7 @@ fn text_samples(bytes: &[u8], mut sample: impl FnMut(usize, usize)) {
             let a = _mm_loadu_si128(p.cast());
             let b = _mm_loadu_si128(p.add(8).cast());
             let bits = _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(31));
-            _mm_movemask_epi8(_mm_cmpeq_epi8(bits, _mm_setzero_si128())) as u32
+            _mm_movemask_epi8(_mm_cmpeq_epi8(bits, _mm_set1_epi8(target as i8))) as u32
         };
         while mask != 0 {
             emit(i + mask.trailing_zeros() as usize);
@@ -113,7 +134,7 @@ fn text_samples(bytes: &[u8], mut sample: impl FnMut(usize, usize)) {
         i += 16;
     }
     for pos in i..end {
-        if (bytes[pos] ^ bytes[pos + 8]) & 31 == 0 {
+        if (bytes[pos] ^ bytes[pos + 8]) & 31 == target {
             emit(pos);
         }
     }
@@ -344,6 +365,38 @@ fn has_repeated_chunks(data: &[u8]) -> bool {
     false
 }
 
+// Scan each transform on its own worker while the bytes are still hot.
+// Only insertion needs to wait for earlier files to establish chunk IDs.
+pub(crate) fn scan_transform(tx: &mut KramTxOut, multi_file: bool, original: bool) {
+    let raw = original && tx.kind == TX_RAW && tx.streams.len() == 1;
+    for stream in &mut tx.streams {
+        let data = &stream.data;
+        if data.len() <= 65536 {
+            continue;
+        }
+        let split = should_cut(stream.sclass)
+            && (multi_file || (data.len() >= 8 << 20 && has_repeated_chunks(data)));
+        if !split && raw {
+            continue;
+        }
+        let mut remaining = data.as_slice();
+        while !remaining.is_empty() {
+            let len = if split {
+                cut_chunk(remaining)
+            } else {
+                remaining.len()
+            };
+            let mut digest = [0; 32];
+            unsafe { kram_blake3(remaining.as_ptr().cast_mut(), len, digest.as_mut_ptr()) };
+            stream.chunks.push((len, digest));
+            remaining = &remaining[len..];
+        }
+    }
+    for child in &mut tx.children {
+        scan_transform(child, multi_file, false);
+    }
+}
+
 impl ChunkPool {
     pub(crate) fn new(file_count: usize) -> Self {
         Self {
@@ -449,20 +502,19 @@ impl ChunkPool {
         let sc = stream.sclass;
         let len = stream.data.len();
         let mut chunk_ids = Vec::new();
-        if len > 65536
-            && should_cut(sc)
-            && (self.multi_file || (len >= 8 << 20 && has_repeated_chunks(&stream.data)))
-        {
-            chunk_ids.reserve_exact(len / 8192 + 4);
+        if stream.chunks.len() > 1 {
+            chunk_ids.reserve_exact(stream.chunks.len());
             let mut remaining = stream.data.as_slice();
-            while !remaining.is_empty() {
-                let (chunk, tail) = remaining.split_at(cut_chunk(remaining));
-                chunk_ids.push(self.intern(sc, Cow::Borrowed(chunk), None));
+            for (n, digest) in stream.chunks {
+                let (chunk, tail) = remaining.split_at(n);
+                chunk_ids.push(self.intern(sc, Cow::Borrowed(chunk), Some(&digest)));
                 remaining = tail;
             }
+            debug_assert!(remaining.is_empty());
         } else if len != 0 {
             // Whole raw files were already hashed by the read workers.
-            chunk_ids = alloc::vec![self.intern(sc, Cow::Owned(stream.data), file_hash)];
+            let hash = stream.chunks.first().map(|(_, hash)| hash).or(file_hash);
+            chunk_ids = alloc::vec![self.intern(sc, Cow::Owned(stream.data), hash)];
         }
         KramStreamRecipe {
             sclass: sc,
@@ -474,11 +526,18 @@ impl ChunkPool {
     // Sample 32-byte strings and group chunks with the earlier text that
     // helps them compress. Return the dictionary size in bytes, or zero to
     // keep the full history. Rearranging chunks never changes their IDs.
-    pub(crate) fn text_window(&mut self) -> u32 {
-        const LOCAL: usize = 2560 << 10;
+    pub(crate) fn text_window(&mut self, mode: i32) -> u32 {
+        // Keep related chunks within the span of the selected match finder.
+        // Larger groups can separate a repeated passage from its source by
+        // more than the entire dictionary in Balanced mode.
+        let (local, shift) = if mode == MODE_BALANCED {
+            (512 << 10, 17)
+        } else {
+            (2560 << 10, 19)
+        };
         const EXTENDED: usize = 4 << 20;
         let text = &mut self.streams[SCLASS_TEXT_PROSE as usize];
-        if !(2 * LOCAL..=u32::MAX as usize).contains(&text.len()) {
+        if !(5 << 20..=u32::MAX as usize).contains(&text.len()) {
             return 0;
         }
         if !self.multi_file || self.dedup_saved >= text.len() as u64 {
@@ -503,13 +562,13 @@ impl ChunkPool {
             }
             let start = c.offset_in_bucket as usize;
             let bytes = &text[start..][..c.len as usize];
-            let mut group = 2 * (start >> 19);
+            let mut group = 2 * (start >> shift);
             let (mut hits, mut positions) = (0usize, 0u64);
-            text_samples(bytes, |pos, slot| {
+            text_samples(bytes, mode == MODE_BALANCED, |pos, slot| {
                 let j = start + pos;
                 let prev = core::mem::replace(&mut seen[slot], j as u32) as usize;
                 if prev != 0
-                    && prev + LOCAL < start
+                    && prev + local < start
                     && text[prev..prev + 32] == bytes[pos..pos + 32]
                 {
                     hits += 1;
@@ -520,7 +579,7 @@ impl ChunkPool {
                 }
             });
             if hits >= 2 && hits * 32 * 20 > bytes.len() {
-                group = 2 * ((positions / hits as u64) >> 19) as usize + 1;
+                group = 2 * ((positions / hits as u64) >> shift) as usize + 1;
                 moved += bytes.len();
             }
             order.push(((group as u64) << 32) | id as u64);
@@ -554,7 +613,7 @@ impl ChunkPool {
             sorted.extend_from_slice(&text[start..][..c.len as usize]);
         }
         *text = sorted;
-        LOCAL as u32
+        local as u32
     }
 
     // Only nonempty streams become buckets. Move their allocations to
@@ -567,17 +626,55 @@ impl ChunkPool {
     ) -> usize {
         let mut map = [0u16; SCLASS_COUNT as usize];
         let mut count = 0;
-        for (sc, bytes) in self.streams.into_iter().enumerate() {
+        // Give large streams two independent decoders if there is room in
+        // the solid archive. Never cut a chunk or change its manifest ID.
+        let mut splits = [usize::MAX; SCLASS_COUNT as usize];
+        if man.mode == MODE_BALANCED {
+            let mut spare = raw.len() - self.streams.iter().filter(|s| !s.is_empty()).count();
+            for class in [SCLASS_TEXT_PROSE, SCLASS_FLOAT_PLANES] {
+                let sc = class as usize;
+                let size = self.streams[sc].len();
+                let min = if class == SCLASS_TEXT_PROSE {
+                    3 << 20
+                } else {
+                    2 << 20
+                };
+                if spare == 0 || size < 2 * min {
+                    continue;
+                }
+                if let Some(at) = self
+                    .chunks
+                    .iter()
+                    .filter(|c| c.bucket_id as usize == sc)
+                    .map(|c| c.offset_in_bucket as usize)
+                    .filter(|&at| at >= min && size - at >= min)
+                    .min_by_key(|&at| at.abs_diff(size / 2))
+                {
+                    splits[sc] = at;
+                    spare -= 1;
+                }
+            }
+        }
+        for (sc, mut bytes) in self.streams.into_iter().enumerate() {
             if !bytes.is_empty() {
                 map[sc] = count as u16;
+                if splits[sc] != usize::MAX {
+                    classes[count + 1] = sc as i32;
+                    raw[count + 1] = KramBuf::from_vec(bytes.split_off(splits[sc]));
+                }
                 classes[count] = sc as i32;
                 raw[count] = KramBuf::from_vec(bytes);
-                count += 1;
+                count += 1 + usize::from(splits[sc] != usize::MAX);
             }
         }
         man.chunks = self.chunks;
         for c in &mut man.chunks {
-            c.bucket_id = map[c.bucket_id as usize];
+            let sc = c.bucket_id as usize;
+            c.bucket_id = map[sc];
+            if c.offset_in_bucket >= splits[sc] as u64 {
+                c.offset_in_bucket -= splits[sc] as u64;
+                c.bucket_id += 1;
+            }
         }
         man.total_dedup_saved = self.dedup_saved;
         count
@@ -593,6 +690,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repeated_blocks_cannot_pass_the_unique_byte_threshold() {
+        let seen = [const { core::sync::atomic::AtomicU64::new(0) }; 1024];
+        let bytes = (0..=u16::MAX)
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let n = minimum_unique(&bytes, &seen);
+        assert!(n > 0 && n <= bytes.len());
+        assert_eq!(minimum_unique(&bytes, &seen), 0);
+        assert_eq!(minimum_unique(&[], &seen), 0);
+    }
+
+    #[test]
+    fn split_streams_keep_chunk_ids_and_boundaries() {
+        let mut pool = ChunkPool::new(4);
+        for (i, class) in [
+            SCLASS_TEXT_PROSE,
+            SCLASS_SOURCE_CODE,
+            SCLASS_FLOAT_PLANES,
+            SCLASS_FLOAT_PLANES,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes = alloc::vec![i as u8; 3 << 20];
+            assert_eq!(pool.intern(class, Cow::Owned(bytes), None), i as u32);
+        }
+        let mut man = KramManifest::new(MODE_BALANCED, 12 << 20);
+        let mut raw = [KramBuf::EMPTY; 16];
+        let mut classes = [0; 16];
+        assert_eq!(pool.finish(&mut man, &mut classes, &mut raw), 4);
+        assert_eq!(man.chunks.len(), 4);
+        for (i, chunk) in man.chunks.iter().enumerate() {
+            let id = usize::from(chunk.bucket_id);
+            assert_eq!(chunk.offset_in_bucket, 0);
+            assert_eq!(raw[id].len as u64, chunk.len);
+            assert!(unsafe { raw[id].bytes() }.iter().all(|&b| b == i as u8));
+            unsafe { buf_free(&mut raw[id]) };
+        }
+    }
+
+    #[test]
     fn parallel_byte_checks_preserve_text_samples_and_order() {
         let mut data = [0u8; 257];
         for (i, byte) in data.iter_mut().enumerate() {
@@ -604,17 +742,21 @@ mod tests {
         }
         for len in 0..=data.len() {
             let bytes = &data[..len];
-            let mut actual = Vec::new();
-            text_samples(bytes, |i, slot| actual.push((i, slot)));
-            let expected: Vec<_> = bytes
-                .windows(32)
-                .enumerate()
-                .filter_map(|(i, window)| {
-                    let h = (word(window) ^ word(&window[8..])).wrapping_mul(MIX);
-                    (h & 31 == 0).then_some((i, (h >> 46) as usize))
-                })
-                .collect();
-            assert_eq!(actual, expected);
+            for balanced in [false, true] {
+                let mut actual = Vec::new();
+                text_samples(bytes, balanced, |i, slot| actual.push((i, slot)));
+                let expected: Vec<_> = bytes
+                    .windows(32)
+                    .enumerate()
+                    .filter_map(|(i, window)| {
+                        let pair = word(window) ^ word(&window[8..]);
+                        let target = if balanced { 31 } else { 0 };
+                        (pair & 31 == target)
+                            .then_some((i, (pair.wrapping_mul(MIX) >> 46) as usize))
+                    })
+                    .collect();
+                assert_eq!(actual, expected);
+            }
         }
     }
 

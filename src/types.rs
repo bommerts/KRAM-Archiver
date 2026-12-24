@@ -32,6 +32,7 @@ pub(crate) struct KramOutput {
 pub(crate) struct KramTxStream {
     pub(crate) sclass: i32,
     pub(crate) data: Vec<u8>,
+    pub(crate) chunks: Vec<(usize, [u8; 32])>,
 }
 
 #[derive(Default)]
@@ -52,7 +53,11 @@ impl KramTxOut {
     }
 
     pub(crate) fn push(&mut self, sclass: i32, data: Vec<u8>) {
-        self.streams.push(KramTxStream { sclass, data });
+        self.streams.push(KramTxStream {
+            sclass,
+            data,
+            chunks: Vec::new(),
+        });
     }
 }
 
@@ -209,6 +214,8 @@ pub(crate) struct KramArcListing {
     pub(crate) n_entries: usize,
     pub(crate) buckets: *mut KramListBucket,
     pub(crate) n_buckets: usize,
+    // When present, all entry names are slices of this one allocation.
+    pub(crate) paths: *mut i8,
 }
 
 #[repr(C)]

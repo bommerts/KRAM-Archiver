@@ -57,6 +57,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "..\..\kram.exe";                       DestDir: "{app}";           Flags: ignoreversion
 Source: "..\..\kramgui.exe";                    DestDir: "{app}";           Flags: ignoreversion
+Source: "..\..\KramEngine.dll";                 DestDir: "{app}";           Flags: ignoreversion
 Source: "..\..\KramShellExt.dll";               DestDir: "{app}";           Flags: ignoreversion; BeforeInstall: RenameLockedShellExt
 Source: "..\..\shell_pkg\AppxManifest.xml";     DestDir: "{app}\shell_pkg"; Flags: ignoreversion
 Source: "..\..\shell_pkg\Square150x150Logo.png"; DestDir: "{app}\shell_pkg"; Flags: ignoreversion

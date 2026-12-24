@@ -1,0 +1,17 @@
+[package]
+name = "kram-shell"
+version.workspace = true
+edition = "2021"
+build = "../build.rs"
+publish = false
+
+[lib]
+name = "KramShellExt"
+path = "../src/explorer.rs"
+crate-type = ["cdylib"]
+test = false
+bench = false
+doctest = false
+
+[build-dependencies]
+cc = { version = "1.13.0", features = ["parallel"] }

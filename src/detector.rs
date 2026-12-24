@@ -10,13 +10,31 @@ pub(crate) unsafe fn kram_get_basename(path: *mut i8) -> *mut i8 {
     }
 }
 
-pub(crate) unsafe fn kram_get_ext(path: *mut i8) -> *mut i8 {
-    let name = kram_get_basename(path);
-    let bytes = CStr::from_ptr(name).to_bytes();
-    match bytes.iter().rposition(|&c| c == b'.') {
-        Some(i) if i + 1 < bytes.len() => name.add(i + 1),
-        _ => cstr!(""),
+pub(crate) fn path_extension(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&c| matches!(c, b'.' | b'/' | b'\\')) {
+        Some(i) if path[i] == b'.' => &path[i + 1..],
+        _ => &[],
     }
+}
+
+pub(crate) unsafe fn kram_get_ext(path: *mut i8) -> *mut i8 {
+    let bytes = CStr::from_ptr(path).to_bytes();
+    let ext = path_extension(bytes);
+    if ext.is_empty() {
+        cstr!("")
+    } else {
+        path.add(bytes.len() - ext.len())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn extension_stops_at_the_filename() {
+    assert_eq!(path_extension(b"files.backup/document"), b"");
+    assert_eq!(path_extension(b"files.backup\\document."), b"");
+    assert_eq!(path_extension(b"files.backup\\image.v2.KRM"), b"KRM");
+    assert_eq!(path_extension(b".hidden"), b"hidden");
+    assert_eq!(path_extension(b""), b"");
 }
 
 fn probably_text(s: &[u8]) -> bool {

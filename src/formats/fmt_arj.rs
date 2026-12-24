@@ -417,6 +417,7 @@ impl ArjOutput {
     }
 }
 
+#[inline(always)]
 unsafe fn arj_hash3(p: *mut u8) -> u32 {
     let v: u32 = *p as u32 | (*p.wrapping_add(1) as u32) << 8 | (*p.wrapping_add(2) as u32) << 16;
     (v.wrapping_mul(2_654_435_761) >> (32 - ARJ_HASH_BITS)) & ((1u32 << 15) - 1u32)
@@ -513,10 +514,9 @@ unsafe fn arj_compress_m4(
                 }
                 let a: *mut u8 = src.wrapping_offset(cur as isize);
                 let b: *mut u8 = src.wrapping_add(pos);
-                if *a.wrapping_add(best_len) as i32 == *b.wrapping_add(best_len) as i32
-                    && *a as i32 == *b as i32
-                    && *a.wrapping_add(1) as i32 == *b.wrapping_add(1) as i32
-                    && *a.wrapping_add(2) as i32 == *b.wrapping_add(2) as i32
+                if *a.add(best_len) == *b.add(best_len)
+                    && rd_u16le(a) == rd_u16le(b)
+                    && *a.add(2) == *b.add(2)
                 {
                     let ml: usize = kram_match_len(a, b, 3usize, max_l);
                     if ml > best_len {
@@ -945,10 +945,9 @@ unsafe fn arj_compress_m1(
                 }
                 let a: *mut u8 = src.wrapping_offset(cur as isize);
                 let b: *mut u8 = src.wrapping_add(pos);
-                if *a.wrapping_add(best_len) as i32 == *b.wrapping_add(best_len) as i32
-                    && *a as i32 == *b as i32
-                    && *a.wrapping_add(1) as i32 == *b.wrapping_add(1) as i32
-                    && *a.wrapping_add(2) as i32 == *b.wrapping_add(2) as i32
+                if *a.add(best_len) == *b.add(best_len)
+                    && rd_u16le(a) == rd_u16le(b)
+                    && *a.add(2) == *b.add(2)
                 {
                     let ml: usize = kram_match_len(a, b, 3usize, max_l);
                     if ml > best_len {
@@ -1580,11 +1579,13 @@ unsafe fn arj_read_entry(
         );
         return false;
     }
+    let buffered =
+        cfg!(windows) && !dir.is_null() && u64::from((*e).orig_size) <= BUFFERED_ENTRY_LIMIT;
     if (*e).method == 0 {
         if (*e).comp_size != (*e).orig_size {
             return false;
         }
-        if preview.is_null() {
+        if preview.is_null() && !buffered {
             return arj_copy_stored(
                 r#in,
                 e,
@@ -1598,7 +1599,7 @@ unsafe fn arj_read_entry(
     }
     let size = (*e).orig_size as usize;
     if (*e).method == 0 {
-        // Non-preview stores were already streamed by arj_copy_stored.
+        // Larger stored files are streamed by arj_copy_stored.
         let mut bytes = Vec::<u8>::new();
         if bytes.try_reserve_exact(size).is_err() {
             return false;
@@ -1610,21 +1611,27 @@ unsafe fn arj_read_entry(
         if !arj_crc_matches(e, kram_crc32(bytes.as_mut_ptr(), bytes.len())) {
             return false;
         }
+        if buffered {
+            return write_verified(dst.as_mut_ptr(), &bytes);
+        }
         *preview = KramBuf::from_vec(bytes);
         return true;
     }
     let mut file: KramOutput = core::mem::zeroed();
-    if !dir.is_null() && !kram_output_open(&mut file, dst.as_mut_ptr()) {
+    if !dir.is_null() && !buffered && !kram_output_open(&mut file, dst.as_mut_ptr()) {
         return false;
     }
     let mut bits = ArjBits::new(r#in, &*e);
-    let result = ArjOutput::new(size, file.fp, !preview.is_null()).and_then(|mut buffer| {
-        let crc = buffer.decode(&mut bits, (*e).method)?;
-        Some((buffer.data, crc))
-    });
+    let result =
+        ArjOutput::new(size, file.fp, buffered || !preview.is_null()).and_then(|mut buffer| {
+            let crc = buffer.decode(&mut bits, (*e).method)?;
+            Some((buffer.data, crc))
+        });
     let ok = if let Some((data, crc)) = result {
         if arj_crc_matches(e, crc) {
-            if !preview.is_null() {
+            if buffered {
+                return write_verified(dst.as_mut_ptr(), &data);
+            } else if !preview.is_null() {
                 *preview = KramBuf::from_vec(data);
             }
             true
@@ -1640,7 +1647,7 @@ unsafe fn arj_read_entry(
         );
         false
     };
-    if dir.is_null() {
+    if dir.is_null() || buffered {
         return ok;
     }
     if ok {

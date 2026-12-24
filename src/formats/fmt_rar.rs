@@ -638,9 +638,17 @@ unsafe fn rar5_decompress(
     false
 }
 
-unsafe fn rar5_hash3(p: *mut u8) -> u32 {
-    let v: u32 = *p as u32 | (*p.wrapping_add(1) as u32) << 8 | (*p.wrapping_add(2) as u32) << 16;
-    (v.wrapping_mul(2_654_435_761) >> (32 - RAR5_HASH_BITS)) & ((1u32 << 16) - 1u32)
+#[inline(always)]
+unsafe fn rar5_key(src: *mut u8, len: usize, pos: usize, tag_mask: i32) -> (u32, i32) {
+    let p = src.add(pos);
+    let v = if pos + 4 <= len {
+        rd_u32le(p)
+    } else {
+        u32::from(rd_u16le(p)) | (u32::from(*p.add(2)) << 16)
+    };
+    let hash = (v & 0x00ff_ffff).wrapping_mul(2_654_435_761);
+    let tag = ((hash << 16) ^ v) as i32 & tag_mask;
+    (hash >> (32 - RAR5_HASH_BITS), pos as i32 | tag)
 }
 
 // A nonempty RAR5 block always produces a header and payload. Return
@@ -947,39 +955,54 @@ unsafe fn rar5_emit_block(
     true
 }
 
-// Keep the newest positions for a hash next to one another on larger
-// inputs. Reading a row visits exactly the same candidates, newest first,
-// as walking the linked history. Short files and small budgets use links.
-unsafe fn rar5_row_size(len: u64, chain: i32, use_rows: bool) -> i32 {
+// Cache the newest positions for a hash in a small circular row. Once a
+// search passes the row, continue along the ordinary dictionary links.
+// This visits exactly the same candidates as a full row or links alone.
+fn rar5_row_size(len: u64, chain: i32, use_rows: bool) -> i32 {
     if use_rows && len >= (1024 * 1024) as u64 && len <= 2147483647u64 {
-        chain
+        if chain == 32 {
+            8
+        } else {
+            chain
+        }
     } else {
         0
     }
 }
 
-unsafe fn rar5_insert(head: *mut i32, prev: *mut i32, h: u32, pos: usize, mask: usize, row: i32) {
+#[inline(always)]
+fn rar5_row_index(cursor: i32, row: i32) -> usize {
+    (if cursor >= row { cursor - row } else { cursor }) as usize
+}
+
+#[inline(always)]
+unsafe fn rar5_insert(
+    head: *mut i32,
+    prev: *mut i32,
+    rows: *mut i32,
+    h: u32,
+    entry: i32,
+    mask: usize,
+    row: i32,
+) {
+    let slot = head.add(h as usize);
+    let prior = *slot;
     if row != 0 {
-        // First trip fills the row. Subsequent trips keep the cursor
-        // between row and 2*row-1 so a full search can wrap once.
-        if ({
-            let slot = head.wrapping_add(h as usize);
-            let prev = *slot;
-            *slot = prev + 1;
-            *slot
-        }) == 2 * row
-        {
-            *head.wrapping_add(h as usize) = row;
+        let cache = rows.add(h as usize * row as usize);
+        let next = prior + 1;
+        let cursor = if next == 2 * row { row } else { next };
+        *slot = cursor;
+        if rows != prev {
+            *prev.add(entry as usize & mask) = if prior < 0 {
+                -1
+            } else {
+                *cache.add(rar5_row_index(prior, row))
+            };
         }
-        let index: i32 = if *head.wrapping_add(h as usize) >= row {
-            *head.wrapping_add(h as usize) - row
-        } else {
-            *head.wrapping_add(h as usize)
-        };
-        *prev.wrapping_add((h * row as u32 + index as u32) as usize) = pos as i32;
+        *cache.add(rar5_row_index(cursor, row)) = entry;
     } else {
-        *prev.wrapping_add(pos & mask) = *head.wrapping_add(h as usize);
-        *head.wrapping_add(h as usize) = pos as i32;
+        *prev.add(entry as usize & mask) = prior;
+        *slot = entry;
     }
 }
 
@@ -999,11 +1022,7 @@ unsafe fn rar5_compress(
     // Only initialized links are reachable from the heads. A short file
     // cannot use more dictionary entries or tokens than it has bytes.
     let links: usize = if len < dict_size { len } else { dict_size };
-    let entries: usize = if row != 0 {
-        ((1u32 << 16) * row as u32) as usize
-    } else {
-        links
-    };
+    let entries = (1 << 16) * row as usize + if row == max_chain { 0 } else { links };
     let mut head: *mut i32 =
         malloc((((1u32 << 16) as usize + entries) as u64 * size_of::<i32>() as u64) as usize)
             .cast::<i32>();
@@ -1022,6 +1041,18 @@ unsafe fn rar5_compress(
         return false;
     }
     let prev: *mut i32 = head.wrapping_add((1u32 << 16) as usize);
+    let rows = if row == max_chain {
+        prev
+    } else {
+        prev.add(links)
+    };
+    // For inputs up to 16 MiB, the unused bits below the sign bit hold
+    // a four-byte fingerprint. Dictionary indices use only the low bits.
+    let tag_mask = if row != 0 && len <= 1 << 24 {
+        0x7f00_0000
+    } else {
+        0
+    };
     {
         let mut i: usize = 0;
         while i < (1u32 << 16) as usize {
@@ -1066,7 +1097,7 @@ unsafe fn rar5_compress(
         }
         // 2. Hash-chain LZSS search
         if pos + 3usize <= len {
-            let h: u32 = rar5_hash3(src.wrapping_add(pos));
+            let (h, entry) = rar5_key(src, len, pos, tag_mask);
             let mut cursor: i32 = *head.wrapping_add(h as usize);
             let mut steps: i32 = 0;
             if best_len < 64usize {
@@ -1077,18 +1108,27 @@ unsafe fn rar5_compress(
                         before
                     }) < max_chain
                 {
-                    let cur: i32 = if row != 0 {
-                        *prev.wrapping_add(
-                            (h * row as u32
-                                + (if cursor >= row { cursor - row } else { cursor }) as u32)
-                                as usize,
-                        )
+                    let candidate = if steps <= row {
+                        *rows.add(h as usize * row as usize + rar5_row_index(cursor, row))
                     } else {
                         cursor
                     };
+                    let cur = candidate & !tag_mask;
                     let dist: usize = pos - cur as usize;
                     if dist > dict_size {
                         break 'cycle4;
+                    }
+                    if steps < max_chain {
+                        cursor = if steps < row {
+                            cursor - 1
+                        } else {
+                            *prev.add(cur as usize & (dict_size - 1))
+                        };
+                    }
+                    // Only distances of at most 256 can encode three bytes.
+                    // Older candidates must agree on at least four bytes.
+                    if dist > 256 && (candidate ^ entry) & tag_mask != 0 {
+                        continue 'cycle4;
                     }
                     let a: *mut u8 = src.wrapping_offset(cur as isize);
                     let b: *mut u8 = src.wrapping_add(pos);
@@ -1115,14 +1155,9 @@ unsafe fn rar5_compress(
                             }
                         }
                     }
-                    cursor = if row != 0 {
-                        cursor - 1
-                    } else {
-                        *prev.wrapping_add(cur as usize & (dict_size - 1usize))
-                    };
                 }
             }
-            rar5_insert(head, prev, h, pos, dict_size - 1usize, row);
+            rar5_insert(head, prev, rows, h, entry, dict_size - 1, row);
         }
         if best_len >= 2usize {
             // Check if match matches an LRU distance
@@ -1182,8 +1217,8 @@ unsafe fn rar5_compress(
             {
                 let mut k: usize = 1;
                 while k < ins_lim && pos + k + 3usize <= len {
-                    let h: u32 = rar5_hash3(src.wrapping_add(pos).wrapping_add(k));
-                    rar5_insert(head, prev, h, pos + k, dict_size - 1usize, row);
+                    let (h, entry) = rar5_key(src, len, pos + k, tag_mask);
+                    rar5_insert(head, prev, rows, h, entry, dict_size - 1, row);
                     k += 1usize;
                 }
             }
@@ -1287,7 +1322,12 @@ unsafe extern "C" fn pipe_rar5_compress(
     if raw.len > 0usize {
         // Choose dictionary power: 128 KB (0), 256 KB (1), 512 KB (2), 1 MB (3), 2 MB (4)
         let db: u8 = rar5_pick_dict_bits((*ctx).mode, raw.len as u64);
-        let row: i32 = rar5_row_size(raw.len as u64, (*ctx).chain, (*ctx).use_rows);
+        let mut row = rar5_row_size(raw.len as u64, (*ctx).chain, (*ctx).use_rows);
+        // Plain text has few distinct triples. Its short, nearby matches
+        // work well with compact links instead of a full row for each hash.
+        if row != 0 && raw.bytes()[raw.len / 2..][..8192].is_ascii() {
+            row = 0;
+        }
         let mut c = alloc::vec::Vec::new();
         if !rar5_compress(
             raw.data,
@@ -1406,8 +1446,14 @@ pub(crate) unsafe fn rar_arc_pack_list(
             96
         }
     };
-    let budget: u64 = kram_format_budget(384u32);
-    let use_rows: bool = budget >= (128u32 * 1024u32 * 1024u32) as u64;
+    let available = kram_format_budget(384);
+    let use_rows = available >= 128 << 20;
+    // Short searches benefit less from overlapping more dictionaries.
+    let budget = available.min(match mode {
+        MODE_FAST => 96 << 20,
+        MODE_BALANCED => 160 << 20,
+        _ => 384 << 20,
+    });
     let mut total_units: u64 = 0;
     {
         let mut i: usize = 0;
@@ -1420,14 +1466,9 @@ pub(crate) unsafe fn rar_arc_pack_list(
             }) as u8;
             total_units += sz + 4096u64;
             let row: i32 = rar5_row_size(sz, chain, use_rows);
-            let mut positions: u64 = (if row != 0 {
-                (1u32 << 16) * row as u32
-            } else {
-                131072u32 << db as i32
-            }) as u64;
-            if row == 0 && positions > sz {
-                positions = sz;
-            }
+            let dictionary = 131072u64 << db;
+            let positions =
+                (1u64 << 16) * row as u64 + if row == chain { 0 } else { dictionary.min(sz) };
             let tokens: u64 = if sz < RAR5_BLOCK_TOKENS as u64 {
                 sz
             } else {
@@ -2342,7 +2383,11 @@ unsafe fn rar_read_entry(
         );
         return false;
     }
-    if (*e).method == 0 && preview.is_null() {
+    let buffered = cfg!(windows)
+        && !dir.is_null()
+        && (*e).unp_size <= BUFFERED_ENTRY_LIMIT
+        && (*e).unp_size == (*e).comp_size;
+    if (*e).method == 0 && preview.is_null() && !buffered {
         return rar_copy_stored(
             r#in,
             ver,
@@ -2436,7 +2481,7 @@ unsafe fn rar_read_entry(
         ok = rar_crc_matches(ver, e, kram_crc32(out.data, out.len));
     }
     if ok && !dir.is_null() {
-        ok = kram_write_file(dst.as_mut_ptr(), out.data, out.len);
+        ok = write_verified(dst.as_mut_ptr(), out.bytes());
     }
     if ok && !preview.is_null() {
         *preview = out;
@@ -2860,6 +2905,40 @@ pub(crate) unsafe fn rar_arc_extract_one(
 #[cfg(test)]
 mod table_tests {
     use super::*;
+
+    #[test]
+    fn cached_search_matches_links_across_wraparound() {
+        // Force common triples with many different fourth bytes. Vary the
+        // suffix and run past the 128 KiB dictionary boundary.
+        let mut data = alloc::vec::Vec::new();
+        for i in 0..8192u32 {
+            data.extend_from_slice(b"ite");
+            data.extend_from_slice(&i.wrapping_mul(0x9e37_79b1).to_le_bytes());
+            data.extend_from_slice(b"item-name-value\n");
+        }
+        data.extend_from_slice(b"ite");
+        for chain in [12, 32, 96] {
+            let mut encode = |row| {
+                let mut output = alloc::vec::Vec::new();
+                assert!(unsafe {
+                    rar5_compress(
+                        data.as_mut_ptr(),
+                        data.len(),
+                        0,
+                        chain,
+                        row,
+                        &mut output,
+                        ptr::null_mut(),
+                    )
+                });
+                assert!(!output.is_empty());
+                output
+            };
+            let linked = encode(0);
+            let row = rar5_row_size(1 << 20, chain, true);
+            assert!(encode(row) == linked);
+        }
+    }
 
     // Eight canonical codes of equal length for 0..3 and 16..19.
     const HEADER: [u8; 5] = [0x33, 0x33, 0xfa, 0x33, 0x33];

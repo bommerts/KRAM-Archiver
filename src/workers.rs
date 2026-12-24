@@ -124,16 +124,18 @@ pub(crate) unsafe fn kram_parallel_for(
     }
 }
 
-// Start the largest job from each stride first. Only the work list
-// changes. Callers that need a stable output order queue indices.
+// Start the largest jobs first, even if several would land in the
+// same lane. Only the work list changes, preserving archive order.
 pub(crate) fn heavy_first<T>(jobs: &mut [T], workers: usize, cost: impl Fn(&T) -> usize) {
-    if workers <= 1 {
+    if workers <= 1 || workers >= jobs.len() {
         return;
     }
+    let smallest = |jobs: &[T]| (0..workers).min_by_key(|&i| cost(&jobs[i])).unwrap();
+    let mut lane = smallest(jobs);
     for i in workers..jobs.len() {
-        let lane = i % workers;
         if cost(&jobs[i]) > cost(&jobs[lane]) {
             jobs.swap(i, lane);
+            lane = smallest(jobs);
         }
     }
 }
@@ -142,7 +144,7 @@ pub(crate) fn heavy_first<T>(jobs: &mut [T], workers: usize, cost: impl Fn(&T) -
 // contiguous slices of the list to avoid making every writer wait for
 // the same directory. Give the first few slices one extra item each.
 #[inline]
-fn spread_index(i: usize, count: usize) -> usize {
+pub(crate) fn spread_index(i: usize, count: usize) -> usize {
     const LANES: usize = 32;
     let lane = i % LANES;
     lane * (count / LANES) + lane.min(count % LANES) + i / LANES
@@ -199,11 +201,11 @@ type Mutex = pthread_mutex_t;
 #[cfg(target_os = "linux")]
 type Condition = pthread_cond_t;
 
-struct Gate {
+struct Gate<T = Queue> {
     mutex: UnsafeCell<Mutex>,
     space: UnsafeCell<Condition>,
     ready: UnsafeCell<Condition>,
-    state: UnsafeCell<Queue>,
+    state: UnsafeCell<T>,
 }
 
 #[derive(Clone, Copy)]
@@ -212,7 +214,18 @@ enum Event {
     Ready,
 }
 
-impl Gate {
+impl<T> Gate<T> {
+    fn new(state: T) -> Self {
+        unsafe {
+            Self {
+                mutex: UnsafeCell::new(core::mem::zeroed()),
+                space: UnsafeCell::new(core::mem::zeroed()),
+                ready: UnsafeCell::new(core::mem::zeroed()),
+                state: UnsafeCell::new(state),
+            }
+        }
+    }
+
     // Initialize in place, after the pipeline has reached its final address.
     unsafe fn initialize(&self) -> bool {
         #[cfg(windows)]
@@ -250,7 +263,7 @@ impl Gate {
         }
     }
 
-    fn lock(&self) -> Locked<'_> {
+    fn lock(&self) -> Locked<'_, T> {
         unsafe {
             #[cfg(windows)]
             EnterCriticalSection(self.mutex.get());
@@ -272,10 +285,10 @@ impl Gate {
 
 // Waiting needs an exclusive borrow of the guard. Rust therefore cannot
 // keep a borrow of the queue across a wait that releases the lock.
-struct Locked<'a>(&'a Gate);
+struct Locked<'a, T>(&'a Gate<T>);
 
-impl Locked<'_> {
-    fn queue(&mut self) -> &mut Queue {
+impl<T> Locked<'_, T> {
+    fn queue(&mut self) -> &mut T {
         unsafe { &mut *self.0.state.get() }
     }
 
@@ -304,7 +317,7 @@ impl Locked<'_> {
     }
 }
 
-impl Drop for Locked<'_> {
+impl<T> Drop for Locked<'_, T> {
     fn drop(&mut self) {
         unsafe {
             #[cfg(windows)]
@@ -312,6 +325,59 @@ impl Drop for Locked<'_> {
             #[cfg(target_os = "linux")]
             pthread_mutex_unlock(self.0.mutex.get());
         }
+    }
+}
+
+// Decode in parallel but extend a single file sequentially. Skipping
+// ahead can force the filesystem to zero-fill large unwritten ranges.
+pub(crate) struct OrderedWriter {
+    file: *mut _iobuf,
+    position: Gate<Option<usize>>,
+}
+
+impl OrderedWriter {
+    pub(crate) unsafe fn run(file: *mut _iobuf, work: impl FnOnce(&Self)) -> bool {
+        let writer = Self {
+            file,
+            position: Gate::new(Some(0)),
+        };
+        if !file.is_null() && !writer.position.initialize() {
+            return false;
+        }
+        work(&writer);
+        if !file.is_null() {
+            writer.position.destroy();
+        }
+        true
+    }
+
+    pub(crate) fn cancel(&self) {
+        if !self.file.is_null() {
+            let mut guard = self.position.lock();
+            *guard.queue() = None;
+            guard.wake(Event::Ready);
+        }
+    }
+
+    pub(crate) unsafe fn write(&self, at: usize, bytes: &[u8]) -> bool {
+        if self.file.is_null() {
+            return true;
+        }
+        let mut guard = self.position.lock();
+        while let Some(next) = *guard.queue() {
+            if at == next {
+                if fwrite(bytes.as_ptr().cast_mut().cast(), 1, bytes.len(), self.file)
+                    != bytes.len()
+                {
+                    return false;
+                }
+                *guard.queue() = Some(at + bytes.len());
+                guard.wake(Event::Ready);
+                return true;
+            }
+            guard.wait(Event::Ready);
+        }
+        false
     }
 }
 
@@ -331,6 +397,7 @@ struct Queue {
 struct Pipeline<'a> {
     gate: Gate,
     costs: &'a [u64],
+    first: Vec<usize>,
     budget: u64,
     slots: *mut u8,
     stride: usize,
@@ -338,6 +405,35 @@ struct Pipeline<'a> {
     produce: Produce,
     cleanup: Cleanup,
     context: *mut c_void,
+}
+
+// A large file near the end of a folder can outlast every other worker.
+// Promote only jobs inside the first ring of output slots. Leave room for
+// their growing output buffers and the next entry needed by the writer.
+// After these jobs the unclaimed entries stay in their original order.
+fn first_jobs(costs: &[u64], workers: usize, budget: u64) -> Vec<usize> {
+    let mut space = budget / 3;
+    let mut order: Vec<_> = (0..costs.len())
+        .take_while(|&i| costs[i] <= space)
+        .collect();
+    if order.len() <= workers || workers < 2 {
+        return Vec::new();
+    }
+    for start in 0..workers {
+        let mut best = start;
+        for i in start + 1..order.len() {
+            if costs[order[i]] > costs[order[best]] {
+                best = i;
+            }
+        }
+        let cost = costs[order[best]];
+        if cost > space {
+            break;
+        }
+        space -= cost;
+        order[start..=best].rotate_right(1);
+    }
+    order
 }
 
 impl Pipeline<'_> {
@@ -348,7 +444,8 @@ impl Pipeline<'_> {
             if q.failed || q.next == self.costs.len() {
                 return None;
             }
-            let cost = self.costs[q.next];
+            let index = self.first.get(q.next).copied().unwrap_or(q.next);
+            let cost = self.costs[index];
             let pending = q.next - q.emitted;
             // A single entry larger than the budget may proceed alone.
             if pending == 0
@@ -356,7 +453,6 @@ impl Pipeline<'_> {
                     && q.bytes <= self.budget
                     && cost <= self.budget - q.bytes)
             {
-                let index = q.next;
                 q.next += 1;
                 q.bytes += cost;
                 return Some(index);
@@ -501,14 +597,11 @@ pub(crate) unsafe fn kram_ordered_pipeline(
         ready,
         retained,
     };
+    let costs = core::slice::from_raw_parts(costs, count);
     let mut pipeline = Pipeline {
-        gate: Gate {
-            mutex: UnsafeCell::new(core::mem::zeroed()),
-            space: UnsafeCell::new(core::mem::zeroed()),
-            ready: UnsafeCell::new(core::mem::zeroed()),
-            state: UnsafeCell::new(queue),
-        },
-        costs: core::slice::from_raw_parts(costs, count),
+        gate: Gate::new(queue),
+        costs,
+        first: first_jobs(&costs[..capacity], workers, budget),
         budget,
         slots,
         stride,
@@ -584,7 +677,15 @@ pub(crate) fn parallel_items<T: Send, F: Fn(usize, &mut T) + Sync>(
 
 #[cfg(test)]
 mod tests {
-    use super::{heavy_first, spread_index};
+    use super::{first_jobs, heavy_first, spread_index};
+
+    #[test]
+    fn pipeline_promotes_only_jobs_that_fit_before_a_large_entry() {
+        let costs = [3, 4, 2, 8, 6, 5, 1, 25, 11];
+        assert_eq!(first_jobs(&costs, 3, 45), [3, 4, 0, 1, 2, 5, 6]);
+        assert!(first_jobs(&costs, 3, 8).is_empty());
+        assert!(first_jobs(&costs, 1, 99).is_empty());
+    }
 
     #[test]
     fn first_jobs_are_largest_without_dropping_entries() {
@@ -596,6 +697,10 @@ mod tests {
         assert_eq!(&entries[..3], &[7, 8, 9]);
         entries.sort_unstable();
         assert_eq!(entries, [1, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let mut same_lane = [1, 2, 9, 3, 8, 4, 7, 5];
+        heavy_first(&mut same_lane, 2, |x| *x);
+        same_lane[..2].sort_unstable();
+        assert_eq!(same_lane[..2], [8, 9]);
     }
 
     #[test]

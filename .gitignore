@@ -2,6 +2,7 @@
 /kram
 /kram.exe
 /kramgui.exe
+/KramEngine.dll
 /KramShellExt.dll
 /cuda_rt/
 *.pdb

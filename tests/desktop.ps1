@@ -1,11 +1,13 @@
 #requires -Version 7.4
-# Compare startup through list layout. No screenshot or first-paint timing.
+# Compare startup through list layout. -Sort also times four Name header clicks per run.
+# No screenshot or first-paint timing.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Baseline,
     [string] $Candidate = (Join-Path (Split-Path $PSScriptRoot) 'kramgui.exe'),
     [ValidateRange(100, 25000)] [int] $Files = 25000,
-    [ValidateRange(1, 100)] [int] $Runs = 10
+    [ValidateRange(1, 100)] [int] $Runs = 10,
+    [switch] $Sort
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
@@ -85,10 +87,46 @@ function Measure-List([string] $Build) {
         $peak = $p.PeakWorkingSet64
         $rows = [Bench.KramWindow]::Send($list, 0x1004, 0, 0)
         if ($rows -ne $expected -or $peak -le 0) { throw "Invalid row count or peak memory for $Build." }
+        $sortMs = 0
+        if ($Sort) {
+            $header = [IntPtr][Bench.KramWindow]::Send($list, 0x101F, 0, 0) # LVM_GETHEADER
+            $preview = [Bench.KramWindow]::GetDlgItem($h, 2004)
+            if ($header -eq 0 -or $preview -eq 0) { throw "Missing list header or preview for $Build." }
+            # Kram selects and previews the first file after sorting. The two ends
+            # of the generated ZIP have different text lengths. WM_GETTEXTLENGTH
+            # verifies each change without passing a pointer to another process.
+            $ascending = [Bench.KramWindow]::Send($preview, 0x000E, 0, 0)
+            if (!$ascending) {
+                # Leave enough room for the inspector even at high display scaling.
+                $null = [Bench.KramWindow]::Send($h, 5, 0, 4096 -bor (2048 -shl 16))
+                $ascending = [Bench.KramWindow]::Send($preview, 0x000E, 0, 0)
+            }
+            if (!$ascending) { throw "No initial file preview for $Build." }
+            $point = 24 -bor (8 -shl 16)
+            $elapsed = [Diagnostics.Stopwatch]::StartNew()
+            $clicks = [Diagnostics.Stopwatch]::new()
+            foreach ($click in 1..4) {
+                if ($p.HasExited -or $timer.ElapsedMilliseconds + $elapsed.ElapsedMilliseconds -ge $timeout) {
+                    throw "Sorting timed out in $Build. Retry with a smaller -Files value."
+                }
+                $clicks.Start()
+                $null = [Bench.KramWindow]::Send($header, 0x0201, 1, $point) # WM_LBUTTONDOWN
+                $null = [Bench.KramWindow]::Send($header, 0x0202, 0, $point) # WM_LBUTTONUP
+                $clicks.Stop()
+                $length = [Bench.KramWindow]::Send($preview, 0x000E, 0, 0)
+                if ($click -eq 1) { $descending = $length }
+                $wanted = if ($click % 2) { $descending } else { $ascending }
+                if (!$descending -or $descending -eq $ascending -or $length -ne $wanted -or
+                    [Bench.KramWindow]::Send($list, 0x1004, 0, 0) -ne $expected) {
+                    throw "Name click $click did not toggle the archive order in $Build."
+                }
+            }
+            $sortMs = $clicks.Elapsed.TotalMilliseconds / 4
+        }
         if (![Bench.KramWindow]::PostMessage($h, 0x10, 0, 0) -or !$p.WaitForExit(1000) -or $p.ExitCode) {
             throw "$Build did not close normally."
         }
-        [pscustomobject]@{ Ms = $timer.Elapsed.TotalMilliseconds; MiB = $peak / 1MB }
+        [pscustomobject]@{ Ms = $timer.Elapsed.TotalMilliseconds; MiB = $peak / 1MB; SortMs = $sortMs }
     } finally {
         if ($started -and !$p.HasExited) { $p.Kill(); $p.WaitForExit() }
         $p.Dispose()
@@ -113,7 +151,8 @@ try {
             $entry = $zip.CreateEntry(('{0}-{1:D5}.txt' -f $name, $i), 'NoCompression')
             $stream = $entry.Open()
             try {
-                $bytes = [Text.Encoding]::UTF8.GetBytes("Content $i`n" * (1 + $i % 103))
+                $content = if ($Sort -and $i -eq 1) { 'First' } else { "Content $i`n" * (1 + $i % 103) }
+                $bytes = [Text.Encoding]::UTF8.GetBytes($content)
                 $stream.Write($bytes, 0, $bytes.Length)
             } finally { $stream.Dispose() }
         }
@@ -128,11 +167,13 @@ try {
         }
     }
     foreach ($key in 'C', 'Rust') {
-        [pscustomobject]@{
+        $result = [ordered]@{
             Build = $key; Rows = $expected; Runs = $Runs
             MedianMs = [math]::Round((Get-Median $samples[$key].Ms), 2)
             MedianPeakMiB = [math]::Round((Get-Median $samples[$key].MiB), 2)
         }
+        if ($Sort) { $result.MedianSortMs = [math]::Round((Get-Median $samples[$key].SortMs), 2) }
+        [pscustomobject]$result
     }
 } finally {
     $file.Dispose()

@@ -24,15 +24,16 @@ const MAX_PATH: i32 = 260;
 #[derive(Clone, Copy)]
 pub(crate) struct ViewRow {
     pub(crate) kind: i32,
+    pub(crate) is_archive_entry: bool,
     pub(crate) name: *mut i8,
     pub(crate) full_path: *mut i8,
     pub(crate) type_str: [i8; 24],
-    pub(crate) method: [i8; 24],
+    // Only archive files borrow strings from the current listing. Disk
+    // rows and synthesized folders own their name and full path together.
+    method: *mut i8,
     pub(crate) raw_size: u64,
     pub(crate) packed_size: u64,
     pub(crate) checksum: u32,
-    pub(crate) has_checksum: bool,
-    pub(crate) is_archive_entry: bool,
 }
 
 #[repr(C)]
@@ -520,12 +521,17 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
 static mut g_main: *mut MainState = ptr::null_mut::<MainState>();
 
 unsafe fn is_supported_archive_ext(path: *mut i8) -> bool {
-    let e: *mut i8 = kram_get_ext(path);
-    _stricmp(e, cstr!("kram")) == 0
-        || _stricmp(e, cstr!("krm")) == 0
-        || _stricmp(e, cstr!("zip")) == 0
-        || _stricmp(e, cstr!("rar")) == 0
-        || _stricmp(e, cstr!("arj")) == 0
+    supported_extension(path_extension(core::ffi::CStr::from_ptr(path).to_bytes()))
+}
+
+fn supported_extension(ext: &[u8]) -> bool {
+    match ext.len() {
+        4 => ext.eq_ignore_ascii_case(b"kram"),
+        3 => [b"krm", b"zip", b"rar", b"arj"]
+            .iter()
+            .any(|&s| ext.eq_ignore_ascii_case(s)),
+        _ => false,
+    }
 }
 
 unsafe fn str_icontains(hay: *mut i8, needle: *mut i8) -> bool {
@@ -588,17 +594,16 @@ unsafe fn parent_dir_copy(path: *mut i8, out: *mut i8, cap: usize) {
 
 // Row Collection, Filtering, Sorting & Preview
 unsafe fn rows_clear(st: *mut MainState) {
-    {
-        let mut i: usize = 0;
-        while i < (*st).n_rows {
-            free((*(*st).rows.wrapping_add(i)).name as *mut c_void);
-            i += 1usize;
+    for i in 0..(*st).n_rows {
+        let row = &*(*st).rows.add(i);
+        if row.method.is_null() {
+            free(row.name.cast());
         }
     }
     (*st).n_rows = 0usize;
 }
 
-// Store the name and path in one allocation sized to this row.
+// A non-null method points into an entry owned by the archive listing.
 unsafe fn rows_push(st: *mut MainState, r: *mut ViewRow) -> bool {
     if (*st).n_rows == (*st).cap_rows {
         let cap: usize = if (*st).cap_rows != 0 {
@@ -616,6 +621,11 @@ unsafe fn rows_push(st: *mut MainState, r: *mut ViewRow) -> bool {
         }
         (*st).rows = rows;
         (*st).cap_rows = cap;
+    }
+    if !(*r).method.is_null() {
+        *(*st).rows.add((*st).n_rows) = *r;
+        (*st).n_rows += 1;
+        return true;
     }
     let name_len: usize = strlen((*r).name) + 1usize;
     let path: *mut i8 = if !(*r).full_path.is_null() {
@@ -638,95 +648,85 @@ unsafe fn rows_push(st: *mut MainState, r: *mut ViewRow) -> bool {
     (*row).full_path = strcpy(text.wrapping_add(name_len), path);
     true
 }
-static mut g_sort_col_cmp: i32 = 0;
-static mut g_sort_asc_cmp: bool = true;
+// Most names share a long, byte-identical prefix. Compare that prefix
+// directly and let the CRT handle case and non-ASCII differences.
+unsafe fn compare_labels(mut a: *mut i8, mut b: *mut i8) -> core::cmp::Ordering {
+    while *a == *b {
+        if *a == 0 {
+            return core::cmp::Ordering::Equal;
+        }
+        a = a.add(1);
+        b = b.add(1);
+    }
+    let (x, y) = (*a as u8, *b as u8);
+    if x.is_ascii() && y.is_ascii() {
+        let order = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    _stricmp(a, b).cmp(&0)
+}
 
-unsafe extern "C" fn cmp_rows(a: *mut c_void, b: *mut c_void) -> i32 {
-    let ra: *mut ViewRow = a.cast::<ViewRow>();
-    let rb: *mut ViewRow = b.cast::<ViewRow>();
-    if (*ra).kind == ROW_PARENT {
-        return -1;
+unsafe fn sort_rows(st: *mut MainState, reverse_current: bool) {
+    if (*st).n_rows < 2 {
+        return;
     }
-    if (*rb).kind == ROW_PARENT {
-        return 1;
+    let column = (*st).sort_col;
+    let ascending = (*st).sort_asc;
+    let rows = core::slice::from_raw_parts_mut((*st).rows, (*st).n_rows);
+    let group = |row: &ViewRow| match row.kind {
+        ROW_PARENT => 0,
+        ROW_DIR => 1,
+        _ => 2,
+    };
+    // A direction change also reverses the name tie-breaker. Keep the
+    // parent first and reverse folders and files independently.
+    if reverse_current {
+        for section in rows.chunk_by_mut(|a, b| group(a) == group(b)) {
+            section.reverse();
+        }
+        return;
     }
-    let da: bool = (*ra).kind == ROW_DIR;
-    let db: bool = (*rb).kind == ROW_DIR;
-    if da as i32 != db as i32 {
-        return if da { -1 } else { 1 };
-    }
-    let mut d: i32 = 0;
-    match g_sort_col_cmp {
-        0 => {
-            d = _stricmp((*ra).name, (*rb).name);
+    let ratio = |row: &ViewRow| {
+        if row.raw_size == 0 {
+            1.0
+        } else {
+            row.packed_size as f64 / row.raw_size as f64
         }
-        1 => {
-            d = _stricmp(
-                &raw mut (*ra).type_str as *mut i8,
-                &raw mut (*rb).type_str as *mut i8,
-            );
+    };
+    let method = |row: &ViewRow| {
+        if row.method.is_null() {
+            cstr!("")
+        } else {
+            row.method
         }
-        2 => {
-            d = if (*ra).raw_size < (*rb).raw_size {
-                -1
-            } else {
-                if (*ra).raw_size > (*rb).raw_size {
-                    1
-                } else {
-                    0
-                }
-            };
+    };
+    // Sorting in place needs no temporary array and handles ordered lists
+    // in one pass. Parent and directory rows stay first in both directions.
+    rows.sort_unstable_by(|a, b| {
+        let order = group(a).cmp(&group(b));
+        if !order.is_eq() {
+            return order;
         }
-        3 => {
-            d = if (*ra).packed_size < (*rb).packed_size {
-                -1
-            } else {
-                if (*ra).packed_size > (*rb).packed_size {
-                    1
-                } else {
-                    0
-                }
-            };
+        let order = match column {
+            1 => compare_labels(
+                a.type_str.as_ptr().cast_mut(),
+                b.type_str.as_ptr().cast_mut(),
+            ),
+            2 => a.raw_size.cmp(&b.raw_size),
+            3 => a.packed_size.cmp(&b.packed_size),
+            4 => ratio(a).total_cmp(&ratio(b)),
+            5 => compare_labels(method(a), method(b)),
+            _ => core::cmp::Ordering::Equal,
         }
-        4 => {
-            let pa: f64 = if (*ra).raw_size != 0 {
-                (*ra).packed_size as f64 / (*ra).raw_size as f64
-            } else {
-                1.0f64
-            };
-            let pb: f64 = if (*rb).raw_size != 0 {
-                (*rb).packed_size as f64 / (*rb).raw_size as f64
-            } else {
-                1.0f64
-            };
-            d = if pa < pb {
-                -1
-            } else {
-                if pa > pb {
-                    1
-                } else {
-                    0
-                }
-            };
+        .then_with(|| compare_labels(a.name, b.name));
+        if ascending {
+            order
+        } else {
+            order.reverse()
         }
-        5 => {
-            d = _stricmp(
-                &raw mut (*ra).method as *mut i8,
-                &raw mut (*rb).method as *mut i8,
-            );
-        }
-        _ => {
-            d = _stricmp((*ra).name, (*rb).name);
-        }
-    }
-    if d == 0 {
-        d = _stricmp((*ra).name, (*rb).name);
-    }
-    if g_sort_asc_cmp as i32 != 0 {
-        d
-    } else {
-        -d
-    }
+    });
 }
 
 unsafe fn populate_sidebar(st: *mut MainState) {
@@ -1214,8 +1214,8 @@ unsafe fn list_cell(st: *mut MainState, item: &mut tagLVITEMW) {
             };
             let _ = swprintf!(p, cap, wide!("%.1f%%"), pct);
         }
-        5 => gui_a2w((*row).method.as_mut_ptr(), p, cap as i32),
-        6 if (*row).has_checksum => {
+        5 if !(*row).method.is_null() => gui_a2w((*row).method, p, cap as i32),
+        6 if !(*row).method.is_null() => {
             let _ = swprintf!(p, cap, wide!("%08X"), (*row).checksum);
         }
         _ => (),
@@ -1390,15 +1390,10 @@ unsafe fn reload_view(st: *mut MainState) {
                 break 'list_error;
             }
             let plen: usize = strlen(&raw mut (*st).arc_subdir as *mut i8);
-            // Index the directory rows by name without limiting their count.
-            let mut slots: usize = 1;
-            while slots < (*st).listing.n_entries * 2usize {
-                slots *= 2usize;
-            }
-            let dirs: *mut usize = calloc(slots, size_of::<usize>()).cast::<usize>();
-            if dirs.is_null() {
-                break 'list_error;
-            }
+            // Archive listings are capped at 500,000 entries. Store one-based
+            // row numbers and allocate the index only for visible folders.
+            let slots = ((*st).listing.n_entries * 2).next_power_of_two();
+            let mut dirs = ptr::null_mut::<u32>();
             {
                 let mut i: usize = 0;
                 while i < (*st).listing.n_entries {
@@ -1432,23 +1427,28 @@ unsafe fn reload_view(st: *mut MainState) {
                             ) {
                                 break 'step2;
                             }
+                            if dirs.is_null() {
+                                dirs = calloc(slots, size_of::<u32>()).cast();
+                                if dirs.is_null() {
+                                    break 'list_error;
+                                }
+                            }
                             let mut slot: usize = 0;
                             for k in 0..dl {
                                 slot = (slot * 31usize
                                     + *(dname.as_mut_ptr()).wrapping_add(k) as u8 as usize)
                                     & (slots - 1usize);
                             }
-                            while *dirs.wrapping_add(slot) != 0
+                            while *dirs.add(slot) != 0
                                 && strcmp(
-                                    (*(*st).rows.wrapping_add(*dirs.wrapping_add(slot) - 1usize))
-                                        .name,
+                                    (*(*st).rows.add(*dirs.add(slot) as usize - 1)).name,
                                     dname.as_mut_ptr(),
                                 ) != 0
                             {
                                 slot = (slot + 1usize) & (slots - 1usize);
                             }
-                            if *dirs.wrapping_add(slot) == 0 {
-                                *dirs.wrapping_add(slot) = (*st).n_rows + 1usize;
+                            if *dirs.add(slot) == 0 {
+                                *dirs.add(slot) = (*st).n_rows as u32 + 1;
                                 let mut dr: ViewRow = unsafe { core::mem::zeroed() };
                                 dr.kind = ROW_DIR;
                                 let mut path: [i8; 4096] = [0; 4096];
@@ -1478,34 +1478,29 @@ unsafe fn reload_view(st: *mut MainState) {
                                 break 'step2;
                             }
                             let mut fr: ViewRow = unsafe { core::mem::zeroed() };
-                            fr.kind = if is_supported_archive_ext(rem) {
+                            let ext = path_extension(core::ffi::CStr::from_ptr(rem).to_bytes());
+                            fr.kind = if supported_extension(ext) {
                                 ROW_ARCHIVE
                             } else {
                                 ROW_FILE
                             };
                             fr.name = rem;
                             fr.full_path = (*e).path;
-                            let ext: *mut i8 = kram_get_ext(rem);
-                            if *ext != 0 {
-                                snprintf!(
-                                    &raw mut fr.type_str as *mut i8,
-                                    size_of::<[i8; 24]>(),
-                                    cstr!(".%s"),
-                                    ext
+                            if !ext.is_empty() {
+                                fr.type_str[0] = b'.' as i8;
+                                let len = ext.len().min(fr.type_str.len() - 2);
+                                ptr::copy_nonoverlapping(
+                                    ext.as_ptr().cast(),
+                                    fr.type_str.as_mut_ptr().add(1),
+                                    len,
                                 );
                             } else {
                                 strcpy(&raw mut fr.type_str as *mut i8, cstr!("File"));
                             }
-                            snprintf!(
-                                &raw mut fr.method as *mut i8,
-                                size_of::<[i8; 24]>(),
-                                cstr!("%s"),
-                                &raw mut (*e).method as *mut i8
-                            );
+                            fr.method = (*e).method.as_mut_ptr();
                             fr.raw_size = (*e).raw_size;
                             fr.packed_size = (*e).packed_size;
                             fr.checksum = (*e).checksum;
-                            fr.has_checksum = true;
                             fr.is_archive_entry = true;
                             if !rows_push(st, &raw mut fr) {
                                 free(dirs.cast::<c_void>());
@@ -1606,7 +1601,7 @@ unsafe fn reload_view(st: *mut MainState) {
                         } else {
                             r.raw_size = (fd.nFileSizeHigh as u64) << 32 | fd.nFileSizeLow as u64;
                             let ext: *mut i8 = kram_get_ext(r.name);
-                            if is_supported_archive_ext(r.name) {
+                            if supported_extension(core::ffi::CStr::from_ptr(ext).to_bytes()) {
                                 r.kind = ROW_ARCHIVE;
                                 snprintf!(
                                     &raw mut r.type_str as *mut i8,
@@ -1660,16 +1655,7 @@ unsafe fn reload_view(st: *mut MainState) {
                 break 'list_error;
             }
         }
-        g_sort_col_cmp = (*st).sort_col;
-        g_sort_asc_cmp = (*st).sort_asc;
-        if (*st).n_rows > 1usize {
-            qsort(
-                (*st).rows as *mut c_void,
-                (*st).n_rows,
-                size_of::<ViewRow>(),
-                Some(cmp_rows),
-            );
-        }
+        sort_rows(st, false);
         populate_sidebar(st);
         update_address_bar(st);
         refresh_listview_ui(st);
@@ -1754,7 +1740,6 @@ unsafe fn nav_open_dir(st: *mut MainState, dir: *mut i8, record_hist: bool) {
     (*st).in_archive = false;
     (*st).arc_path[0] = 0i8;
     (*st).arc_subdir[0] = 0i8;
-    kram_arc_listing_free(&raw mut (*st).listing);
     if dir != &raw mut (*st).cur_dir as *mut i8 {
         snprintf!(
             &raw mut (*st).cur_dir as *mut i8,
@@ -1763,6 +1748,10 @@ unsafe fn nav_open_dir(st: *mut MainState, dir: *mut i8, record_hist: bool) {
             dir
         );
     }
+    // Navigation arguments can themselves point into a row. Copy them
+    // before clearing any rows, then release the listing they borrow.
+    rows_clear(st);
+    kram_arc_listing_free(&raw mut (*st).listing);
     (*st).filter_text[0] = 0i8;
     SetWindowTextW((*st).h_filter, wide!(""));
     reload_view(st);
@@ -1783,8 +1772,6 @@ unsafe fn nav_open_archive(st: *mut MainState, arc_path: *mut i8, record_hist: b
         push_history(st);
     }
     close_archive_preview(st);
-    kram_arc_listing_free(&raw mut (*st).listing);
-    (*st).listing = lst;
     (*st).in_archive = true;
     if arc_path != &raw mut (*st).arc_path as *mut i8 {
         snprintf!(
@@ -1800,6 +1787,9 @@ unsafe fn nav_open_archive(st: *mut MainState, arc_path: *mut i8, record_hist: b
         &raw mut (*st).cur_dir as *mut i8,
         size_of::<[i8; 4096]>(),
     );
+    rows_clear(st);
+    kram_arc_listing_free(&raw mut (*st).listing);
+    (*st).listing = lst;
     (*st).filter_text[0] = 0i8;
     SetWindowTextW((*st).h_filter, wide!(""));
     reload_view(st);
@@ -6233,13 +6223,19 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                     show_list_context_menu(st, pt);
                 } else if (*nm).code == LVN_COLUMNCLICK {
                     let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
-                    if (*st).sort_col == (*lv).iSubItem {
+                    let reverse_current = (*st).sort_col == (*lv).iSubItem;
+                    if reverse_current {
                         (*st).sort_asc = !(*st).sort_asc;
                     } else {
                         (*st).sort_col = (*lv).iSubItem;
                         (*st).sort_asc = true;
                     }
-                    reload_view(st);
+                    if (*st).in_archive {
+                        sort_rows(st, reverse_current);
+                        refresh_listview_ui(st);
+                    } else {
+                        reload_view(st);
+                    }
                     InvalidateRect((*st).h_header, ptr::null_mut::<tagRECT>(), 1);
                 } else if (*nm).code == LVN_ITEMCHANGED && !(*st).refreshing_list {
                     let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;

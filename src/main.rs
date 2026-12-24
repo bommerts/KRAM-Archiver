@@ -3,8 +3,13 @@
 #![allow(dead_code, unused_imports, unused_assignments, unused_macros)]
 #![cfg_attr(not(test), no_main)]
 
+#[cfg(all(windows, not(test), not(feature = "standalone")))]
+include!("client.rs");
+#[cfg(any(not(windows), test, feature = "standalone"))]
 include!("engine.rs");
+#[cfg(any(not(windows), test, feature = "standalone"))]
 mod bench;
+#[cfg(any(not(windows), test, feature = "standalone"))]
 use bench::*;
 #[cfg(not(test))]
 mod cli;
