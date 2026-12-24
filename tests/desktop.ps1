@@ -18,18 +18,6 @@ if (!$Candidate) {
     $Candidate = Join-Path (Split-Path $PSScriptRoot) $(if ($Combined) { 'kram.exe' } else { 'kramgui.exe' })
 }
 $exe = @{ Rust = (Resolve-Path -LiteralPath $Candidate).ProviderPath }
-if ($Combined) {
-    # A hidden launch alone cannot catch Windows creating a console before main.
-    $stream = [IO.File]::OpenRead($exe.Rust)
-    try {
-        $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
-        try {
-            if ($reader.PEHeaders.PEHeader.Subsystem -ne 'WindowsGui') {
-                throw 'The combined EXE must start as a Windows GUI application.'
-            }
-        } finally { $reader.Dispose() }
-    } finally { $stream.Dispose() }
-}
 if ($Baseline) {
     $exe.C = (Resolve-Path -LiteralPath $Baseline).ProviderPath
     if ($exe.C -eq $exe.Rust) { throw 'Select two different builds.' }
@@ -42,6 +30,29 @@ $timeout = if ($null -ne $updates -and $updates -eq 0) { 30000 } else { 850 }
 # Look up a hidden top-level window by both class and child process ID.
 if (!('Bench.KramWindow' -as [type])) {
     Add-Type -Namespace Bench -Name KramWindow -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+[DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+static extern IntPtr FindResource(IntPtr module, IntPtr id, IntPtr type);
+[DllImport("kernel32.dll")]
+static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+[DllImport("kernel32.dll")]
+static extern IntPtr LockResource(IntPtr data);
+[DllImport("kernel32.dll")]
+static extern int SizeofResource(IntPtr module, IntPtr resource);
+[DllImport("kernel32.dll")]
+static extern bool FreeLibrary(IntPtr module);
+public static string Manifest(string path) {
+    var module = LoadLibraryEx(path, IntPtr.Zero, 2); // LOAD_LIBRARY_AS_DATAFILE
+    if (module == IntPtr.Zero) throw new InvalidOperationException("Cannot read Kram resources.");
+    try {
+        var resource = FindResource(module, (IntPtr)1, (IntPtr)24); // RT_MANIFEST
+        if (resource == IntPtr.Zero) throw new InvalidOperationException("Missing application manifest.");
+        var data = LockResource(LoadResource(module, resource));
+        if (data == IntPtr.Zero) throw new InvalidOperationException("Cannot read application manifest.");
+        return Marshal.PtrToStringUTF8(data, SizeofResource(module, resource));
+    } finally { FreeLibrary(module); }
+}
 [DllImport("user32.dll", CharSet=CharSet.Unicode)]
 static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string title);
 [DllImport("user32.dll")]
@@ -76,6 +87,22 @@ public static long Send(IntPtr h, uint msg, long w, long l) {
 '@
 }
 
+if ($Combined) {
+    # Shells must wait for commands. Explorer must not create a console before main.
+    $reader = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($exe.Rust))
+    try {
+        if ($reader.PEHeaders.PEHeader.Subsystem -ne 'WindowsCui') {
+            throw 'PowerShell needs the console subsystem to wait for direct commands.'
+        }
+    } finally { $reader.Dispose() }
+    [xml]$manifest = [Bench.KramWindow]::Manifest($exe.Rust)
+    $policy = $manifest.assembly.application.windowsSettings.consoleAllocationPolicy
+    if ($policy.NamespaceURI -ne 'http://schemas.microsoft.com/SMI/2024/WindowsSettings' -or
+        $policy.InnerText -ne 'detached') {
+        throw 'Missing detached console allocation policy in the combined EXE.'
+    }
+}
+
 function Measure-List([string] $Build, [string] $Launch = 'Archive') {
     $folderView = $Launch -in 'Bare', 'Gui'
     $rowsWanted = if ($folderView) { 1 } else { $expected }
@@ -93,7 +120,8 @@ function Measure-List([string] $Build, [string] $Launch = 'Archive') {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $started = $p.Start()
         if (!$started) { throw "Cannot start $Build" }
-        $null = $p.WaitForInputIdle(600)
+        # Console-subsystem applications need not support WaitForInputIdle.
+        if (!$combinedApp) { $null = $p.WaitForInputIdle(600) }
         # Stay below the delayed update check when it is enabled.
         do {
             if ($p.HasExited -or $timer.ElapsedMilliseconds -gt $timeout) {

@@ -2440,7 +2440,7 @@ extern "C" {
         arg5: u32,
         arg6: *mut *mut i8,
     ) -> u32;
-    pub(crate) fn AttachConsole(process_id: u32) -> i32;
+    pub(crate) fn FreeConsole() -> i32;
     pub(crate) fn FreeLibrary(arg0: *mut HINSTANCE__) -> i32;
     pub(crate) fn GetStartupInfoW(info: *mut _STARTUPINFOW);
     pub(crate) fn GetClassNameW(arg0: *mut HWND__, arg1: *mut u16, arg2: i32) -> i32;
@@ -2852,7 +2852,6 @@ extern "C" {
         arg4: *mut _OVERLAPPED,
     ) -> i32;
     pub(crate) fn __acrt_iob_func(arg0: u32) -> *mut _iobuf;
-    pub(crate) fn freopen(path: *const i8, mode: *const i8, stream: *mut _iobuf) -> *mut _iobuf;
     pub(crate) fn _errno() -> *mut i32;
     pub(crate) fn _fileno(arg0: *mut _iobuf) -> i32;
     pub(crate) fn _fread_nolock(

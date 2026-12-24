@@ -32,11 +32,11 @@ Open Settings with `Ctrl+,` to change the theme, default archive extension, upda
 Drag files into Kram, open a folder in the desktop app, or use the CLI. With no explicit mode Kram chooses Balanced. The destination extension selects the format. Use a new filename for each archive and an empty folder for each extraction.
 
 ```powershell
-.\kram.exe pack .\documents .\backup.krm --mode balanced | Out-Host
-.\kram.exe info .\backup.krm | Out-Host
-.\kram.exe verify .\backup.krm | Out-Host
-.\kram.exe unpack .\backup.krm .\restored | Out-Host
-.\kram.exe convert .\backup.krm .\backup.zip | Out-Host
+.\kram.exe pack .\documents .\backup.krm --mode balanced
+.\kram.exe info .\backup.krm
+.\kram.exe verify .\backup.krm
+.\kram.exe unpack .\backup.krm .\restored
+.\kram.exe convert .\backup.krm .\backup.zip
 ```
 
 Use Fast when time matters most. Max spends more CPU time searching for a smaller archive. Neural can use a supported NVIDIA GPU to compress text. If the stored result uses NeuralGPU, recovery requires a compatible GPU and the matching model. For an archive you must be able to open on a CPU alone, choose Fast, Balanced or Max.
@@ -54,8 +54,8 @@ A large single file that fits in one batch is written directly. For multi-batch 
 Kram dynamically loads the NVIDIA driver, NVRTC 12 with its built-ins, and cuBLASLt 12. On Windows the optional libraries can be placed in cuda_rt beside the executable. CPU operations work without them. Kram looks for a local snapshot of Qwen/Qwen2.5-0.5B by default. Install the matching model separately in the usual Hugging Face cache. No model or GPU library is included in the application binaries.
 
 ```powershell
-.\kram.exe pack .\article.txt .\article.krm --mode neural | Out-Host
-.\kram.exe info .\article.krm | Out-Host
+.\kram.exe pack .\article.txt .\article.krm --mode neural
+.\kram.exe info .\article.krm
 ```
 
 Check for NeuralGPU in the archive details. When no suitable model is available or CPU compression produces a smaller file, a successful pack can use the CPU result.
@@ -68,9 +68,9 @@ Use 64-bit Windows 10 or 11, an AVX2-capable CPU, stable Rust for the x64 MSVC t
 pwsh -NoProfile -File .\build.ps1
 ```
 
-The default Windows build creates **one portable `kram.exe`** in the project root. Copy just that file. Double-click it to open the desktop without a console window, or pass an archive or folder to open it directly. Use `.\kram.exe gui` to open the desktop from a terminal.
+The default Windows build creates **one portable `kram.exe`** in the project root. Copy just that file. Double-click it to open the desktop, or pass an archive or folder to open it directly. Windows 11 24H2 and later [skip creating a console window](https://learn.microsoft.com/en-us/windows/console/console-allocation-policy) when launched from Explorer. On older versions of Windows, a console may briefly appear.
 
-Windows treats the portable EXE as a desktop application. A shell can return before a command finishes. In PowerShell, use `.\kram.exe --help | Out-Host` to wait for output and update `$LASTEXITCODE`. Use `| Out-String` to capture output or `| Out-File log.txt` to save it. In an interactive Command Prompt, use `start "" /wait kram.exe --help`. The installer's separate CLI still waits on direct calls.
+PowerShell and Command Prompt wait for commands such as `.\kram.exe --help` to finish. In PowerShell, use `$version = .\kram.exe --version` to capture output and `$LASTEXITCODE` to check the result. To open the desktop and keep using the prompt, run `Start-Process .\kram.exe`.
 
 `.\build.ps1 -Standalone` selects the same portable build. It uses the runtime included with Windows and needs neither Kram DLL. NeuralGPU still needs its optional NVIDIA libraries and model. For Windows 11 top-level Explorer menus, use the installer.
 
