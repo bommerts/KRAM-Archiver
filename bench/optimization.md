@@ -4,7 +4,7 @@ The original Windows x64 build of Kram 1.3.0 at commit b8953c7 is the baseline. 
 
 ## Portable desktop and command line
 
-The default Windows build produces one `kram.exe` at 1,388,544 bytes. That is 53.1% smaller than the original two EXEs together (2,963,456 bytes) and 15.3% smaller than the original desktop EXE alone. The combined EXE is 4.8% larger than the old CLI alone. Neither Kram DLL is required. This comparison excludes optional Explorer and NVIDIA components.
+The portable build measured at aa2aff3 produced one `kram.exe` at 1,388,544 bytes. That is 53.1% smaller than the original two EXEs together (2,963,456 bytes) and 15.3% smaller than the original desktop EXE alone. The combined EXE is 4.8% larger than the old CLI alone. Neither Kram DLL is required. This comparison excludes optional Explorer and NVIDIA components. The subsequent change to open the desktop without a console brought the EXE to 1,389,056 bytes.
 
 For the portable test, `git archive 125c56f src vendor` supplied 410 files (8,479,012 bytes on this machine). The original installed binaries matched the baseline SHA-256 hashes. The comparison used Balanced KRM with 16 paired runs. Both versions restored each other's archives with matching file names and SHA-256 hashes.
 

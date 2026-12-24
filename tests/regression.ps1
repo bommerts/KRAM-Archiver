@@ -8,7 +8,8 @@ $root = Join-Path $temp ("kram-test-" + [guid]::NewGuid().ToString('N'))
 $src = Join-Path $root 'source'
 
 function Invoke-KramTest([string[]]$Arguments, [int]$Expected = 0) {
-    $result = & $exe @Arguments 2>&1
+    # A pipeline makes PowerShell wait for the portable GUI-subsystem EXE.
+    $result = & $exe @Arguments 2>&1 | Out-String -Stream
     if ($LASTEXITCODE -ne $Expected) {
         throw "Unexpected exit $LASTEXITCODE for $Arguments. $result"
     }

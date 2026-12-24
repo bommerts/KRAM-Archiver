@@ -335,8 +335,22 @@ fn run<'a>(mut args: impl Iterator<Item = &'a CStr>) -> i32 {
     }
 }
 
-// Keep a console entry point so shells wait for CLI commands, capture their
-// output and receive their exit codes. Detach only for desktop launches.
+// Only CLI commands use a console. Never create one for desktop launches.
+#[cfg(all(windows, feature = "standalone"))]
+unsafe fn connect_terminal() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+        return;
+    }
+    // The CRT opened the streams before we attached. Reconnect missing
+    // streams individually so inherited pipes and files remain redirected.
+    for stream in [output_stream(), error_stream()] {
+        if _fileno(stream) < 0 {
+            freopen(c"CONOUT$".as_ptr(), c"w".as_ptr(), stream);
+        }
+    }
+}
+
 #[cfg(all(windows, feature = "standalone"))]
 unsafe fn desktop_request(argc: i32, argv: *mut *mut u16, command: &[u8]) -> Option<i32> {
     let explicit = command == b"gui";
@@ -386,7 +400,6 @@ unsafe fn desktop_request(argc: i32, argv: *mut *mut u16, command: &[u8]) -> Opt
     } else {
         1
     };
-    FreeConsole();
     Some(run_desktop(
         GetModuleHandleW(null_mut()),
         show,
@@ -396,11 +409,26 @@ unsafe fn desktop_request(argc: i32, argv: *mut *mut u16, command: &[u8]) -> Opt
     ))
 }
 
+// Rust's Windows GUI startup uses mainCRTStartup. Read the original wide
+// command line so Unicode paths never go through the ANSI code page.
+#[cfg(all(windows, feature = "standalone"))]
+#[no_mangle]
+unsafe extern "C" fn main() -> i32 {
+    let mut argc = 0;
+    let argv = CommandLineToArgvW(GetCommandLineW(), &mut argc);
+    if argv.is_null() {
+        return 1;
+    }
+    let status = wmain(argc, argv);
+    LocalFree(argv.cast());
+    status
+}
+
 // Convert the argument vector into one owned buffer. Each input string
 // includes its trailing NUL, so even an empty argument is preserved.
 #[cfg(windows)]
-#[no_mangle]
-pub unsafe extern "C" fn wmain(argc: i32, argv: *mut *mut u16) -> i32 {
+#[cfg_attr(not(feature = "standalone"), no_mangle)]
+unsafe extern "C" fn wmain(argc: i32, argv: *mut *mut u16) -> i32 {
     let args = slice::from_raw_parts(argv, argc.max(0) as usize);
     let mut bytes = Vec::<u8>::new();
     for &s in args.iter().skip(1) {
@@ -432,6 +460,8 @@ pub unsafe extern "C" fn wmain(argc: i32, argv: *mut *mut u16) -> i32 {
     ) {
         return status;
     }
+    #[cfg(feature = "standalone")]
+    connect_terminal();
     run(bytes
         .split_inclusive(|&b| b == 0)
         .map(|s| CStr::from_bytes_with_nul_unchecked(s)))

@@ -18,6 +18,18 @@ if (!$Candidate) {
     $Candidate = Join-Path (Split-Path $PSScriptRoot) $(if ($Combined) { 'kram.exe' } else { 'kramgui.exe' })
 }
 $exe = @{ Rust = (Resolve-Path -LiteralPath $Candidate).ProviderPath }
+if ($Combined) {
+    # A hidden launch alone cannot catch Windows creating a console before main.
+    $stream = [IO.File]::OpenRead($exe.Rust)
+    try {
+        $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+        try {
+            if ($reader.PEHeaders.PEHeader.Subsystem -ne 'WindowsGui') {
+                throw 'The combined EXE must start as a Windows GUI application.'
+            }
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
 if ($Baseline) {
     $exe.C = (Resolve-Path -LiteralPath $Baseline).ProviderPath
     if ($exe.C -eq $exe.Rust) { throw 'Select two different builds.' }
@@ -71,9 +83,9 @@ function Measure-List([string] $Build, [string] $Launch = 'Archive') {
     $p = [Diagnostics.Process]::new()
     $p.StartInfo.FileName = $exe[$Build]
     $p.StartInfo.WorkingDirectory = if ($folderView) { $empty.FullName } else { [IO.Path]::GetTempPath() }
-    $p.StartInfo.UseShellExecute = $false
+    # Exercise the same shell open operation as double-clicking the portable EXE.
+    $p.StartInfo.UseShellExecute = $combinedApp -and $Launch -eq 'Bare'
     $p.StartInfo.WindowStyle = 'Hidden'
-    $p.StartInfo.CreateNoWindow = $combinedApp
     if ($Launch -in 'Gui','GuiArchive') { $p.StartInfo.ArgumentList.Add('gui') }
     if (!$folderView) { $p.StartInfo.ArgumentList.Add($archive) }
     $started = $false
@@ -81,8 +93,7 @@ function Measure-List([string] $Build, [string] $Launch = 'Archive') {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $started = $p.Start()
         if (!$started) { throw "Cannot start $Build" }
-        # Console applications can create a GUI without supporting WaitForInputIdle.
-        if (!$combinedApp) { $null = $p.WaitForInputIdle(600) }
+        $null = $p.WaitForInputIdle(600)
         # Stay below the delayed update check when it is enabled.
         do {
             if ($p.HasExited -or $timer.ElapsedMilliseconds -gt $timeout) {
