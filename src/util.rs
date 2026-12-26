@@ -1,4 +1,5 @@
 use crate::*;
+use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 const KRAM_PATH_CAP: i32 = 4096;
 
 #[repr(C)]
@@ -552,6 +553,121 @@ pub(crate) unsafe fn kram_wpath(path: *mut i8, wide: *mut u16, cap: usize) -> bo
     MultiByteToWideChar(65001u32, 8u32, path, -1, wide, cap as i32) > 0
 }
 
+// A file server answers many requests at once as fast as one, so work on a
+// share is planned differently. This looks only at the path and at the list of
+// drives on this PC. It sends nothing and cannot hang on a lost server.
+#[cfg(windows)]
+pub(crate) unsafe fn on_network_drive(path: *mut i8) -> bool {
+    const SEP: u16 = b'\\' as u16;
+    const DRIVE_REMOTE: u32 = 4;
+    let mut name = [0; KRAM_PATH_CAP as usize];
+    let mut full = [0; KRAM_PATH_CAP as usize];
+    if !kram_wpath(path, name.as_mut_ptr(), name.len()) {
+        return false;
+    }
+    let cap = full.len() as u32;
+    let n = GetFullPathNameW(name.as_mut_ptr(), cap, full.as_mut_ptr(), ptr::null_mut());
+    if n < 3 || n >= cap {
+        return false;
+    }
+    if full[..2] == [SEP, SEP] {
+        // Names such as \\?\C:\ and \\.\C:\ keep the ordinary plan.
+        return full[2] != b'?' as u16 && full[2] != b'.' as u16;
+    }
+    full[3] = 0; // only the root, such as C:\
+    GetDriveTypeW(full.as_mut_ptr()) == DRIVE_REMOTE
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn on_network_drive(_path: *mut i8) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn network_drives_are_recognized_by_name() {
+    let remote = |path: &core::ffi::CStr| unsafe { on_network_drive(path.as_ptr().cast_mut()) };
+    assert!(remote(c"\\\\server\\share\\folder\\file.txt"));
+    assert!(remote(c"//server/share"));
+    let system = std::format!("{}\\folder\0", std::env::var("SystemDrive").unwrap());
+    for path in [
+        core::ffi::CStr::from_bytes_with_nul(system.as_bytes()).unwrap(),
+        c"\\\\?\\C:\\folder",
+        c"\\\\.\\C:",
+        c"",
+    ] {
+        assert!(!remote(path), "{path:?}");
+    }
+}
+
+// Windows keeps a file on a share open for about 10 seconds after it was
+// closed, and a server may limit how many files are open at once. Reading many
+// small files can reach that limit. Give Windows time to let some of them go.
+// If that did not help one file, the many others do not wait as well.
+#[cfg(windows)]
+unsafe fn wait_for_full_server(waited: &mut u32) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const TOO_MANY_OPEN_FILES: u32 = 4;
+    const STEP: u32 = 250;
+    const LONGEST: u32 = 80 * STEP;
+    static NO_WAIT_UNTIL: AtomicU64 = AtomicU64::new(0);
+    if GetLastError() != TOO_MANY_OPEN_FILES {
+        return false;
+    }
+    let now = GetTickCount64();
+    if *waited >= LONGEST {
+        NO_WAIT_UNTIL.store(now + u64::from(LONGEST), Relaxed);
+    }
+    if now < NO_WAIT_UNTIL.load(Relaxed) {
+        return false;
+    }
+    Sleep(STEP);
+    *waited += STEP;
+    true
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn wait_for_full_server(_waited: &mut u32) -> bool {
+    false
+}
+
+// For the files that are packed. All others are opened without waiting for a
+// full server, because the window also opens some and must not freeze.
+pub(crate) unsafe fn kram_open_input(path: *mut i8) -> *mut _iobuf {
+    let mut waited = 0;
+    loop {
+        let file = kram_open_read(path);
+        if !file.is_null() || !wait_for_full_server(&mut waited) {
+            return file;
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_a_full_server_is_asked_again() {
+    extern "system" {
+        fn SetLastError(error: u32);
+    }
+    unsafe {
+        let mut waited = 0;
+        // Not found, access denied, in use, no such server, connection lost.
+        for other in [2, 5, 32, 53, 64] {
+            SetLastError(other);
+            assert!(!wait_for_full_server(&mut waited));
+        }
+        assert_eq!(waited, 0);
+        SetLastError(4);
+        assert!(wait_for_full_server(&mut waited));
+        // It gives up in the end, also for the next file, and the reason stays.
+        waited *= 80;
+        SetLastError(4);
+        assert!(!wait_for_full_server(&mut waited));
+        assert!(!wait_for_full_server(&mut 0));
+        assert_eq!(GetLastError(), 4);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
     let mut wide: [u16; 4096] = [0; 4096];
@@ -567,10 +683,53 @@ pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
     fopen(path, cstr!("rb"))
 }
 
+// Windows errors that mean the server or the way to it is gone, rather than
+// one file that cannot be read.
+#[cfg(windows)]
+fn connection_lost(error: u32) -> bool {
+    matches!(
+        error,
+        53 // ERROR_BAD_NETPATH
+            | 55 // ERROR_DEV_NOT_EXIST
+            | 59 // ERROR_UNEXP_NET_ERR
+            | 64 // ERROR_NETNAME_DELETED
+            | 67 // ERROR_BAD_NET_NAME
+            | 121 // ERROR_SEM_TIMEOUT
+            | 1222 // ERROR_NO_NETWORK
+            | 1225 // ERROR_CONNECTION_REFUSED
+            | 1231 // ERROR_NETWORK_UNREACHABLE
+            | 1232 // ERROR_HOST_UNREACHABLE
+            | 1236 // ERROR_CONNECTION_ABORTED
+            | 1256 // ERROR_HOST_DOWN
+    )
+}
+
+// The first input that lost its server. Readers check this before they take
+// another file, because Windows makes every open on a lost connection wait for
+// its own timeout, up to minutes each. Any other error leaves it empty.
+#[derive(Default)]
+pub(crate) struct LostInput(AtomicPtr<KramInFile>);
+
+impl LostInput {
+    pub(crate) fn file(&self) -> Option<&KramInFile> {
+        unsafe { self.0.load(Relaxed).as_ref() }
+    }
+
+    // Call right after a failed read, while the last error still belongs to it.
+    #[cfg_attr(target_os = "linux", allow(unused_variables))]
+    pub(crate) unsafe fn check(&self, file: *const KramInFile) {
+        #[cfg(windows)]
+        if connection_lost(GetLastError()) {
+            let none = ptr::null_mut();
+            _ = self.0.compare_exchange(none, file.cast_mut(), Relaxed, Relaxed);
+        }
+    }
+}
+
 // The directory walk already supplied the expected length. A single
 // synchronous read with one byte of headroom detects growth as well as
 // truncation without a second size query or a per-file stdio buffer.
-pub(crate) unsafe fn read_input(file: &KramInFile, out: &mut KramBuf) -> bool {
+pub(crate) unsafe fn read_input_file(file: &KramInFile, out: &mut KramBuf) -> bool {
     #[cfg(windows)]
     if file.size <= 64 << 20 {
         const READ: u32 = 0x8000_0000;
@@ -580,15 +739,21 @@ pub(crate) unsafe fn read_input(file: &KramInFile, out: &mut KramBuf) -> bool {
         if !kram_wpath(file.full_path, path.as_mut_ptr(), path.len()) {
             return false;
         }
-        let handle = CreateFileW(
-            path.as_mut_ptr(),
-            READ,
-            SHARE_READ_WRITE,
-            ptr::null_mut(),
-            OPEN_EXISTING,
-            0,
-            ptr::null_mut(),
-        );
+        let mut waited = 0;
+        let handle = loop {
+            let handle = CreateFileW(
+                path.as_mut_ptr(),
+                READ,
+                SHARE_READ_WRITE,
+                ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            );
+            if handle != -1isize as *mut c_void || !wait_for_full_server(&mut waited) {
+                break handle;
+            }
+        };
         if handle == -1isize as *mut c_void {
             return false;
         }
@@ -764,6 +929,51 @@ pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
     true
 }
 
+// Create a folder that must be new, and any missing parents.
+pub(crate) unsafe fn kram_mkdir_new(path: *mut i8) -> bool {
+    #[cfg(windows)]
+    let exists = {
+        let mut wide = [0; KRAM_PATH_CAP as usize];
+        prepare_path(path, &mut wide) && {
+            if CreateDirectoryW(wide.as_mut_ptr(), ptr::null_mut()) != 0 {
+                return true;
+            }
+            GetLastError() == 183u32
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let exists = kram_mkdirs_for_file(path) && {
+        if mkdir(path, 493u32) == 0 {
+            return true;
+        }
+        *__errno_location() == 17
+    };
+    fprintf!(
+        error_stream(),
+        cstr!("Error: %s: %s\n"),
+        if exists {
+            cstr!("this folder already exists, and each archive needs a new one")
+        } else {
+            cstr!("cannot create folder")
+        },
+        path
+    );
+    false
+}
+
+// The system refuses to remove a folder that still holds something.
+pub(crate) unsafe fn kram_rmdir_empty(path: *mut i8) {
+    #[cfg(windows)]
+    {
+        let mut wide = [0; KRAM_PATH_CAP as usize];
+        if kram_wpath(path, wide.as_mut_ptr(), wide.len()) {
+            RemoveDirectoryW(wide.as_mut_ptr());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    rmdir(path);
+}
+
 #[cfg(windows)]
 unsafe fn temporary_name(path: *mut i8, temp: &mut [i8; 4096]) -> bool {
     static mut SEQ: i32 = 0;
@@ -780,12 +990,122 @@ unsafe fn temporary_name(path: *mut i8, temp: &mut [i8; 4096]) -> bool {
     n > 0 && (n as usize) < temp.len()
 }
 
+// Set when a drive could not guard a file, so that the rest of the archive goes
+// without right away. Every question costs time on a slow share.
+#[cfg(windows)]
+pub(crate) static NO_GUARD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+// Change whether closing this handle, opened with DELETE_ON_CLOSE, deletes the file.
+#[cfg(windows)]
+unsafe fn delete_on_close(file: *mut c_void, delete: bool) -> bool {
+    const FILE_DISPOSITION_INFO_EX: i32 = 21;
+    const FILE_DISPOSITION_ON_CLOSE: u32 = 8;
+    let mut flags = FILE_DISPOSITION_ON_CLOSE | u32::from(delete);
+    SetFileInformationByHandle(
+        file,
+        FILE_DISPOSITION_INFO_EX,
+        (&raw mut flags).cast(),
+        size_of::<u32>() as u32,
+    ) != 0
+}
+
+// Can a file that was opened with DELETE_ON_CLOSE still be kept? NTFS on this
+// PC can do that since Windows 10 version 1607, the first one that sets this
+// flag. File servers do not set it. Other filesystems are not worth the risk.
+// In case a drive only claims to be NTFS, see if it accepts the call that is
+// needed at the end. Asking for the deletion again changes nothing.
+#[cfg(windows)]
+unsafe fn can_keep(file: *mut c_void) -> bool {
+    const SUPPORTS_POSIX_UNLINK_RENAME: u32 = 0x400;
+    let mut flags = 0;
+    let mut name = [0u16; 8];
+    GetVolumeInformationByHandleW(
+        file,
+        ptr::null_mut(),
+        0,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        &mut flags,
+        name.as_mut_ptr(),
+        name.len() as u32,
+    ) != 0
+        && flags & SUPPORTS_POSIX_UNLINK_RENAME != 0
+        && wcscmp(name.as_mut_ptr(), wide!("NTFS")) == 0
+        && delete_on_close(file, true)
+}
+
+// Like _wfopen with "w+bx", but the file is created by a handle of its own, the
+// guard. Windows deletes the file when that one closes, however the program
+// ends. It comes first, so that a kill never finds the file without it.
+#[cfg(windows)]
+unsafe fn create_guarded(path: *mut u16, guard: &mut *mut c_void) -> *mut _iobuf {
+    const DELETE: u32 = 0x0001_0000;
+    const READ_WRITE: u32 = 0xc000_0000;
+    const SHARE_ALL: u32 = 7;
+    const CREATE_NEW: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
+    const ATTRIBUTE_NORMAL: u32 = 128;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_FILE_EXISTS: u32 = 80;
+    const EEXIST: i32 = 17;
+    const BINARY_READ_WRITE: i32 = 0x8002;
+    let open = |access, mode, flags| {
+        let file = CreateFileW(
+            path,
+            access,
+            SHARE_ALL,
+            ptr::null_mut(),
+            mode,
+            flags,
+            ptr::null_mut(),
+        );
+        if file == -1isize as *mut c_void {
+            ptr::null_mut()
+        } else {
+            file
+        }
+    };
+    let first = open(DELETE, CREATE_NEW, DELETE_ON_CLOSE);
+    if first.is_null() {
+        *_errno() = if GetLastError() == ERROR_FILE_EXISTS {
+            EEXIST
+        } else {
+            0
+        };
+        return ptr::null_mut();
+    }
+    if can_keep(first) {
+        let file = open(READ_WRITE, OPEN_EXISTING, ATTRIBUTE_NORMAL);
+        let fd = if file.is_null() {
+            -1
+        } else {
+            _open_osfhandle(file as isize, BINARY_READ_WRITE)
+        };
+        if fd >= 0 {
+            let fp = _fdopen(fd, cstr!("w+b"));
+            if !fp.is_null() {
+                *guard = first;
+                return fp;
+            }
+            _close(fd);
+        } else if !file.is_null() {
+            CloseHandle(file);
+        }
+    }
+    CloseHandle(first);
+    // It is gone by now, unless the drive ignores DELETE_ON_CLOSE.
+    DeleteFileW(path);
+    *_errno() = 0;
+    ptr::null_mut()
+}
+
 // Small entries can be checked in memory before opening a destination.
 // Oversized entries still use the streaming writer.
 pub(crate) const BUFFERED_ENTRY_LIMIT: u64 = 64 << 10;
 
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
+pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
     kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
 }
 
@@ -793,7 +1113,7 @@ pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
 // the handle (including on process exit) discards the file. Fall back to
 // the temporary sibling writer if the filesystem cannot clear that flag.
 #[cfg(windows)]
-pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
+pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
     const FILE_DISPOSITION_INFO_EX: i32 = 21;
     const FILE_DISPOSITION_ON_CLOSE: u32 = 8;
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -851,14 +1171,67 @@ pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
     kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
 }
 
+// Lets a caller refuse before any work. kram_output_open still has the final say.
+#[cfg(windows)]
+pub(crate) unsafe fn output_exists(path: *mut i8) -> bool {
+    let mut wide = [0; KRAM_PATH_CAP as usize];
+    kram_wpath(path, wide.as_mut_ptr(), wide.len())
+        && GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn output_exists(path: *mut i8) -> bool {
+    let mut st: stat = core::mem::zeroed();
+    lstat(path, &raw mut st) == 0
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bool {
+    output_open(out, path, false)
+}
+
+// For a file that is written piece by piece. That can take long enough for the
+// program to be killed on the way, which must not leave a partial file behind.
+// Several such files growing side by side would each end up in many pieces on
+// the drive, so reserve the space for `size` bytes. A failure does no harm.
+#[cfg(windows)]
+pub(crate) unsafe fn kram_output_open_guarded(
+    out: *mut KramOutput,
+    path: *mut i8,
+    mut size: u64,
+) -> bool {
+    const FILE_ALLOCATION_INFO: i32 = 5;
+    let opened = output_open(out, path, true);
+    if opened && !(*out).guard.is_null() {
+        SetFileInformationByHandle(
+            _get_osfhandle(_fileno((*out).fp)) as *mut c_void,
+            FILE_ALLOCATION_INFO,
+            (&raw mut size).cast(),
+            size_of::<u64>() as u32,
+        );
+    }
+    opened
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_output_open_guarded(
+    out: *mut KramOutput,
+    path: *mut i8,
+    _size: u64,
+) -> bool {
+    kram_output_open(out, path)
+}
+
+#[cfg(windows)]
+unsafe fn output_open(out: *mut KramOutput, path: *mut i8, guard: bool) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
     let mut wide = [0; KRAM_PATH_CAP as usize];
     if !prepare_path(path, &mut wide) {
         return false;
     }
     (*out).path = path;
+    let mut guarded = guard && !NO_GUARD.load(Relaxed);
     'exists: {
         if GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX {
             break 'exists;
@@ -873,12 +1246,23 @@ pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bo
             {
                 return false;
             }
-            (*out).fp = _wfopen(wide.as_mut_ptr(), wide!("w+bx"));
+            (*out).fp = if guarded {
+                create_guarded(wide.as_mut_ptr(), &mut (*out).guard)
+            } else {
+                _wfopen(wide.as_mut_ptr(), wide!("w+bx"))
+            };
             if !(*out).fp.is_null() {
+                if guard && !guarded {
+                    NO_GUARD.store(true, Relaxed);
+                }
                 return true;
             }
             if *_errno() != 17 {
-                break 'cycle1;
+                if !guarded {
+                    break 'cycle1;
+                }
+                // Not on this drive. Go on without a guard, under a new name.
+                guarded = false;
             }
         }
         return false;
@@ -938,6 +1322,9 @@ pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
     if !(*out).fp.is_null() {
         fclose((*out).fp);
     }
+    if !(*out).guard.is_null() {
+        CloseHandle((*out).guard);
+    }
     let mut wide: [u16; 4096] = [0; 4096];
     if kram_wpath(
         &raw mut (*out).temp as *mut i8,
@@ -958,12 +1345,56 @@ pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
 }
 
+// The caller has verified the content. Rename the file while the guard can
+// still delete it, then let go of it. A kill at any point leaves either
+// nothing or the complete file. A name that is taken by now stays untouched.
+#[cfg(windows)]
+unsafe fn finish_guarded(out: *mut KramOutput, checked: bool) -> bool {
+    const FILE_RENAME_INFO: i32 = 3;
+    #[repr(C)]
+    struct RenameInfo {
+        replace: u32,
+        root: *mut c_void,
+        bytes: u32,
+        name: [u16; KRAM_PATH_CAP as usize],
+    }
+    let guard = (*out).guard;
+    let mut info: RenameInfo = core::mem::zeroed();
+    let mut ok = checked
+        && ferror((*out).fp) == 0
+        && fflush((*out).fp) == 0
+        && kram_wpath((*out).path, info.name.as_mut_ptr(), info.name.len());
+    if ok {
+        info.bytes = 2 * wcslen(info.name.as_mut_ptr()) as u32;
+        ok = SetFileInformationByHandle(
+            guard,
+            FILE_RENAME_INFO,
+            (&raw mut info).cast(),
+            size_of::<RenameInfo>() as u32,
+        ) != 0
+            && delete_on_close(guard, false);
+    }
+    if !ok {
+        kram_output_abort(out);
+        return false;
+    }
+    CloseHandle(guard);
+    ok = fclose((*out).fp) == 0;
+    memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
+    // Report success only if the file is really still there.
+    ok && GetFileAttributesW(info.name.as_mut_ptr()) != u32::MAX
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_output_finish_checked(
     out: *mut KramOutput,
     check: Option<unsafe extern "C" fn(*mut i8, *mut c_void) -> bool>,
     ctx: *mut c_void,
 ) -> bool {
+    if !(*out).guard.is_null() {
+        // Nobody can open a guarded file by name for a second check.
+        return finish_guarded(out, check.is_none());
+    }
     let mut ok: bool = ferror((*out).fp) == 0;
     if fclose((*out).fp) != 0 {
         ok = false;
@@ -1012,12 +1443,21 @@ pub(crate) unsafe fn kram_output_finish_checked(
 }
 
 unsafe extern "C" fn check_archive(path: *mut i8, ctx: *mut c_void) -> bool {
-    let expected: *mut OutputExpected = ctx.cast::<OutputExpected>();
     let mut stats: KramUnpackStats = unsafe { core::mem::zeroed() };
-    let ok: bool = kram_arc_unpack(path, ptr::null_mut::<i8>(), &raw mut stats, true)
-        && stats.file_count == (*expected).files
-        && stats.verified_ok == (*expected).files
-        && stats.total_raw_bytes == (*expected).bytes;
+    let ok: bool = kram_arc_unpack(path, ptr::null_mut::<i8>(), &raw mut stats, true);
+    output_matches(ok, &stats, &*ctx.cast::<OutputExpected>())
+}
+
+// Everything that went into the archive has to come back out of it.
+pub(crate) unsafe fn output_matches(
+    ok: bool,
+    seen: &KramUnpackStats,
+    expected: &OutputExpected,
+) -> bool {
+    let ok = ok
+        && seen.file_count == expected.files
+        && seen.verified_ok == expected.files
+        && seen.total_raw_bytes == expected.bytes;
     if !ok {
         fprintf!(
             error_stream(),
@@ -1049,7 +1489,13 @@ pub(crate) unsafe fn kram_output_finish(
 
 pub(crate) unsafe fn kram_write_file(path: *mut i8, data: *mut u8, len: usize) -> bool {
     let mut out: KramOutput = unsafe { core::mem::zeroed() };
-    if !kram_output_open(&raw mut out, path) {
+    // On Windows, smaller files only get here if a guard cannot work.
+    let opened = if len > 2 << 20 {
+        kram_output_open_guarded(&raw mut out, path, len as u64)
+    } else {
+        kram_output_open(&raw mut out, path)
+    };
+    if !opened {
         return false;
     }
     if len != 0 && fwrite(data.cast::<c_void>(), 1usize, len, out.fp) != len {
@@ -1078,54 +1524,75 @@ pub(crate) unsafe fn kram_cpu_count() -> i32 {
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
-    // Sample at the start of each phase. Leave room for other programs,
-    // the filesystem cache, and any one entry larger than the target.
-    let mut available: u64 = 0;
+unsafe fn available_memory() -> u64 {
     let mut mem: _MEMORYSTATUSEX = _MEMORYSTATUSEX {
         dwLength: size_of::<_MEMORYSTATUSEX>() as u32,
         ..unsafe { core::mem::zeroed() }
     };
     if GlobalMemoryStatusEx(&raw mut mem) != 0 {
-        available = mem.ullAvailPhys;
-        if mem.ullAvailPageFile < available {
-            available = mem.ullAvailPageFile;
-        }
-    }
-    // Use one eighth of available RAM, with a small fallback if the
-    // estimate is unavailable. A phase can request a lower limit.
-    let mut share: u64 = available / (8u32 * 1024u32 * 1024u32) as u64;
-    if share < 32u64 {
-        share = 32u64;
-    }
-    if share > cap_mib as u64 {
-        cap_mib
+        mem.ullAvailPhys.min(mem.ullAvailPageFile)
     } else {
-        share as u32
+        0
     }
 }
 
+// Linux counts recently read files as used memory, although it can take
+// most of that back at once. The page count from sysconf leaves the file
+// cache out, so a PC that had been busy for a while looked nearly full.
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
-    // Sample at the start of each phase. Leave room for other programs,
-    // the filesystem cache, and any one entry larger than the target.
-    let mut available: u64 = 0;
+unsafe fn available_memory() -> u64 {
+    let fp = kram_open_read(cstr!("/proc/meminfo"));
+    if !fp.is_null() {
+        // The value is in one of the first lines. Kernels before 3.14 lack it.
+        let mut text = [0u8; 512];
+        let n = fread(text.as_mut_ptr().cast(), 1, text.len(), fp);
+        fclose(fp);
+        if let Some(bytes) = mem_available(&text[..n]) {
+            return bytes;
+        }
+    }
     let pages: i64 = sysconf(_SC_AVPHYS_PAGES);
     let size: i64 = sysconf(_SC_PAGESIZE);
     if pages > 0i64 && size > 0i64 {
-        available = pages as u64 * size as u64;
-    }
-    // Use one eighth of available RAM, with a small fallback if the
-    // estimate is unavailable. A phase can request a lower limit.
-    let mut share: u64 = available / (8u32 * 1024u32 * 1024u32) as u64;
-    if share < 32u64 {
-        share = 32u64;
-    }
-    return if share > cap_mib as u64 {
-        cap_mib
+        pages as u64 * size as u64
     } else {
-        share as u32
-    };
+        0
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn mem_available(meminfo: &[u8]) -> Option<u64> {
+    let name = b"MemAvailable:";
+    let start = meminfo.windows(name.len()).position(|w| w == name)? + name.len();
+    let mut kib = None;
+    for &c in meminfo[start..].iter().skip_while(|&&c| c == b' ') {
+        if !c.is_ascii_digit() {
+            return kib.map(|n: u64| n * 1024);
+        }
+        kib = Some(kib.unwrap_or(0) * 10 + u64::from(c - b'0'));
+    }
+    None
+}
+
+// Leave room for other programs, the filesystem cache, and any one entry
+// larger than the target. Use a small fallback if the estimate is
+// unavailable. A phase can request a lower limit.
+fn memory_share_mib(available: u64, divisor: u64, cap_mib: u32) -> u32 {
+    let share = (available / (divisor << 20)).max(32);
+    share.min(u64::from(cap_mib)) as u32
+}
+
+// Sample at the start of each phase and use one eighth of available RAM.
+pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
+    memory_share_mib(available_memory(), 8, cap_mib)
+}
+
+// An eighth of a small PC's free memory leaves most cores without work.
+// Packing a .krm reads first and compresses after that. Both count the
+// buffers they need, so each can use half of what is left once the data
+// that has to stay in memory is loaded.
+pub(crate) unsafe fn kram_half_mib(held: u64, cap_mib: u32) -> u32 {
+    memory_share_mib(available_memory().saturating_sub(held), 2, cap_mib)
 }
 
 // Thread-Safe Real-Time Progress Reporting
@@ -1257,6 +1724,30 @@ pub(crate) unsafe fn read_at(handle: ReadHandle, at: u64, data: *mut u8, n: usiz
     ok
 }
 
+// The same for writing. Storing fewer bytes than asked is a failure too.
+#[cfg(windows)]
+pub(crate) unsafe fn write_at(handle: *mut c_void, at: u64, bytes: &[u8]) -> bool {
+    let Ok(count) = u32::try_from(bytes.len()) else {
+        return false;
+    };
+    let mut ov: _OVERLAPPED = core::mem::zeroed();
+    ov.anon.anon.Offset = at as u32;
+    ov.anon.anon.OffsetHigh = (at >> 32) as u32;
+    ov.hEvent = CreateEventW(ptr::null_mut(), 1, 0, ptr::null_mut());
+    if ov.hEvent.is_null() {
+        return false;
+    }
+    let mut done = 0;
+    const IO_PENDING: u32 = 997;
+    let data = bytes.as_ptr().cast_mut().cast();
+    let ok = (WriteFile(handle, data, count, ptr::null_mut(), &mut ov) != 0
+        || GetLastError() == IO_PENDING)
+        && GetOverlappedResult(handle, &mut ov, &mut done, 1) != 0
+        && done == count;
+    CloseHandle(ov.hEvent);
+    ok
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn read_at(fd: ReadHandle, mut at: u64, mut data: *mut u8, mut n: usize) -> bool {
     while n != 0 {
@@ -1276,6 +1767,48 @@ pub(crate) unsafe fn read_at(fd: ReadHandle, mut at: u64, mut data: *mut u8, mut
 
 #[cfg(all(test, windows))]
 #[test]
+fn guarded_output_vanishes_unless_finished() {
+    use std::ffi::CString;
+    let dir = std::env::temp_dir().join(std::format!("kram-output-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("file.bin");
+    let name = CString::new(path.to_str().unwrap()).unwrap();
+    let count = || std::fs::read_dir(&dir).unwrap().count();
+    let start = || unsafe {
+        let mut out: KramOutput = core::mem::zeroed();
+        let path_arg = name.as_ptr().cast_mut();
+        assert!(kram_output_open_guarded(&mut out, path_arg, 1 << 20));
+        assert!(!out.guard.is_null(), "needs a local NTFS drive");
+        assert_eq!(fwrite(b"content".as_ptr().cast(), 1, 7, out.fp), 7);
+        assert!(!path.exists());
+        out
+    };
+    unsafe {
+        // All Windows does for a killed program is to close its handles.
+        let out = start();
+        assert_eq!(fclose(out.fp), 0);
+        assert_eq!(count(), 1);
+        assert_ne!(CloseHandle(out.guard), 0);
+        assert_eq!(count(), 0);
+        kram_output_abort(&mut start());
+        assert_eq!(count(), 0);
+        // A name that was taken in the meantime keeps its file.
+        let mut out = start();
+        std::fs::write(&path, "other").unwrap();
+        assert!(!kram_output_finish(&mut out, 0, 0));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+        assert_eq!(count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(kram_output_finish(&mut start(), 0, 0));
+        assert_eq!(std::fs::read(&path).unwrap(), b"content");
+        assert_eq!(count(), 1);
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[cfg(all(test, windows))]
+#[test]
 fn input_read_rejects_growth_and_truncation() {
     let bytes = include_bytes!("../Cargo.toml");
     let mut file = KramInFile {
@@ -1286,13 +1819,54 @@ fn input_read_rejects_growth_and_truncation() {
         file.size = len as u64;
         let mut out = KramBuf::EMPTY;
         unsafe {
-            assert_eq!(read_input(&file, &mut out), len == bytes.len());
+            assert_eq!(read_input_file(&file, &mut out), len == bytes.len());
             if len == bytes.len() {
                 assert_eq!(out.bytes(), bytes);
             } else {
                 assert!(out.data.is_null());
             }
             buf_free(&mut out);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_a_lost_connection_stops_the_queue() {
+    extern "system" {
+        fn SetLastError(error: u32);
+    }
+    let [first, second] = [cstr!("no such file"), cstr!("src")].map(|path| KramInFile {
+        full_path: path,
+        size: 1,
+        ..unsafe { core::mem::zeroed() }
+    });
+    unsafe {
+        // Not found, access denied, not ready, bad sector, in use, locked
+        // range, disk error and unplugged drive. Other files may still work.
+        let lost = LostInput::default();
+        for local in [2, 3, 5, 21, 23, 32, 33, 1117, 1167] {
+            SetLastError(local);
+            lost.check(&first);
+            assert!(lost.file().is_none(), "error {local}");
+        }
+        // Both ways of opening a file must leave the reason behind.
+        for file in [&first, &second] {
+            let mut out = KramBuf::EMPTY;
+            SetLastError(0);
+            assert!(!read_input(file, &mut out));
+            assert!(matches!(GetLastError(), 2 | 5));
+            SetLastError(0);
+            assert!(kram_open_read(file.full_path).is_null());
+            assert!(matches!(GetLastError(), 2 | 5));
+        }
+        for gone in [53, 55, 59, 64, 67, 121, 1222, 1225, 1231, 1232, 1236, 1256] {
+            let lost = LostInput::default();
+            for file in [&first, &second] {
+                SetLastError(gone);
+                lost.check(file);
+                assert!(ptr::eq(lost.file().unwrap(), &first), "error {gone}");
+            }
         }
     }
 }
@@ -1936,6 +2510,29 @@ mod bit_tests {
                 sparse.iter().filter(|&&b| b == b'\n').count()
             );
         }
+    }
+
+    #[test]
+    fn memory_budgets_stay_within_what_is_free() {
+        assert_eq!(memory_share_mib(1000 << 20, 2, 1024), 500);
+        assert_eq!(memory_share_mib(1000 << 20, 8, 1024), 125);
+        // A large PC reaches the same limit either way.
+        assert_eq!(memory_share_mib(8 << 30, 2, 1024), 1024);
+        assert_eq!(memory_share_mib(8 << 30, 8, 1024), 1024);
+        assert_eq!(memory_share_mib(0, 2, 1024), 32);
+        // Files that fill the free memory leave only the smallest budget.
+        assert_eq!(unsafe { kram_half_mib(u64::MAX, 1024) }, 32);
+    }
+
+    #[test]
+    fn linux_file_cache_counts_as_available_memory() {
+        let text = b"MemTotal:       16259840 kB\nMemFree:          412340 kB\n\
+            MemAvailable:   11873216 kB\nBuffers:          310404 kB\n";
+        assert_eq!(mem_available(text), Some(11_873_216 * 1024));
+        // Never trust a missing or incomplete value.
+        assert_eq!(mem_available(&text[..56]), None);
+        assert_eq!(mem_available(&text[..76]), None);
+        assert_eq!(mem_available(b"MemAvailable:   kB\n"), None);
     }
 
     #[test]

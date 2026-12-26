@@ -1735,6 +1735,7 @@ pub(crate) unsafe fn backend_compress_batch(
     let mut capacity = count * NUM_TRIALS as usize;
     let mut input_bytes = 0u64;
     let mut longest_split = 0;
+    let mut outputs = 0u64;
     let mut retained = 0u64;
     let mut peak = 12u64 << 20;
     for (i, b) in buckets.iter().enumerate() {
@@ -1742,7 +1743,7 @@ pub(crate) unsafe fn backend_compress_batch(
         init_competition(ctx, b.sc, (*b.raw).data, (*b.raw).len, mode, span, b.window);
         input_bytes += ctx.len as u64;
         // Keep all competing outputs until the last worker stops.
-        retained += ctx.len as u64 * 4;
+        outputs += ctx.len as u64 * 4;
         let weight = ctx.candidates[TRY_LZMA2 as usize].weight;
         if weight == 0 {
             continue;
@@ -1779,6 +1780,9 @@ pub(crate) unsafe fn backend_compress_batch(
         ];
         peak = peak.max(lzma_raw_encoder_memusage(filters.as_mut_ptr()));
     }
+    // Unpacked documents and images compress so well that their outputs stay
+    // far below this estimate. Always leave a quarter for the search tables.
+    retained += outputs.min(u64::from(work_mib) * (768 << 10));
 
     // Each LZMA search needs a large private table. Small batches can
     // use fewer workers unless that would serialize pieces of the same
@@ -2695,5 +2699,56 @@ fn kram_window_decoder_round_trips_and_guards() {
             decode_window_fixed(&delta_xz, chain_data.len()).as_deref(),
             Some(chain_data.as_slice())
         );
+    }
+}
+
+// A PC with little free memory has to make the same archive as any other.
+// The budget may only decide how many pieces are compressed at a time.
+#[cfg(test)]
+#[test]
+fn memory_budget_never_changes_the_compressed_bytes() {
+    let mut seed = 23u32;
+    let mut stream = |step: u32| -> alloc::vec::Vec<u8> {
+        (0..1200 << 10)
+            .map(|i: u32| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (i / step % 23 + (seed >> 29)) as u8 + b'a'
+            })
+            .collect()
+    };
+    let mut inputs = [
+        (SCLASS_TEXT_PROSE, 512 << 10, stream(7)),
+        (SCLASS_PIXEL_RESIDUALS, 0, stream(3)),
+        (SCLASS_COLUMN_SMALL_IDS, 0, stream(1)),
+        (SCLASS_STRUCTURED_TEXT, 0, stream(5)),
+    ];
+    for mode in [MODE_BALANCED, MODE_MAX] {
+        let mut results = [32, 1024].map(|work_mib| {
+            let mut raw = inputs.each_mut().map(|(_, _, bytes)| KramBuf {
+                data: bytes.as_mut_ptr(),
+                len: bytes.len(),
+                cap: 0,
+            });
+            let mut codecs = [0; 4];
+            let mut packed = [KramBuf::EMPTY; 4];
+            let buckets: [_; 4] = core::array::from_fn(|i| KramCpuBucket {
+                sc: inputs[i].0,
+                raw: &raw mut raw[i],
+                window: inputs[i].1,
+                codec: &raw mut codecs[i],
+                packed: &raw mut packed[i],
+            });
+            unsafe { backend_compress_batch(&buckets, mode, ptr::null_mut(), work_mib) };
+            (codecs, packed)
+        });
+        let [small, large] = &mut results;
+        assert_eq!(small.0, large.0);
+        for (a, b) in small.1.iter_mut().zip(&mut large.1) {
+            unsafe {
+                assert!(a.len != 0 && a.bytes() == b.bytes());
+                buf_free(a);
+                buf_free(b);
+            }
+        }
     }
 }

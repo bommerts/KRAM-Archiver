@@ -103,6 +103,18 @@ if ($Combined) {
     }
 }
 
+# Kram reads previews in the background. Return the length of the final text.
+# WM_GETTEXTLENGTH passes no pointer to another process.
+function Get-PreviewLength([IntPtr] $Preview) {
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $length = [Bench.KramWindow]::Send($Preview, 0x000E, 0, 0)
+        if ($length -ne 'Loading preview...'.Length) { return $length }
+        [Threading.Thread]::Sleep(1)
+    } while ($wait.ElapsedMilliseconds -lt 1000)
+    throw 'Kram did not finish a preview.'
+}
+
 function Measure-List([string] $Build, [string] $Launch = 'Archive') {
     $folderView = $Launch -in 'Bare', 'Gui'
     $rowsWanted = if ($folderView) { 1 } else { $expected }
@@ -147,13 +159,12 @@ function Measure-List([string] $Build, [string] $Launch = 'Archive') {
             $preview = [Bench.KramWindow]::GetDlgItem($h, 2004)
             if ($header -eq 0 -or $preview -eq 0) { throw "Missing list header or preview for $Build." }
             # Kram selects and previews the first file after sorting. The two ends
-            # of the generated ZIP have different text lengths. WM_GETTEXTLENGTH
-            # verifies each change without passing a pointer to another process.
-            $ascending = [Bench.KramWindow]::Send($preview, 0x000E, 0, 0)
+            # of the generated ZIP have different text lengths.
+            $ascending = Get-PreviewLength $preview
             if (!$ascending) {
                 # Leave enough room for the inspector even at high display scaling.
                 $null = [Bench.KramWindow]::Send($h, 5, 0, 4096 -bor (2048 -shl 16))
-                $ascending = [Bench.KramWindow]::Send($preview, 0x000E, 0, 0)
+                $ascending = Get-PreviewLength $preview
             }
             if (!$ascending) { throw "No initial file preview for $Build." }
             $point = 24 -bor (8 -shl 16)
@@ -167,7 +178,7 @@ function Measure-List([string] $Build, [string] $Launch = 'Archive') {
                 $null = [Bench.KramWindow]::Send($header, 0x0201, 1, $point) # WM_LBUTTONDOWN
                 $null = [Bench.KramWindow]::Send($header, 0x0202, 0, $point) # WM_LBUTTONUP
                 $clicks.Stop()
-                $length = [Bench.KramWindow]::Send($preview, 0x000E, 0, 0)
+                $length = Get-PreviewLength $preview
                 if ($click -eq 1) { $descending = $length }
                 $wanted = if ($click % 2) { $descending } else { $ascending }
                 if (!$descending -or $descending -eq $ascending -or $length -ne $wanted -or

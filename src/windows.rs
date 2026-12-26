@@ -2225,6 +2225,8 @@ pub(crate) const GetFileExInfoStandard: i32 = 0;
 pub(crate) const HeapOptimizeResources: i32 = 3;
 pub(crate) const RO_INIT_MULTITHREADED: i32 = 1;
 pub(crate) const RemovalOptions_None: i32 = 0;
+pub(crate) const SFGAO_FOLDER: u32 = 0x2000_0000;
+pub(crate) const SFGAO_STREAM: u32 = 0x0040_0000;
 pub(crate) const SIGDN_FILESYSPATH: i32 = -2147123200;
 pub(crate) const Started: i32 = 0;
 pub(crate) const TYMED_HGLOBAL: i32 = 1;
@@ -2271,6 +2273,7 @@ extern "C" {
         arg3: usize,
         arg4: isize,
     ) -> isize;
+    pub(crate) fn CancelSynchronousIo(arg0: *mut c_void) -> i32;
     pub(crate) fn CertComparePublicKeyInfo(
         arg0: u32,
         arg1: *mut _CERT_PUBLIC_KEY_INFO,
@@ -2376,6 +2379,12 @@ extern "C" {
         arg5: *mut u32,
     ) -> *mut c_void;
     pub(crate) fn CreateToolhelp32Snapshot(arg0: u32, arg1: u32) -> *mut c_void;
+    pub(crate) fn CreateWaitableTimerExW(
+        arg0: *mut _SECURITY_ATTRIBUTES,
+        arg1: *mut u16,
+        arg2: u32,
+        arg3: u32,
+    ) -> *mut c_void;
     pub(crate) fn CreateWindowExW(
         arg0: u32,
         arg1: *mut u16,
@@ -2481,6 +2490,7 @@ extern "C" {
     pub(crate) fn GetComboBoxInfo(arg0: *mut HWND__, arg1: *mut tagCOMBOBOXINFO) -> i32;
     pub(crate) fn GetCommandLineW() -> *mut u16;
     pub(crate) fn GetCurrentDirectoryA(arg0: u32, arg1: *mut i8) -> u32;
+    pub(crate) fn GetCurrentProcess() -> *mut c_void;
     pub(crate) fn GetCurrentProcessId() -> u32;
     pub(crate) fn GetCursorPos(arg0: *mut tagPOINT) -> i32;
     pub(crate) fn GetDC(arg0: *mut HWND__) -> *mut HDC__;
@@ -2495,6 +2505,7 @@ extern "C" {
     ) -> i32;
     pub(crate) fn GetDlgCtrlID(arg0: *mut HWND__) -> i32;
     pub(crate) fn GetDlgItem(arg0: *mut HWND__, arg1: i32) -> *mut HWND__;
+    pub(crate) fn GetDriveTypeW(arg0: *mut u16) -> u32;
     pub(crate) fn GetEnvironmentVariableA(arg0: *mut i8, arg1: *mut i8, arg2: u32) -> u32;
     pub(crate) fn GetEnvironmentVariableW(arg0: *mut u16, arg1: *mut u16, arg2: u32) -> u32;
     pub(crate) fn GetFileAttributesA(arg0: *mut i8) -> u32;
@@ -2512,6 +2523,12 @@ extern "C" {
         arg3: u32,
     ) -> i32;
     pub(crate) fn GetFocus() -> *mut HWND__;
+    pub(crate) fn GetFullPathNameW(
+        arg0: *mut u16,
+        arg1: u32,
+        arg2: *mut u16,
+        arg3: *mut *mut u16,
+    ) -> u32;
     pub(crate) fn GetIconInfo(arg0: *mut HICON__, arg1: *mut _ICONINFO) -> i32;
     pub(crate) fn GetKeyState(arg0: i32) -> i16;
     pub(crate) fn GetLastError() -> u32;
@@ -2544,6 +2561,7 @@ extern "C" {
     pub(crate) fn GetStockObject(arg0: i32) -> *mut c_void;
     pub(crate) fn GetSystemInfo(arg0: *mut _SYSTEM_INFO);
     pub(crate) fn GetSystemMetrics(arg0: i32) -> i32;
+    pub(crate) fn GetSystemTimeAsFileTime(time: *mut _FILETIME);
     pub(crate) fn GetTempPathW(arg0: u32, arg1: *mut u16) -> u32;
     pub(crate) fn GetTextExtentPoint32W(
         arg0: *mut HDC__,
@@ -2552,11 +2570,24 @@ extern "C" {
         arg3: *mut tagSIZE,
     ) -> i32;
     pub(crate) fn GetTickCount64() -> u64;
+    pub(crate) fn GetVolumeInformationByHandleW(
+        arg0: *mut c_void,
+        arg1: *mut u16,
+        arg2: u32,
+        arg3: *mut u32,
+        arg4: *mut u32,
+        arg5: *mut u32,
+        arg6: *mut u16,
+        arg7: u32,
+    ) -> i32;
     pub(crate) fn GetWindowLongPtrW(arg0: *mut HWND__, arg1: i32) -> isize;
     pub(crate) fn GetWindowRect(arg0: *mut HWND__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn GetWindowTextLengthW(arg0: *mut HWND__) -> i32;
     pub(crate) fn GetWindowTextW(arg0: *mut HWND__, arg1: *mut u16, arg2: i32) -> i32;
+    pub(crate) fn GlobalLock(arg0: *mut c_void) -> *mut c_void;
     pub(crate) fn GlobalMemoryStatusEx(arg0: *mut _MEMORYSTATUSEX) -> i32;
+    pub(crate) fn GlobalSize(arg0: *mut c_void) -> usize;
+    pub(crate) fn GlobalUnlock(arg0: *mut c_void) -> i32;
     pub(crate) fn HeapSetInformation(
         arg0: *mut c_void,
         arg1: i32,
@@ -2612,6 +2643,13 @@ extern "C" {
         arg4: i32,
         arg5: i32,
     ) -> i32;
+    pub(crate) fn MsgWaitForMultipleObjectsEx(
+        arg0: u32,
+        arg1: *mut *mut c_void,
+        arg2: u32,
+        arg3: u32,
+        arg4: u32,
+    ) -> u32;
     pub(crate) fn MulDiv(arg0: i32, arg1: i32, arg2: i32) -> i32;
     pub(crate) fn MultiByteToWideChar(
         arg0: u32,
@@ -2622,6 +2660,13 @@ extern "C" {
         arg5: i32,
     ) -> i32;
     pub(crate) fn OpenProcess(arg0: u32, arg1: i32, arg2: u32) -> *mut c_void;
+    pub(crate) fn PeekMessageW(
+        arg0: *mut tagMSG,
+        arg1: *mut HWND__,
+        arg2: u32,
+        arg3: u32,
+        arg4: u32,
+    ) -> i32;
     pub(crate) fn PostMessageW(arg0: *mut HWND__, arg1: u32, arg2: usize, arg3: isize) -> i32;
     pub(crate) fn PostQuitMessage(arg0: i32);
     pub(crate) fn Process32FirstW(arg0: *mut c_void, arg1: *mut tagPROCESSENTRY32W) -> i32;
@@ -2716,8 +2761,16 @@ extern "C" {
     pub(crate) fn SetBkMode(arg0: *mut HDC__, arg1: i32) -> i32;
     pub(crate) fn SetDllDirectoryA(arg0: *mut i8) -> i32;
     pub(crate) fn SetEvent(arg0: *mut c_void) -> i32;
+    pub(crate) fn SetEndOfFile(file: *mut c_void) -> i32;
+    pub(crate) fn SetFilePointerEx(
+        file: *mut c_void,
+        distance: i64,
+        position: *mut i64,
+        method: u32,
+    ) -> i32;
     pub(crate) fn SetFocus(arg0: *mut HWND__) -> *mut HWND__;
     pub(crate) fn SetForegroundWindow(arg0: *mut HWND__) -> i32;
+    pub(crate) fn SetLastError(code: u32);
     pub(crate) fn SetMenuItemInfoW(
         arg0: *mut HMENU__,
         arg1: u32,
@@ -2727,6 +2780,14 @@ extern "C" {
     pub(crate) fn SetRect(arg0: *mut tagRECT, arg1: i32, arg2: i32, arg3: i32, arg4: i32) -> i32;
     pub(crate) fn SetRectEmpty(arg0: *mut tagRECT) -> i32;
     pub(crate) fn SetTextColor(arg0: *mut HDC__, arg1: u32) -> u32;
+    pub(crate) fn SetWaitableTimer(
+        arg0: *mut c_void,
+        arg1: *mut _LARGE_INTEGER,
+        arg2: i32,
+        arg3: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
+        arg4: *mut c_void,
+        arg5: i32,
+    ) -> i32;
     pub(crate) fn SetTimer(
         arg0: *mut HWND__,
         arg1: usize,
@@ -2801,6 +2862,7 @@ extern "C" {
     ) -> u32;
     pub(crate) fn WaitForSingleObject(arg0: *mut c_void, arg1: u32) -> u32;
     pub(crate) fn WakeAllConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
+    pub(crate) fn WakeConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
     pub(crate) fn WideCharToMultiByte(
         arg0: u32,
         arg1: u32,
@@ -2893,7 +2955,9 @@ extern "C" {
         arg4: *mut _OVERLAPPED,
     ) -> i32;
     pub(crate) fn __acrt_iob_func(arg0: u32) -> *mut _iobuf;
+    pub(crate) fn _close(arg0: i32) -> i32;
     pub(crate) fn _errno() -> *mut i32;
+    pub(crate) fn _fdopen(arg0: i32, arg1: *mut i8) -> *mut _iobuf;
     pub(crate) fn _fileno(arg0: *mut _iobuf) -> i32;
     pub(crate) fn _fread_nolock(
         arg0: *mut c_void,
@@ -2907,6 +2971,7 @@ extern "C" {
     pub(crate) fn _get_osfhandle(arg0: i32) -> isize;
     pub(crate) fn _isatty(arg0: i32) -> i32;
     pub(crate) fn _lock_file(arg0: *mut _iobuf);
+    pub(crate) fn _open_osfhandle(arg0: isize, arg1: i32) -> i32;
     pub(crate) fn _strdup(arg0: *mut i8) -> *mut i8;
     pub(crate) fn _stricmp(arg0: *mut i8, arg1: *mut i8) -> i32;
     pub(crate) fn _strnicmp(arg0: *mut i8, arg1: *mut i8, arg2: usize) -> i32;

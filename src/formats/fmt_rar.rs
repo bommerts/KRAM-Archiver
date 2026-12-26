@@ -1,8 +1,18 @@
 use crate::*;
+use alloc::boxed::Box;
 const KRAM_MAX_FILES: u32 = 500000;
 const RAR5_BLOCK_TOKENS: u32 = 65536;
 const RAR5_HASH_BITS: i32 = 16;
 const RAR5_MAX_FILTERS: usize = 1024;
+// Longest RAR5 match, with the three bytes added for far distances.
+const RAR5_MAX_MATCH: usize = 4100;
+// Decoded bytes that may wait for a filter. A filter block is 4 MiB at most,
+// and the page it starts in waits as well.
+const RAR5_MAX_HELD: usize = (4 << 20) + 4096;
+// How much of a big entry is read, decoded and moved at a time.
+const RAR5_READ: usize = 2 << 20;
+const RAR5_STEP: usize = 512 << 10;
+const RAR5_SLIDE: usize = 2 << 20;
 const RAR4_WIN_SIZE: usize = 4_194_304;
 
 // Fast 64-bit MSB-first register-buffered bit reader. Valid unread bits live
@@ -203,6 +213,16 @@ impl RarBr {
         br
     }
 
+    // Bit position at which to fetch more bytes if the block goes on after
+    // the buffered ones. A symbol takes up to 12 bytes, a refill 8 more.
+    fn pause(&self) -> usize {
+        if self.start + self.bit_limit.div_ceil(8) <= self.end_pos {
+            self.bit_limit
+        } else {
+            (self.end_pos - self.start - 32) * 8
+        }
+    }
+
     #[inline(always)]
     fn refill(&mut self, src: &[u8]) {
         let byte = self.start + (self.bit_pos >> 3);
@@ -360,16 +380,18 @@ fn rar5_dist_to_slot(dist: u32) -> Rar5Slot {
     }
 }
 
-unsafe fn rar5_apply_filter(f: &Rar5Filter, buf: *mut u8, buf_len: usize) {
-    if f.block_start >= buf_len as u64 || f.block_len == 0u32 {
+// `buf` holds the bytes of the file from position `from` on.
+unsafe fn rar5_apply_filter(f: &Rar5Filter, buf: *mut u8, from: usize, buf_len: usize) {
+    let end: usize = from + buf_len;
+    if f.block_start >= end as u64 || f.block_len == 0u32 {
         return;
     }
     let start: usize = f.block_start as usize;
     let mut flen: usize = f.block_len as usize;
-    if start + flen > buf_len {
-        flen = buf_len - start;
+    if start + flen > end {
+        flen = end - start;
     }
-    let data: *mut u8 = buf.wrapping_add(start);
+    let data: *mut u8 = buf.wrapping_add(start - from);
     if f.r#type == 0 {
         // FILTER_DELTA
         let ch: usize = f.channels as usize;
@@ -402,7 +424,8 @@ unsafe fn rar5_apply_filter(f: &Rar5Filter, buf: *mut u8, buf_len: usize) {
             let b: u8 = *data.add(cur);
             cur += 1;
             if b == 232 || b == cmp2 {
-                let offset: u32 = (start + cur) as u32;
+                // Offsets start again at zero every 16 MiB.
+                let offset: u32 = (start + cur) as u32 % file_size;
                 let addr: u32 = rd_u32le(data.add(cur));
                 if (addr as i32) < 0 {
                     if (addr.wrapping_add(offset) as i32) >= 0 {
@@ -545,6 +568,227 @@ fn rar5_read_filter_val(br: &mut RarBr, src: &[u8]) -> u32 {
     v
 }
 
+// Packed bytes of one entry. A small entry is in memory as a whole. A big one
+// passes through a fixed buffer, if need be in the middle of a block, because
+// a single block can hold 16 MiB.
+struct RarPacked {
+    buf: KramBuf,
+    input: *mut KramInput,
+    next: usize, // archive position of the first byte not read yet
+    left: usize, // bytes not read yet
+}
+
+impl RarPacked {
+    // Drop the bytes before `pos` and fill the buffer up again.
+    #[cold]
+    #[inline(never)]
+    unsafe fn refill(&mut self, pos: usize) -> bool {
+        let kept = self.buf.len - pos;
+        let mut n = self.buf.cap - kept;
+        // A file stream would read anything but whole pages in two parts.
+        n = if self.left > n { n & !4095 } else { self.left };
+        ptr::copy(self.buf.data.add(pos), self.buf.data, kept);
+        if !kram_input_read(self.input, self.next, self.buf.data.add(kept).cast(), n) {
+            return false;
+        }
+        self.next += n;
+        self.left -= n;
+        self.buf.len = kept + n;
+        true
+    }
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+    fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+}
+
+// Address space for the largest window an entry may need. It gets memory only
+// as the window fills, so a header that claims a huge dictionary costs nothing.
+struct RarSpace(*mut u8);
+
+impl RarSpace {
+    unsafe fn reserve(size: usize) -> Self {
+        #[cfg(windows)]
+        {
+            const RESERVE: u32 = 0x2000;
+            const READ_WRITE: u32 = 4;
+            Self(VirtualAlloc(ptr::null_mut(), size, RESERVE, READ_WRITE))
+        }
+        // Linux adds the memory on first use.
+        #[cfg(target_os = "linux")]
+        Self(malloc(size).cast())
+    }
+
+    unsafe fn commit(&self, _from: usize, _to: usize) -> bool {
+        if self.0.is_null() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            const COMMIT: u32 = 0x1000;
+            const READ_WRITE: u32 = 4;
+            !VirtualAlloc(self.0.add(_from), _to - _from, COMMIT, READ_WRITE).is_null()
+        }
+        #[cfg(target_os = "linux")]
+        true
+    }
+}
+
+impl Drop for RarSpace {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.0.is_null() {
+            const RELEASE: u32 = 0x8000;
+            unsafe { VirtualFree(self.0, 0, RELEASE) };
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            free(self.0.cast());
+        }
+    }
+}
+
+// Where an entry is decoded to. Small entries, previews and solid archives
+// have a buffer for the whole file. A big entry has a window that moves along
+// the file: bytes are checked and written once they are final, and dropped
+// once no match can copy from them any more.
+struct Rar5Out {
+    data: *mut u8,
+    base: usize,  // where data starts in the file
+    limit: usize, // where the file ends in data
+    stop: usize,  // where decoding has to call advance
+    filters: alloc::vec::Vec<Rar5Filter>,
+    // Only windows use the rest.
+    space: RarSpace,
+    size: usize,  // bytes reserved
+    cap: usize,   // bytes with memory
+    saved: usize, // bytes checked and written
+    dict: usize,
+    copy: alloc::vec::Vec<u8>,
+    crc: u32,
+    fp: *mut _iobuf,
+}
+
+// Room for one dictionary and for new bytes behind it. Half a dictionary of
+// those keeps the moving cheap.
+fn rar5_window_size(entry: &RarEntry) -> usize {
+    let kept = entry.dict_size + (entry.dict_size / 2).max(RAR5_SLIDE);
+    (kept.max(RAR5_MAX_HELD) + RAR5_STEP + RAR5_MAX_MATCH).min(entry.unp_size as usize)
+}
+
+// The most memory one big entry can take: its window, the packed bytes, a
+// copy of the bytes that waited for a filter, and what a delta filter adds.
+fn rar5_big_cost(entry: &RarEntry) -> u64 {
+    let filtering = 2 * (RAR5_MAX_HELD + RAR5_STEP + RAR5_MAX_MATCH);
+    (rar5_window_size(entry) + RAR5_READ + filtering) as u64
+}
+
+impl Rar5Out {
+    fn whole(data: *mut u8, size: usize) -> Self {
+        Self {
+            data,
+            base: 0,
+            limit: size,
+            stop: size,
+            filters: alloc::vec::Vec::new(),
+            space: RarSpace(ptr::null_mut()),
+            size: 0,
+            cap: 0,
+            saved: 0,
+            dict: 0,
+            copy: alloc::vec::Vec::new(),
+            crc: 0,
+            fp: ptr::null_mut(),
+        }
+    }
+
+    unsafe fn window(entry: &RarEntry, fp: *mut _iobuf) -> Option<Self> {
+        let size = rar5_window_size(entry);
+        let space = RarSpace::reserve(size);
+        let mut out = Self {
+            space,
+            size,
+            dict: entry.dict_size,
+            fp,
+            ..Self::whole(ptr::null_mut(), entry.unp_size as usize)
+        };
+        out.data = out.space.0;
+        out.advance(0)?;
+        Some(out)
+    }
+
+    // Decoding got to `pos`. Check and write the bytes that are final.
+    unsafe fn save(&mut self, pos: usize) -> bool {
+        let mut end = pos;
+        if pos != self.limit {
+            // Whole pages keep the writes cheap.
+            end -= (self.base + pos) % 4096;
+            // A filter needs its whole block, and filters that overlap have
+            // to run together.
+            while let Some(f) = self.filters.iter().find(|f| {
+                let start = f.block_start as usize - self.base;
+                start < end && end < start + f.block_len as usize
+            }) {
+                end = f.block_start as usize - self.base;
+            }
+            if pos - end > RAR5_MAX_HELD {
+                return false;
+            }
+        }
+        let from = self.base + self.saved;
+        let len = end - self.saved;
+        let mut bytes = self.data.add(self.saved);
+        if self.filters.iter().any(|f| f.block_start < (from + len) as u64) {
+            // Later matches copy what was there before the filter.
+            self.copy.clear();
+            if self.copy.try_reserve_exact(len).is_err() {
+                return false;
+            }
+            ptr::copy_nonoverlapping(bytes, self.copy.as_mut_ptr(), len);
+            bytes = self.copy.as_mut_ptr();
+            for f in &self.filters {
+                rar5_apply_filter(f, bytes, from, len);
+            }
+            self.filters
+                .retain(|f| f.block_start >= (from + len) as u64);
+        }
+        self.saved = end;
+        self.crc = kram_crc32_update(self.crc, bytes, len);
+        self.fp.is_null() || len == 0 || fwrite(bytes.cast(), 1, len, self.fp) == len
+    }
+
+    // Make room for the next step and return the position it starts at.
+    #[cold]
+    #[inline(never)]
+    unsafe fn advance(&mut self, mut pos: usize) -> Option<usize> {
+        const ROOM: usize = RAR5_STEP + RAR5_MAX_MATCH;
+        if !self.save(pos) {
+            return None;
+        }
+        // Matches reach back one dictionary at most. Drop older bytes when
+        // there are enough of them to be worth the move, or no room is left.
+        let old = self.saved.min(pos.saturating_sub(self.dict));
+        if old >= (self.dict / 2).max(RAR5_SLIDE) || self.limit.min(pos + ROOM) > self.size {
+            ptr::copy(self.data.add(old), self.data, pos - old);
+            self.base += old;
+            self.limit -= old;
+            self.saved -= old;
+            pos -= old;
+        }
+        let need = self.limit.min(pos + ROOM);
+        if need > self.cap {
+            if need > self.size || !self.space.commit(self.cap, need) {
+                return None;
+            }
+            self.cap = need;
+        }
+        self.stop = self.limit.min(pos + RAR5_STEP);
+        Some(pos)
+    }
+}
+
 unsafe fn rar5_decompress(
     st: &mut Rar5DecState,
     packed: &KramBuf,
@@ -552,8 +796,61 @@ unsafe fn rar5_decompress(
     keep_history: bool,
     out: *mut KramBuf,
 ) -> bool {
-    let (src_ptr, src_len) = (packed.data, packed.len);
-    let (unp_size, dict_size, solid) = (entry.unp_size as usize, entry.dict_size, entry.is_solid);
+    let size = entry.unp_size as usize;
+    buf_reserve(out, size);
+    let mut packed = RarPacked {
+        buf: *packed,
+        input: ptr::null_mut(),
+        next: 0,
+        left: 0,
+    };
+    let mut whole = Rar5Out::whole((*out).data, size);
+    if !rar5_decode(st, &mut packed, entry, keep_history, &mut whole) {
+        return false;
+    }
+    for f in &whole.filters {
+        rar5_apply_filter(f, (*out).data, 0, size);
+    }
+    (*out).len = size;
+    true
+}
+
+// Decode a big entry through a window and return the checksum of the file.
+unsafe fn rar5_decompress_big(
+    st: &mut Rar5DecState,
+    input: *mut KramInput,
+    entry: &RarEntry,
+    fp: *mut _iobuf,
+) -> Option<u32> {
+    if entry.unp_size > isize::MAX as u64 {
+        return None;
+    }
+    let left = entry.comp_size as usize;
+    let cap = left.min(RAR5_READ);
+    let mut piece = alloc::vec::Vec::<u8>::new();
+    piece.try_reserve_exact(cap).ok()?;
+    let mut packed = RarPacked {
+        buf: KramBuf {
+            data: piece.as_mut_ptr(),
+            len: 0,
+            cap,
+        },
+        input,
+        next: entry.data_offset,
+        left,
+    };
+    let mut out = Rar5Out::window(entry, fp)?;
+    (rar5_decode(st, &mut packed, entry, false, &mut out) && out.save(out.limit)).then_some(out.crc)
+}
+
+unsafe fn rar5_decode(
+    st: &mut Rar5DecState,
+    packed: &mut RarPacked,
+    entry: &RarEntry,
+    keep_history: bool,
+    out: &mut Rar5Out,
+) -> bool {
+    let (dict_size, solid) = (entry.dict_size, entry.is_solid);
     if dict_size == 0 {
         return false;
     }
@@ -568,29 +865,27 @@ unsafe fn rar5_decompress(
         // Fresh state per independent entry. Filters run after match expansion.
         st.win_size = dict_size;
     }
-    buf_reserve(out, unp_size);
     let win_size = st.win_size;
     let win_mask = win_size - 1;
-    let src_slice = if src_len == 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(src_ptr, src_len)
-    };
-    let dst = core::slice::from_raw_parts_mut(
-        if unp_size == 0 {
-            core::ptr::NonNull::<core::mem::MaybeUninit<u8>>::dangling().as_ptr()
-        } else {
-            (*out).data.cast::<core::mem::MaybeUninit<u8>>()
-        },
-        unp_size,
-    );
+    let mut src_slice = packed.buf.bytes();
+    // Below `stop` there is room in `dst` for the longest match.
+    let dst = out.data;
+    let (mut limit, mut stop) = (out.limit, out.stop);
     let mut out_pos: usize = 0;
     let mut old_dist = if keep_history { st.old_dist } else { [0u32; 4] };
     let mut last_len = if keep_history { st.last_len } else { 0u32 };
     let mut win_pos = if keep_history { st.win_pos } else { 0usize };
-    let mut filters = alloc::vec::Vec::<Rar5Filter>::new();
     let mut pos: usize = 0;
-    while out_pos < unp_size && pos < src_len {
+    while out_pos < limit && (pos < src_slice.len() || packed.left != 0) {
+        // The header and the tables of a block fit in 4 KiB.
+        if packed.left != 0 && src_slice.len() - pos < 4096 {
+            if !packed.refill(pos) {
+                return false;
+            }
+            src_slice = packed.buf.bytes();
+            pos = 0;
+        }
+        let src_len = src_slice.len();
         if pos + 2usize > src_len {
             return false;
         }
@@ -616,7 +911,7 @@ unsafe fn rar5_decompress(
             return false;
         }
         pos += 2 + byte_cnt;
-        if bsize == 0 || bsize > src_len - pos {
+        if bsize == 0 || bsize > src_len - pos + packed.left {
             return false;
         }
         let last_block = (bflags & 64) != 0;
@@ -634,14 +929,38 @@ unsafe fn rar5_decompress(
         let ldd = st.ldd.assume_init_ref();
         let rd = st.rd.assume_init_ref();
         let win = st.win;
-        while br.bit_pos < br.bit_limit && out_pos < unp_size {
+        let mut pause = br.pause();
+        loop {
+            if br.bit_pos >= pause || out_pos >= stop {
+                if br.bit_pos >= br.bit_limit || out_pos >= limit {
+                    break;
+                }
+                if out_pos >= stop {
+                    let Some(moved) = out.advance(out_pos) else {
+                        return false;
+                    };
+                    (out_pos, limit, stop) = (moved, out.limit, out.stop);
+                }
+                if br.bit_pos >= pause {
+                    let (used, bits) = (br.bit_pos / 8, br.bit_pos % 8);
+                    if !packed.refill(pos + used) {
+                        return false;
+                    }
+                    src_slice = packed.buf.bytes();
+                    pos = 0;
+                    bsize -= used;
+                    br = RarBr::new(src_slice, pos, bsize, br.bit_limit - used * 8);
+                    br.consume(bits as u32);
+                    pause = br.pause();
+                }
+            }
             let sym = br.huff_decode(src_slice, ld);
             if sym < 0 || br.bit_pos > br.bit_limit {
                 return false;
             }
             if sym < 256 {
                 let b = sym as u8;
-                dst[out_pos].write(b);
+                *dst.add(out_pos) = b;
                 out_pos += 1;
                 if keep_history {
                     *win.add(win_pos) = b;
@@ -657,11 +976,11 @@ unsafe fn rar5_decompress(
                 } else {
                     0
                 };
-                if br.bit_pos > br.bit_limit || filters.len() >= RAR5_MAX_FILTERS {
+                if br.bit_pos > br.bit_limit || out.filters.len() >= RAR5_MAX_FILTERS {
                     return false;
                 }
-                filters.push(Rar5Filter {
-                    block_start: (out_pos + fstart as usize) as u64,
+                out.filters.push(Rar5Filter {
+                    block_start: (out.base + out_pos + fstart as usize) as u64,
                     block_len: flen,
                     r#type: ftype,
                     channels: fch,
@@ -742,17 +1061,17 @@ unsafe fn rar5_decompress(
                 if dist == 0 || dist as usize > win_size || mlen == 0 {
                     return false;
                 }
-                let length = (mlen as usize).min(unp_size - out_pos);
+                let length = (mlen as usize).min(limit - out_pos);
                 if keep_history {
                     for _ in 0..length {
                         let byte = *win.add(win_pos.wrapping_sub(dist as usize) & win_mask);
-                        dst[out_pos].write(byte);
+                        *dst.add(out_pos) = byte;
                         out_pos += 1;
                         *win.add(win_pos) = byte;
                         win_pos = (win_pos + 1) & win_mask;
                     }
                 } else {
-                    copy_match_raw(dst.as_mut_ptr().cast::<u8>(), out_pos, dist as usize, length);
+                    copy_match_raw(dst, out_pos, dist as usize, length);
                     out_pos += length;
                 }
             }
@@ -767,14 +1086,7 @@ unsafe fn rar5_decompress(
         st.old_dist = old_dist;
         st.last_len = last_len;
     }
-    (*out).len = out_pos;
-    if out_pos != unp_size {
-        return false;
-    }
-    for f in &filters {
-        rar5_apply_filter(f, (*out).data, out_pos);
-    }
-    true
+    out_pos == limit
 }
 
 #[inline(always)]
@@ -1360,32 +1672,38 @@ unsafe fn rar_write_bytes(
     len: usize,
     written: *mut u64,
 ) -> bool {
-    if len != 0 && fwrite(data, 1usize, len, fp) != len {
+    if !kram_write_parts(fp, data.cast(), len) {
         return false;
     }
     *written += len as u64;
     true
 }
 
+// The bytes stay in the slot until they are compressed.
+unsafe extern "C" fn pipe_rar5_read(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
+    let file = &*(*(*arg.cast::<RarPackCtx>()).list).items.add(i);
+    let raw = &mut (*slot.cast::<RarPackWork>()).comp;
+    if !read_input(file, raw) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error compressing file for RAR5: %s\n"),
+            file.full_path
+        );
+        return false;
+    }
+    true
+}
+
 unsafe extern "C" fn pipe_rar5_compress(
-    i: usize,
+    _i: usize,
     slot: *mut c_void,
     held_bytes: *mut u64,
     arg: *mut c_void,
 ) -> bool {
     let ctx: *mut RarPackCtx = arg.cast::<RarPackCtx>();
     let w: *mut RarPackWork = slot.cast::<RarPackWork>();
+    let mut raw = (*w).comp;
     buf_init(&raw mut (*w).comp);
-    let mut raw = KramBuf::EMPTY;
-    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error compressing file for RAR5: %s\n"),
-            (*(*(*ctx).list).items.wrapping_add(i)).full_path
-        );
-        buf_free(&raw mut raw);
-        return false;
-    }
     (*w).raw_size = raw.len as u64;
     (*w).crc = kram_crc32(raw.data, raw.len);
     (*w).method = 0u8;
@@ -1400,7 +1718,9 @@ unsafe extern "C" fn pipe_rar5_compress(
             row = 0;
         }
         let mut c = alloc::vec::Vec::new();
-        if !rar5_compress(
+        if raw.len as u64 >= KRAM_BIG_FILE && kram_looks_packed(raw.bytes(), 17 + i32::from(db)) {
+            kram_prog_span_add((*ctx).span, raw.len as u64);
+        } else if !rar5_compress(
             raw.data,
             raw.len,
             db,
@@ -1598,6 +1918,8 @@ pub(crate) unsafe fn rar_arc_pack_list(
             costs,
             budget,
             SlotOps {
+                remote: fl.remote,
+                read: pipe_rar5_read,
                 produce: pipe_rar5_compress,
                 emit: pipe_rar5_emit,
                 cleanup: pipe_rar5_free,
@@ -2333,6 +2655,21 @@ unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
         );
         return false;
     }
+    if rar_read_headers(r) {
+        return true;
+    }
+    if !kram_input_report(&raw const (*r).input, cstr!("RAR"), path) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: invalid RAR archive: %s\n"),
+            path
+        );
+    }
+    rar_close(r);
+    false
+}
+
+unsafe fn rar_read_headers(r: *mut RarReader) -> bool {
     let scan: usize = if (*r).input.len > 65536usize {
         65536usize
     } else {
@@ -2381,12 +2718,6 @@ unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
             }
         }
     }
-    fprintf!(
-        error_stream(),
-        cstr!("Error: invalid RAR archive: %s\n"),
-        path
-    );
-    rar_close(r);
     false
 }
 
@@ -2405,8 +2736,21 @@ unsafe fn rar_crc_matches(ver: i32, e: *mut RarEntry, crc: u32) -> bool {
     false
 }
 
-unsafe fn rar_copy_stored(r#in: *mut KramInput, ver: i32, e: *mut RarEntry, path: *mut i8) -> bool {
-    if (*e).comp_size != (*e).unp_size {
+// An entry is big if a window takes less memory than the whole file would.
+fn rar5_is_big(e: &RarEntry) -> bool {
+    e.method != 0 && e.comp_size.saturating_add(e.unp_size) > rar5_big_cost(e)
+}
+
+// Write a stored entry, or a big compressed one, while reading it. The file
+// gets its name only after the checksum matched.
+unsafe fn rar_copy_entry(
+    r#in: *mut KramInput,
+    ver: i32,
+    e: *mut RarEntry,
+    big: Option<&mut Rar5DecState>,
+    path: *mut i8,
+) -> bool {
+    if big.is_none() && (*e).comp_size != (*e).unp_size {
         return false;
     }
     if !(*e).has_crc && path.is_null() {
@@ -2417,8 +2761,11 @@ unsafe fn rar_copy_stored(r#in: *mut KramInput, ver: i32, e: *mut RarEntry, path
         );
         return false;
     }
+    // A header may claim any size. Believe it if the packed size fits.
+    let plausible = (*e).unp_size / 1024 < (*e).comp_size;
+    let size = if plausible { (*e).unp_size } else { 0 };
     let mut file: KramOutput = unsafe { core::mem::zeroed() };
-    if !path.is_null() && !kram_output_open(&raw mut file, path) {
+    if !path.is_null() && !kram_output_open_guarded(&raw mut file, path, size) {
         return false;
     }
     'fail: {
@@ -2427,13 +2774,17 @@ unsafe fn rar_copy_stored(r#in: *mut KramInput, ver: i32, e: *mut RarEntry, path
         } else {
             file.fp
         };
-        let Some(crc) = read_stored(
-            r#in,
-            (*e).data_offset,
-            (*e).unp_size as usize,
-            fp,
-            (*e).has_crc,
-        ) else {
+        let crc = match big {
+            Some(st) => rar5_decompress_big(st, r#in, &*e, fp),
+            None => read_stored(
+                r#in,
+                (*e).data_offset,
+                (*e).unp_size as usize,
+                fp,
+                (*e).has_crc,
+            ),
+        };
+        let Some(crc) = crc else {
             break 'fail;
         };
         if !rar_crc_matches(ver, e, crc) {
@@ -2473,9 +2824,7 @@ unsafe fn rar_read_entry(
         return false;
     }
     if (*e).is_dir {
-        return dir.is_null()
-            || kram_mkdirs_for_file(&raw mut dst as *mut i8)
-                && kram_mkdir(&raw mut dst as *mut i8);
+        return make_entry_folder(dir, dst.as_mut_ptr());
     }
     if (*e).is_encrypted {
         fprintf!(
@@ -2487,13 +2836,19 @@ unsafe fn rar_read_entry(
     }
     let buffered = cfg!(windows)
         && !dir.is_null()
-        && (*e).unp_size <= BUFFERED_ENTRY_LIMIT
+        && (*e).unp_size <= small_entry_limit(dir)
         && (*e).unp_size == (*e).comp_size;
-    if (*e).method == 0 && preview.is_null() && !buffered {
-        return rar_copy_stored(
+    // Solid entries need the history of the ones before them.
+    let big = ver == 5 && !keep_history && rar5_is_big(&*e);
+    if preview.is_null() && (big || (*e).method == 0 && !buffered) {
+        return rar_copy_entry(
             r#in,
             ver,
             e,
+            match decoder {
+                RarDecoder::V5(st5) if big => Some(st5),
+                _ => None,
+            },
             if !dir.is_null() {
                 dst.as_mut_ptr()
             } else {
@@ -2583,7 +2938,7 @@ unsafe fn rar_read_entry(
         ok = rar_crc_matches(ver, e, kram_crc32(out.data, out.len));
     }
     if ok && !dir.is_null() {
-        ok = write_verified(dst.as_mut_ptr(), out.bytes());
+        ok = write_verified(dir, dst.as_mut_ptr(), out.bytes());
     }
     if ok && !preview.is_null() {
         *preview = out;
@@ -2622,15 +2977,48 @@ unsafe extern "C" fn par_rar_unpack(i: usize, arg: *mut c_void) {
     *(*ctx).ok.add(i) = rc;
 }
 
+// How many of the next entries to work on together. A small entry counts with
+// all its bytes. A big one has a fixed cost, and never more of those are open
+// than there are workers. An entry over the budget runs by itself.
+fn rar_next_batch(entries: &[RarEntry], ver: i32, workers: u64, budget: u64) -> usize {
+    let (mut whole, mut big, mut most) = (0u64, 0u64, 0u64);
+    for (i, e) in entries.iter().enumerate() {
+        if ver == 5 && rar5_is_big(e) {
+            let cost = rar5_big_cost(e);
+            big += cost;
+            most = most.max(cost);
+        } else if e.method != 0 {
+            whole = whole.saturating_add(e.comp_size.saturating_add(e.unp_size));
+        }
+        if i != 0 && whole.saturating_add(big.min(most * workers)) > budget {
+            return i;
+        }
+    }
+    entries.len()
+}
+
 pub(crate) unsafe fn rar_arc_unpack(
     archive_path: *mut i8,
     output_dir_or_null: *mut i8,
     stats: *mut KramUnpackStats,
     quiet: bool,
 ) -> bool {
+    // The last archive may have gone to another drive.
+    #[cfg(windows)]
+    NO_GUARD.store(false, core::sync::atomic::Ordering::Relaxed);
     let t0: f64 = kram_now_sec();
     let mut r: RarReader = unsafe { core::mem::zeroed() };
     if !rar_open(&raw mut r, archive_path) {
+        return false;
+    }
+    if !scratch_names(
+        output_dir_or_null,
+        &mut (0..r.count).map(|i| {
+            let e = &*r.entries.add(i);
+            (e.name, e.is_dir)
+        }),
+    ) {
+        rar_close(&raw mut r);
         return false;
     }
     kram_input_prefetch(&raw mut r.input, r.count);
@@ -2694,25 +3082,14 @@ pub(crate) unsafe fn rar_arc_unpack(
             return false;
         }
         // Non-solid entries can decode in memory-budgeted parallel batches.
+        const WORKERS: i32 = 12;
+        let workers = kram_cpu_count().clamp(1, WORKERS) as u64;
         let budget: u64 = kram_format_budget(192u32);
         {
             let mut first: usize = 0;
             while first < r.count {
-                let mut end: usize = first;
-                let mut bytes: u64 = 0;
-                'cycle4: while end < r.count {
-                    let e: *mut RarEntry = r.entries.wrapping_add(end);
-                    let cost = if (*e).method != 0 {
-                        (*e).comp_size.saturating_add((*e).unp_size)
-                    } else {
-                        0
-                    };
-                    if end != first && (bytes >= budget || cost > budget - bytes) {
-                        break 'cycle4;
-                    }
-                    bytes += cost;
-                    end += 1usize;
-                }
+                let rest = core::slice::from_raw_parts(r.entries.add(first), r.count - first);
+                let end: usize = first + rar_next_batch(rest, r.ver, workers, budget);
                 let mut ctx: RarUnpackCtx = RarUnpackCtx {
                     input: &raw mut r.input,
                     ver: r.ver,
@@ -2722,7 +3099,7 @@ pub(crate) unsafe fn rar_arc_unpack(
                 };
                 parallel_entries(
                     end - first,
-                    12,
+                    WORKERS,
                     !output_dir_or_null.is_null(),
                     par_rar_unpack,
                     ptr::from_mut(&mut ctx).cast(),
@@ -2749,6 +3126,9 @@ pub(crate) unsafe fn rar_arc_unpack(
         free(ok.cast::<c_void>());
     }
     let ver: i32 = r.ver;
+    if !all_ok {
+        kram_input_report(&raw const r.input, cstr!("RAR"), archive_path);
+    }
     rar_close(&raw mut r);
     let elapsed: f64 = kram_now_sec() - t0;
     if !stats.is_null() {
@@ -2889,6 +3269,9 @@ pub(crate) unsafe fn rar_arc_list(archive_path: *mut i8, out: *mut KramArcListin
                     (*r.entries.wrapping_add(i)).comp_size;
                 (*(*out).entries.wrapping_add(i)).checksum = (*r.entries.wrapping_add(i)).crc32;
                 (*(*out).entries.wrapping_add(i)).is_dir = (*r.entries.wrapping_add(i)).is_dir;
+                (*(*out).entries.wrapping_add(i)).offset =
+                    (*r.entries.wrapping_add(i)).data_offset as u64;
+                (*(*out).entries.wrapping_add(i)).how = rar_how(&*r.entries.wrapping_add(i), r.ver);
                 if (*r.entries.wrapping_add(i)).method == 0 {
                     snprintf!(
                         &raw mut (*(*out).entries.wrapping_add(i)).method as *mut i8,
@@ -2912,6 +3295,193 @@ pub(crate) unsafe fn rar_arc_list(archive_path: *mut i8, out: *mut KramArcListin
     }
     rar_close(&raw mut r);
     true
+}
+
+const RAR_HAS_CRC: u32 = 1 << 21;
+const RAR_SOLID: u32 = 1 << 22;
+const RAR_ENCRYPTED: u32 = 1 << 23;
+const RAR_V5: u32 = 1 << 24;
+
+// The method, version and dictionary size (a power of two) share a word.
+fn rar_how(e: &RarEntry, ver: i32) -> u32 {
+    let flag = |set: bool, bit: u32| if set { bit } else { 0 };
+    u32::from(e.method)
+        | u32::from(e.unp_ver) << 8
+        | e.dict_size.trailing_zeros() << 16
+        | flag(e.has_crc, RAR_HAS_CRC)
+        | flag(e.is_solid, RAR_SOLID)
+        | flag(e.is_encrypted, RAR_ENCRYPTED)
+        | flag(ver == 5, RAR_V5)
+}
+
+// Read a listed file of up to 256 MiB without its header. Only a solid one
+// needs the files before it.
+pub(crate) unsafe fn rar_read_listed(
+    solid: &mut Option<Box<RarSolid>>,
+    input: *mut KramInput,
+    item: &KramListEntry,
+    out: *mut KramBuf,
+) -> bool {
+    if item.how & RAR_SOLID != 0 {
+        return rar_read_solid(solid, input, item, out);
+    }
+    let mut e = RarEntry {
+        name: item.path,
+        comp_size: item.packed_size,
+        unp_size: item.raw_size,
+        crc32: item.checksum,
+        data_offset: item.offset as usize,
+        method: item.how as u8,
+        unp_ver: (item.how >> 8) as u8,
+        dict_size: 1 << (item.how >> 16 & 31),
+        has_crc: item.how & RAR_HAS_CRC != 0,
+        is_dir: false,
+        is_solid: false,
+        is_encrypted: item.how & RAR_ENCRYPTED != 0,
+    };
+    if e.unp_size > 256 << 20 {
+        return false;
+    }
+    let (mut st4, mut st5);
+    let decoder = if item.how & RAR_V5 != 0 {
+        st5 = Rar5DecState::new();
+        RarDecoder::V5(&mut st5)
+    } else {
+        st4 = Rar4DecState::new();
+        RarDecoder::V4(&mut st4)
+    };
+    rar_read_entry(input, &raw mut e, decoder, false, ptr::null_mut(), out)
+}
+
+// The headers and decoder of a solid archive. The next preview goes on from
+// here instead of unpacking everything before its file again.
+pub(crate) struct RarSolid {
+    r: RarReader,
+    st5: Rar5DecState,
+    st4: Rar4DecState,
+    // The dictionary has every file before this one. usize::MAX means that it
+    // cannot be used.
+    next: usize,
+    header_bytes: usize,
+}
+
+impl RarSolid {
+    unsafe fn reset_decoder(&mut self) {
+        free(self.st5.win.cast());
+        free(self.st4.win.cast());
+        self.st5 = Rar5DecState::new();
+        self.st4 = Rar4DecState::new();
+        self.next = usize::MAX;
+    }
+
+    unsafe fn read(&mut self, item: &KramListEntry, stop: *const i32, out: *mut KramBuf) -> bool {
+        let entries = core::slice::from_raw_parts_mut(self.r.entries, self.r.count);
+        let Some(target) = entries
+            .iter()
+            .position(|e| !e.is_dir && e.data_offset as u64 == item.offset)
+        else {
+            return false;
+        };
+        // Rewind to the entry that starts the chain, unless the decoder is
+        // already somewhere between there and the wanted entry.
+        let mut first = target;
+        while first > 0 && (entries[first].is_dir || entries[first].is_solid) {
+            first -= 1;
+        }
+        if self.next > first && self.next <= target {
+            first = self.next;
+        } else {
+            self.reset_decoder();
+        }
+        for (i, e) in entries.iter_mut().enumerate().take(target + 1).skip(first) {
+            if e.is_dir {
+                continue;
+            }
+            // A preview that ends between two entries can be continued.
+            if kram_stopped(stop) {
+                self.next = i;
+                return false;
+            }
+            self.next = usize::MAX;
+            let mut data = KramBuf::EMPTY;
+            let decoder = if self.r.ver == 5 {
+                RarDecoder::V5(&mut self.st5)
+            } else {
+                RarDecoder::V4(&mut self.st4)
+            };
+            if e.unp_size > 256 << 20
+                || !rar_read_entry(
+                    &raw mut self.r.input,
+                    e,
+                    decoder,
+                    true,
+                    ptr::null_mut(),
+                    &raw mut data,
+                )
+            {
+                return false;
+            }
+            self.next = i + 1;
+            if i == target {
+                *out = data;
+                return true;
+            }
+            buf_free(&raw mut data);
+        }
+        false
+    }
+}
+
+impl Drop for RarSolid {
+    fn drop(&mut self) {
+        unsafe {
+            self.reset_decoder();
+            rar_close(&raw mut self.r);
+        }
+    }
+}
+
+unsafe fn rar_read_solid(
+    solid: &mut Option<Box<RarSolid>>,
+    input: *mut KramInput,
+    item: &KramListEntry,
+    out: *mut KramBuf,
+) -> bool {
+    let known = solid.is_some();
+    let s = solid.get_or_insert_with(|| {
+        Box::new(RarSolid {
+            r: core::mem::zeroed(),
+            st5: Rar5DecState::new(),
+            st4: Rar4DecState::new(),
+            next: usize::MAX,
+            header_bytes: 0,
+        })
+    });
+    // Borrow the open file for this call only.
+    s.r.input = *input;
+    let mut ok = known || rar_read_headers(&raw mut s.r) && s.r.count != 0;
+    if ok && !known {
+        s.header_bytes = core::slice::from_raw_parts(s.r.entries, s.r.count)
+            .iter()
+            .map(|e| size_of::<RarEntry>() + strlen(e.name) + 1)
+            .sum();
+    }
+    if ok {
+        // Finish an entry once it is started. Its data is needed for the next
+        // preview as well.
+        s.r.input.stop = ptr::null();
+        ok = s.read(item, (*input).stop, out);
+    }
+    s.r.input = core::mem::zeroed();
+    let window = if s.r.ver == 5 {
+        s.st5.win_size
+    } else {
+        RAR4_WIN_SIZE
+    };
+    if s.next == usize::MAX || (s.header_bytes + window) as u64 > kram_preview_limit() {
+        *solid = None;
+    }
+    ok
 }
 
 pub(crate) unsafe fn rar_arc_extract_one(
@@ -3118,6 +3688,198 @@ mod table_tests {
         assert!(over.is_empty());
     }
 
+    // One RAR5 file. Copies can start in the files before it.
+    struct Member {
+        raw: alloc::vec::Vec<u8>,
+        toks: alloc::vec::Vec<Rar5Tok>,
+        flags: u64,
+        dict_bits: u64,
+        extra: &'static [u8],
+    }
+
+    impl Member {
+        fn text(text: &[u8]) -> Self {
+            let toks = text.iter().map(|&b| Rar5Tok {
+                lsym: u16::from(b),
+                len: 0,
+                dist: 0,
+            });
+            Self {
+                raw: text.to_vec(),
+                toks: toks.collect(),
+                flags: 4,
+                dict_bits: 0,
+                extra: &[],
+            }
+        }
+
+        // A solid file: some text, then bytes from the given distance back.
+        fn copy(text: &[u8], before: &[u8], dist: usize, len: usize) -> Self {
+            let mut file = Self::text(text);
+            let mut all = [before, text].concat();
+            for _ in 0..len {
+                all.push(all[all.len() - dist]);
+            }
+            file.raw = all.split_off(before.len());
+            let bonus = usize::from(dist > 256);
+            file.toks.push(Rar5Tok {
+                lsym: 262 + rar5_len_to_slot((len - bonus) as u32).slot as u16,
+                len: (len - bonus) as u16,
+                dist: dist as u32,
+            });
+            file
+        }
+    }
+
+    unsafe fn rar5_archive(files: &[(&str, bool, Member)]) -> alloc::vec::Vec<u8> {
+        let mut out = KramBuf::EMPTY;
+        out.append(b"Rar!\x1a\x07\x01\0");
+        rar5_append_block(&mut out, [1, 0, 0].as_mut_ptr(), 3);
+        for (name, solid, file) in files {
+            let mut packed = alloc::vec::Vec::new();
+            assert!(file.toks.is_empty() || rar5_emit_block(&mut packed, 65536, &file.toks, true));
+            let mut head = KramBuf::EMPTY;
+            for value in [2, 3, file.extra.len(), packed.len()] {
+                head.write_varint(value as u64);
+            }
+            for value in [file.flags, file.raw.len() as u64, 0] {
+                head.write_varint(value);
+            }
+            let crc = kram_crc32(file.raw.as_ptr().cast_mut(), file.raw.len());
+            head.append(&crc.to_le_bytes());
+            let solid = if *solid { 64 } else { 0 };
+            for value in [3 << 7 | solid | file.dict_bits << 10, 0, name.len() as u64] {
+                head.write_varint(value);
+            }
+            head.append(name.as_bytes());
+            head.append(file.extra);
+            rar5_append_block(&mut out, head.data, head.len);
+            buf_free(&mut head);
+            out.append(&packed);
+        }
+        rar5_append_block(&mut out, [5, 0, 0].as_mut_ptr(), 3);
+        out.take_vec()
+    }
+
+    // What the desktop knows about an archive, and what it keeps for it.
+    struct Preview {
+        path: alloc::ffi::CString,
+        listing: KramArcListing,
+        solid: Option<Box<RarSolid>>,
+        stop: i32,
+    }
+
+    impl Preview {
+        unsafe fn new(name: &str, archive: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!("kram-{name}-{}", std::process::id()));
+            std::fs::write(&path, archive).unwrap();
+            let mut preview = Self {
+                path: alloc::ffi::CString::new(path.to_str().unwrap()).unwrap(),
+                listing: core::mem::zeroed(),
+                solid: None,
+                stop: 0,
+            };
+            assert!(rar_arc_list(
+                preview.path.as_ptr().cast_mut(),
+                &mut preview.listing
+            ));
+            preview
+        }
+
+        unsafe fn read(&mut self, i: usize) -> Option<alloc::vec::Vec<u8>> {
+            let mut input = core::mem::zeroed();
+            assert!(kram_input_open(&mut input, self.path.as_ptr().cast_mut()));
+            input.stop = &self.stop;
+            let entry = &*self.listing.entries.add(i);
+            let mut out = KramBuf::EMPTY;
+            let ok = rar_read_listed(&mut self.solid, &mut input, entry, &mut out);
+            kram_input_close(&mut input);
+            ok.then(|| out.take_vec())
+        }
+    }
+
+    impl Drop for Preview {
+        fn drop(&mut self) {
+            unsafe { kram_arc_listing_free(&mut self.listing) };
+            let _ = std::fs::remove_file(self.path.to_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn solid_previews_go_on_where_the_last_one_ended() {
+        // Three files share a dictionary, with a folder between them. Two
+        // more start a new one.
+        let a = Member::text(b"The first file has some words in it.");
+        let b = Member::copy(b"Again: ", &a.raw, a.raw.len() + 7, 30);
+        let before_c = [a.raw.as_slice(), &b.raw].concat();
+        let c = Member::copy(b"", &before_c, before_c.len(), 60);
+        let d = Member::text(b"Nothing before this one is needed.");
+        let e = Member::copy(b"But here: ", &d.raw, d.raw.len() + 10, 20);
+        let texts = [&a, &b, &b, &c, &d, &e].map(|file| file.raw.clone());
+        assert_eq!(texts[1], b"Again: The first file has some words ");
+        assert_eq!(texts[5], b"But here: Nothing before this ");
+        let mut folder = Member::text(b"");
+        folder.flags = 1 | 4;
+        unsafe {
+            let archive = rar5_archive(&[
+                ("a", false, a),
+                ("b", true, b),
+                ("folder", true, folder),
+                ("c", true, c),
+                ("d", false, d),
+                ("e", true, e),
+            ]);
+            let mut preview = Preview::new("solid", &archive);
+            for i in [3, 1, 3, 5, 4, 0, 1, 5, 3] {
+                assert_eq!(preview.read(i).as_ref(), Some(&texts[i]), "file {i}");
+            }
+
+            // Go on after b. A new start would now fail on the first file.
+            assert!(preview.read(1).is_some());
+            let solid = preview.solid.as_mut().unwrap();
+            assert_eq!(solid.next, 2);
+            (*solid.r.entries).crc32 ^= 1;
+            // Stopping keeps the place, too.
+            preview.stop = 1;
+            assert!(preview.read(3).is_none());
+            preview.stop = 0;
+            assert_eq!(preview.read(3).as_ref(), Some(&texts[3]));
+            // After a failure, nothing of the old state is used again.
+            assert!(preview.read(1).is_none());
+            assert!(preview.solid.is_none());
+            assert_eq!(preview.read(1).as_ref(), Some(&texts[1]));
+        }
+    }
+
+    #[test]
+    fn solid_previews_refuse_damage_and_large_dictionaries_are_not_kept() {
+        let mut a = Member::text(b"The first file has some words in it.");
+        let mut b = Member::copy(b"Again: ", &a.raw, a.raw.len() + 7, 30);
+        let text = b.raw.clone();
+        (a.dict_bits, b.dict_bits) = (10, 10); // 128 MiB
+        unsafe {
+            let mut archive = rar5_archive(&[("a", false, a), ("b", true, b)]);
+            let mut preview = Preview::new("large", &archive);
+            assert_eq!(preview.read(1), Some(text));
+            assert!(preview.solid.is_none());
+            // Damage in the first file also makes the second one wrong.
+            let first = &*preview.listing.entries;
+            let end = (first.offset + first.packed_size) as usize;
+            archive[end - 1] ^= 0x80;
+            drop(preview);
+            let mut preview = Preview::new("damaged", &archive);
+            assert!(preview.read(0).is_none());
+            assert!(preview.read(1).is_none());
+
+            // The extra record alone marks a file as encrypted.
+            let mut secret = Member::text(b"secret");
+            secret.extra = &[1, 1];
+            let archive = rar5_archive(&[("a", false, secret)]);
+            let mut preview = Preview::new("secret", &archive);
+            assert!(preview.read(0).is_none());
+        }
+    }
+
     #[test]
     fn both_repeat_widths_and_previous_table_deltas() {
         // A 1, three copies, a 2, eleven copies, four zeros, then a
@@ -3139,6 +3901,231 @@ mod table_tests {
             let mut table = [7; 8];
             assert!(!decode(&[first, 0], &mut table).0);
             assert_eq!(table, [7; 8]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn noise(len: usize, mut seed: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn entry(comp_size: u64, unp_size: u64, dict_size: usize) -> RarEntry {
+        RarEntry {
+            comp_size,
+            unp_size,
+            dict_size,
+            method: 3,
+            ..unsafe { core::mem::zeroed() }
+        }
+    }
+
+    unsafe fn through_window(packed: &mut [u8], e: &RarEntry) -> Option<u32> {
+        let mut input: KramInput = core::mem::zeroed();
+        input.cache = packed.as_mut_ptr();
+        input.len = packed.len();
+        input.end = packed.len();
+        rar5_decompress_big(&mut Rar5DecState::new(), &mut input, e, ptr::null_mut())
+    }
+
+    unsafe fn as_a_whole(packed: &mut [u8], e: &RarEntry) -> Option<u32> {
+        let input = KramBuf {
+            data: packed.as_mut_ptr(),
+            len: packed.len(),
+            cap: packed.len(),
+        };
+        let mut out = KramBuf::EMPTY;
+        let ok = rar5_decompress(&mut Rar5DecState::new(), &input, e, false, &mut out);
+        let crc = ok.then(|| kram_crc32(out.data, out.len));
+        buf_free(&mut out);
+        crc
+    }
+
+    #[test]
+    fn window_and_whole_file_agree() {
+        // Copy from the far end of the dictionary. The content is longer than
+        // the window and its packed bytes take several reads.
+        const DICT: usize = 128 << 10;
+        let mut data = noise((11 << 20) + 5, 1);
+        for at in (DICT..data.len() - 5000).step_by(9001) {
+            let from = at - DICT + at % 3;
+            data.copy_within(from..from + 4000 + at % 1000, at);
+        }
+        let mut packed = Vec::new();
+        unsafe {
+            assert!(rar5_compress(
+                data.as_mut_ptr(),
+                data.len(),
+                0,
+                32,
+                0,
+                &mut packed,
+                ptr::null_mut(),
+            ));
+            assert!(packed.len() > 2 * RAR5_READ && packed.len() < data.len() / 3 * 2);
+            let e = entry(packed.len() as u64, data.len() as u64, DICT);
+            assert!(rar5_window_size(&e) < data.len());
+            let crc = Some(kram_crc32(data.as_mut_ptr(), data.len()));
+            assert_eq!(as_a_whole(&mut packed, &e), crc);
+            assert_eq!(through_window(&mut packed, &e), crc);
+            // Damage must have the same outcome too.
+            for i in 0..40 {
+                let at = packed.len() / 41 * (i + 1) + i;
+                packed[at] ^= 1 << (i % 8);
+                let found = through_window(&mut packed, &e);
+                assert_ne!(found, crc);
+                assert_eq!(found, as_a_whole(&mut packed, &e));
+                packed[at] ^= 1 << (i % 8);
+            }
+            for cut in [1, 2, 700_000, packed.len() - 1] {
+                let len = packed.len() - cut;
+                let short = entry(len as u64, data.len() as u64, DICT);
+                assert_eq!(through_window(&mut packed[..len], &short), None);
+            }
+        }
+    }
+
+    #[test]
+    fn filters_reach_across_steps() {
+        // Every other byte may start an x86 or an ARM call.
+        let mut raw = noise((13 << 20) + 77, 2);
+        for i in (0..raw.len()).step_by(2) {
+            raw[i] = 0xe8 + raw[i] % 4;
+        }
+        const MIB: u64 = 1 << 20;
+        let filters: Vec<Rar5Filter> = [
+            // The longest block, one right behind it, and tiny ones.
+            (0, 4 * MIB, 0, 3),
+            (4 * MIB, 65536, 1, 0),
+            (4 * MIB + 65536, 5, 2, 0),
+            (4 * MIB + 65541, 1, 0, 1),
+            // Unaligned, and longer than a step.
+            (5 * MIB + 4095, 4 * MIB, 2, 0),
+            // Two on the same bytes, a nested one and two that overlap.
+            (10 * MIB, 99_999, 3, 0),
+            (10 * MIB, 99_999, 0, 32),
+            (10 * MIB + 5, 77, 1, 0),
+            (11 * MIB + 1, 1_000_000, 0, 2),
+            (11 * MIB + 700_000, 1_000_000, 1, 0),
+            // Past the end of the file.
+            (13 * MIB, 4 * MIB, 0, 4),
+            (14 * MIB, 65536, 0, 1),
+        ]
+        .map(|(block_start, len, r#type, channels)| Rar5Filter {
+            block_start,
+            block_len: len as u32,
+            r#type,
+            channels,
+        })
+        .into();
+        let e = entry(1, raw.len() as u64, 128 << 10);
+        unsafe {
+            let mut expected = raw.clone();
+            for f in &filters {
+                rar5_apply_filter(f, expected.as_mut_ptr(), 0, expected.len());
+            }
+            let mut out = Rar5Out::window(&e, ptr::null_mut()).unwrap();
+            let (mut pos, mut declared) = (0, 0);
+            loop {
+                let (from, to) = (out.base + pos, out.base + out.stop);
+                while declared < filters.len() && filters[declared].block_start < to as u64 {
+                    out.filters.push(filters[declared]);
+                    declared += 1;
+                }
+                ptr::copy_nonoverlapping(raw[from..to].as_ptr(), out.data.add(pos), to - from);
+                pos = out.stop;
+                if pos == out.limit {
+                    break;
+                }
+                pos = out.advance(pos).unwrap();
+                // Matches need the bytes from before the filters.
+                let kept = core::slice::from_raw_parts(out.data, pos);
+                assert!(pos >= e.dict_size && kept == &raw[out.base..out.base + pos]);
+            }
+            assert!(out.base != 0 && out.cap <= rar5_window_size(&e));
+            assert!(out.save(pos));
+            assert_eq!(out.crc, kram_crc32(expected.as_mut_ptr(), expected.len()));
+
+            // No real filter holds back more than 4 MiB.
+            let mut out = Rar5Out::window(&e, ptr::null_mut()).unwrap();
+            out.filters.push(Rar5Filter {
+                block_start: 0,
+                block_len: 5 << 20,
+                r#type: 1,
+                channels: 0,
+            });
+            let mut pos = 0;
+            while let Some(next) = out.advance(pos) {
+                pos = out.stop.max(next);
+                assert!(pos < 5 << 20);
+            }
+        }
+    }
+
+    #[test]
+    fn x86_offsets_start_again_every_16_mib() {
+        for (at, offset) in [(5, 5), ((16 << 20) - 1, 0xff_ffff), (17 << 20, 1 << 20)] {
+            // The filter counts from behind the call byte.
+            let mut code = [0xe8, 0x56, 0x34, 0x12, 0, 0, 0, 0];
+            let filter = Rar5Filter {
+                block_start: at,
+                block_len: 8,
+                r#type: 1,
+                channels: 0,
+            };
+            unsafe { rar5_apply_filter(&filter, code.as_mut_ptr(), at as usize, 8) };
+            let target = 0x12_3456u32.wrapping_sub((offset + 1) % (16 << 20));
+            assert_eq!(code[1..5], target.to_le_bytes(), "{at}");
+        }
+    }
+
+    #[test]
+    fn huge_claims_take_no_memory() {
+        let mut packed = noise(5000, 3);
+        let e = entry(packed.len() as u64, 1 << 40, 2 << 30);
+        unsafe {
+            let out = Rar5Out::window(&e, ptr::null_mut()).unwrap();
+            assert!(out.size > 2 << 30 && out.cap == RAR5_STEP + RAR5_MAX_MATCH);
+            drop(out);
+            assert_eq!(through_window(&mut packed, &e), None);
+            let e = entry(packed.len() as u64, u64::MAX, 2 << 30);
+            assert_eq!(through_window(&mut packed, &e), None);
+        }
+    }
+
+    #[test]
+    fn batches_stay_in_the_memory_budget() {
+        const MIB: u64 = 1 << 20;
+        let next = |list: &[RarEntry], ver| rar_next_batch(list, ver, 12, 192 * MIB);
+        // A window for every worker fits, so there is no need to stop.
+        let big = entry(100 * MIB, 128 * MIB, 2 << 20);
+        assert!(12 * rar5_big_cost(&big) <= 192 * MIB);
+        assert_eq!(next(&[big; 40], 5), 40);
+        assert_eq!(rar_next_batch(&[big; 40], 5, 12, 32 * MIB), 2);
+        // RAR4 has no windows, and one entry always runs.
+        assert_eq!(next(&[big; 40], 4), 1);
+        assert_eq!(next(&[entry(MIB, 1 << 40, 1 << 30); 40], 5), 1);
+        let small = entry(MIB, 2 * MIB, 2 << 20);
+        assert_eq!(next(&[small; 100], 5), 64);
+        let rest = (192 * MIB - rar5_big_cost(&big)) / (3 * MIB);
+        let mixed = [[big; 1].as_slice(), &[small; 100]].concat();
+        assert_eq!(next(&mixed, 5), 1 + rest as usize);
+        // No batch is shorter than with whole files in memory.
+        for dict in 17..32 {
+            for size in 1..200 {
+                let e = entry(size * MIB / 2, size * MIB, 1 << dict);
+                let whole = 192 * MIB / (e.comp_size + e.unp_size);
+                assert!(next(&[e; 50], 5) as u64 >= whole.clamp(1, 50));
+            }
         }
     }
 }

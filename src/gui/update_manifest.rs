@@ -201,6 +201,12 @@ fn parse<'a>(bytes: &'a [u8], version: &[u8], size: u64) -> Option<Manifest<'a>>
     })
 }
 
+/// The version and size a saved record names. Only `verify` can accept them.
+pub(crate) fn claims(bytes: &[u8]) -> Option<(&[u8], u64)> {
+    let mut lines = bytes.split(|&b| b == b'\n').skip(1);
+    Some((lines.next()?, decimal(lines.nth(1)?)?))
+}
+
 pub(crate) fn verify(bytes: &[u8], version: &[u8], size: u64) -> Option<[u8; 32]> {
     verify_against(bytes, version, size, CURRENT_VERSION)
 }

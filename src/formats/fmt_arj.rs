@@ -1192,7 +1192,7 @@ unsafe fn arj_write_bytes(
     len: usize,
     written: *mut u64,
 ) -> bool {
-    if len != 0 && fwrite(data, 1usize, len, fp) != len {
+    if !kram_write_parts(fp, data.cast(), len) {
         return false;
     }
     *written += len as u64;
@@ -1239,29 +1239,37 @@ unsafe fn arj_write_header(
     *out = KramBuf::from_vec(header);
 }
 
+// The bytes stay in the slot until they are compressed.
+unsafe extern "C" fn pipe_arj_read(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
+    let file = &*(*(*arg.cast::<ArjPackCtx>()).list).items.add(i);
+    let raw = &mut (*slot.cast::<ArjPackWork>()).comp;
+    if !read_input(file, raw) || raw.len > u32::MAX as usize {
+        fprintf!(
+            error_stream(),
+            cstr!("Error compressing file for ARJ: %s\n"),
+            file.full_path
+        );
+        return false;
+    }
+    true
+}
+
 unsafe extern "C" fn pipe_arj_compress(
-    i: usize,
+    _i: usize,
     slot: *mut c_void,
     held_bytes: *mut u64,
     arg: *mut c_void,
 ) -> bool {
     let ctx: *mut ArjPackCtx = arg.cast::<ArjPackCtx>();
     let w: *mut ArjPackWork = slot.cast::<ArjPackWork>();
+    let mut raw = (*w).comp;
     buf_init(&raw mut (*w).comp);
-    let mut raw = KramBuf::EMPTY;
-    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) || raw.len > u32::MAX as usize {
-        fprintf!(
-            error_stream(),
-            cstr!("Error compressing file for ARJ: %s\n"),
-            (*(*(*ctx).list).items.wrapping_add(i)).full_path
-        );
-        buf_free(&raw mut raw);
-        return false;
-    }
     (*w).raw_size = raw.len as u32;
     (*w).crc = kram_crc32(raw.data, raw.len);
     (*w).method = 0u8;
-    if raw.len > 0usize {
+    if raw.len as u64 >= KRAM_BIG_FILE && kram_looks_packed(raw.bytes(), 15) {
+        kram_prog_span_add((*ctx).span, raw.len as u64);
+    } else if raw.len > 0usize {
         let initial = raw.len.div_ceil(8).max(64).min(raw.len);
         let mut c = Vec::with_capacity(initial);
         let fast = (*ctx).mode == MODE_FAST;
@@ -1401,6 +1409,8 @@ pub(crate) unsafe fn arj_arc_pack_list(
             costs,
             kram_format_budget(192u32),
             SlotOps {
+                remote: fl.remote,
+                read: pipe_arj_read,
                 produce: pipe_arj_compress,
                 emit: pipe_arj_emit,
                 cleanup: pipe_arj_free,
@@ -1673,11 +1683,13 @@ unsafe fn arj_open(r: *mut ArjReader, path: *mut i8) -> bool {
     if arj_parse_archive(r) {
         return true;
     }
-    fprintf!(
-        error_stream(),
-        cstr!("Error: invalid ARJ archive: %s\n"),
-        path
-    );
+    if !kram_input_report(&raw const (*r).input, cstr!("ARJ"), path) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: invalid ARJ archive: %s\n"),
+            path
+        );
+    }
     arj_close(r);
     false
 }
@@ -1737,9 +1749,7 @@ unsafe fn arj_read_entry(
         return false;
     }
     if (*e).file_type as i32 == 3 {
-        return dir.is_null()
-            || kram_mkdirs_for_file(&raw mut dst as *mut i8)
-                && kram_mkdir(&raw mut dst as *mut i8);
+        return make_entry_folder(dir, dst.as_mut_ptr());
     }
     if (*e).flags as i32 & 1 != 0 {
         fprintf!(
@@ -1759,7 +1769,7 @@ unsafe fn arj_read_entry(
         return false;
     }
     let buffered =
-        cfg!(windows) && !dir.is_null() && u64::from((*e).orig_size) <= BUFFERED_ENTRY_LIMIT;
+        cfg!(windows) && !dir.is_null() && u64::from((*e).orig_size) <= small_entry_limit(dir);
     if (*e).method == 0 {
         if (*e).comp_size != (*e).orig_size {
             return false;
@@ -1791,7 +1801,7 @@ unsafe fn arj_read_entry(
             return false;
         }
         if buffered {
-            return write_verified(dst.as_mut_ptr(), &bytes);
+            return write_verified(dir, dst.as_mut_ptr(), &bytes);
         }
         *preview = KramBuf::from_vec(bytes);
         return true;
@@ -1806,7 +1816,7 @@ unsafe fn arj_read_entry(
             if let Some((data, crc)) = arj_decode_contiguous(&mut bits, (*e).method, size) {
                 if arj_crc_matches(e, crc) {
                     if buffered {
-                        return write_verified(dst.as_mut_ptr(), &data);
+                        return write_verified(dir, dst.as_mut_ptr(), &data);
                     } else if !preview.is_null() {
                         *preview = KramBuf::from_vec(data);
                         true
@@ -1873,6 +1883,16 @@ pub(crate) unsafe fn arj_arc_unpack(
     if !arj_open(&raw mut r, archive_path) {
         return false;
     }
+    if !scratch_names(
+        output_dir_or_null,
+        &mut (0..r.count).map(|i| {
+            let e = &*r.entries.add(i);
+            (e.name, e.file_type == 3)
+        }),
+    ) {
+        arj_close(&raw mut r);
+        return false;
+    }
     kram_input_prefetch(&raw mut r.input, r.count);
     let ok: *mut bool = (if r.count != 0 {
         calloc(r.count, size_of::<bool>())
@@ -1934,6 +1954,9 @@ pub(crate) unsafe fn arj_arc_unpack(
         }
     }
     free(ok.cast::<c_void>());
+    if !all_ok {
+        kram_input_report(&raw const r.input, cstr!("ARJ"), archive_path);
+    }
     arj_close(&raw mut r);
     let elapsed: f64 = kram_now_sec() - t0;
     if !stats.is_null() {
@@ -2079,6 +2102,8 @@ pub(crate) unsafe fn arj_arc_list(archive_path: *mut i8, out: *mut KramArcListin
             (*item).packed_size = (*e).comp_size as u64;
             (*item).checksum = (*e).crc32;
             (*item).is_dir = (*e).file_type as i32 == 3;
+            (*item).offset = (*e).data_offset as u64;
+            (*item).how = u32::from((*e).method) | u32::from((*e).flags) << 8;
             arj_method_name(
                 (*e).method,
                 &raw mut (*item).method as *mut i8,
@@ -2092,6 +2117,25 @@ pub(crate) unsafe fn arj_arc_list(archive_path: *mut i8, out: *mut KramArcListin
     }
     arj_close(&raw mut r);
     true
+}
+
+// Read a listed file of up to 256 MiB without its header.
+pub(crate) unsafe fn arj_read_listed(
+    input: *mut KramInput,
+    item: &KramListEntry,
+    out: *mut KramBuf,
+) -> bool {
+    let mut e = ArjEntry {
+        name: item.path,
+        method: item.how as u8,
+        flags: (item.how >> 8) as u8,
+        file_type: 0,
+        comp_size: item.packed_size as u32,
+        orig_size: item.raw_size as u32,
+        crc32: item.checksum,
+        data_offset: item.offset as usize,
+    };
+    e.orig_size <= 256 << 20 && arj_read_entry(input, &raw mut e, ptr::null_mut(), out)
 }
 
 pub(crate) unsafe fn arj_arc_extract_one(

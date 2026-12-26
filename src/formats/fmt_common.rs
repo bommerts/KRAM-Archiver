@@ -1,6 +1,10 @@
 use crate::*;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 const KRAM_MAX_FILES: u32 = 500000;
 const KRAM_PATH_CAP: i32 = 4096;
+// A thread that finds more folders than this on a share walks through them at
+// once. The list of folders to look into later cannot grow without limit.
+const MAX_WAITING_FOLDERS: usize = if cfg!(test) { 12 } else { 1 << 16 };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -12,8 +16,12 @@ pub(crate) struct HuffNode {
 }
 
 pub(crate) unsafe fn kram_input_open(input: *mut KramInput, path: *mut i8) -> bool {
+    kram_input_open_file(input, kram_open_read(path))
+}
+
+// Takes over the file and closes it on failure.
+pub(crate) unsafe fn kram_input_open_file(input: *mut KramInput, file: *mut _iobuf) -> bool {
     *input = core::mem::zeroed();
-    let file = kram_open_read(path);
     if file.is_null() {
         return false;
     }
@@ -44,6 +52,25 @@ pub(crate) unsafe fn kram_input_close(input: *mut KramInput) {
     free(old.cache.cast());
 }
 
+// A failed read always ends on the stream, which keeps its error flag. Report
+// it as such, because a lost share or a bad disk is not a damaged archive.
+pub(crate) unsafe fn kram_input_report(
+    input: *const KramInput,
+    format: *mut i8,
+    path: *mut i8,
+) -> bool {
+    let failed = ferror((*input).fp) != 0;
+    if failed {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: cannot read %s archive: %s\n"),
+            format,
+            path
+        );
+    }
+    failed
+}
+
 // During worker batches the header window is immutable. Each reader has
 // an independent file offset, with the locked stream as a fallback for
 // handles that cannot be reopened for overlapped reads.
@@ -64,6 +91,9 @@ pub(crate) unsafe fn kram_input_read(
         ptr::copy_nonoverlapping(source.cache.add(offset - source.first), dst.cast(), n);
         return true;
     }
+    if !source.stop.is_null() {
+        return read_unless_stopped(source, offset, dst.cast(), n);
+    }
     #[cfg(windows)]
     if !source.offsets.is_null() && read_at(source.offsets, offset as u64, dst.cast(), n) {
         return true;
@@ -77,6 +107,29 @@ pub(crate) unsafe fn kram_input_read(
         && _fread_nolock(dst, 1, n, source.fp) == n;
     _unlock_file(source.fp);
     ok
+}
+
+// The desktop sets this flag when nobody waits for a preview any more.
+pub(crate) unsafe fn kram_stopped(stop: *const i32) -> bool {
+    use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+    !stop.is_null() && AtomicI32::from_ptr(stop.cast_mut()).load(Relaxed) != 0
+}
+
+// A slow share can need seconds for one large entry. Read it in steps, so
+// that a preview can end between them.
+unsafe fn read_unless_stopped(source: &KramInput, offset: usize, dst: *mut u8, n: usize) -> bool {
+    if _fseeki64(source.fp, offset as i64, 0) != 0 {
+        return false;
+    }
+    let mut done = 0;
+    while done < n {
+        let step = (n - done).min(1 << 20);
+        if kram_stopped(source.stop) || fread(dst.add(done).cast(), 1, step, source.fp) != step {
+            return false;
+        }
+        done += step;
+    }
+    true
 }
 
 pub(crate) unsafe fn kram_input_view(input: *mut KramInput, offset: usize, n: usize) -> *mut u8 {
@@ -95,6 +148,30 @@ pub(crate) unsafe fn kram_input_view(input: *mut KramInput, offset: usize, n: us
     (*input).cache.add(offset - (*input).first)
 }
 
+// Keep one range in memory with a single read. Views inside it then need
+// no more I/O. The caller bounds the size. On failure nothing changes, and
+// the smaller header window still works.
+pub(crate) unsafe fn kram_input_hold(input: *mut KramInput, start: usize, end: usize) -> bool {
+    if start >= (*input).first && end <= (*input).end {
+        return true;
+    }
+    // A later view elsewhere refills this buffer with a header window.
+    let size = end - start;
+    let data = malloc(size.max(KRAM_HEADER_WINDOW as usize));
+    if data.is_null() {
+        return false;
+    }
+    if !kram_input_read(input, start, data, size) {
+        free(data);
+        return false;
+    }
+    free((*input).cache.cast());
+    (*input).cache = data.cast();
+    (*input).first = start;
+    (*input).end = end;
+    true
+}
+
 pub(crate) unsafe fn kram_input_prefetch(input: *mut KramInput, entries: usize) {
     let len = (*input).len;
     if (*input).first == 0 && (*input).end == len {
@@ -105,18 +182,9 @@ pub(crate) unsafe fn kram_input_prefetch(input: *mut KramInput, entries: usize) 
         && len <= 8192 * entries
         && len <= 8 * 1024 * 1024
         && len <= (kram_format_budget(128) / 16) as usize
+        && kram_input_hold(input, 0, len)
     {
-        let data = malloc(len);
-        if !data.is_null() {
-            if kram_input_read(input, 0, data, len) {
-                free((*input).cache.cast());
-                (*input).cache = data.cast();
-                (*input).first = 0;
-                (*input).end = len;
-                return;
-            }
-            free(data);
-        }
+        return;
     }
     #[cfg(windows)]
     if entries > 1 && (*input).offsets.is_null() {
@@ -241,6 +309,112 @@ unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
     arc_fmt_from_ext(path)
 }
 
+// Big files get a quick look before the slow compressors start on them, and
+// ZIP packs them in pieces. Smaller files are done before that pays off.
+pub(crate) const KRAM_BIG_FILE: u64 = 4 << 20;
+// Compression has to save at least one byte in this many to be worth it.
+pub(crate) const KRAM_WORTHWHILE: usize = 1000;
+
+// Video, photos, installers and encrypted files are packed already. Trying
+// to shrink them again used to take nearly all the time. A fast Zstandard
+// pass finds repeats. Deflate on a small part of every MiB finds the short
+// or uneven patterns that Zstandard skips. Both notice less than the full
+// compressors do, so even a tiny saving here means that packing is worth it.
+pub(crate) unsafe fn kram_looks_packed(data: &[u8], window_log: i32) -> bool {
+    const PART: usize = 1 << 20;
+    const SAMPLE: usize = 32 << 10;
+    let enough = data.len() / KRAM_WORTHWHILE;
+    let room = ZSTD_CStreamOutSize();
+    let mut out = alloc::vec::Vec::<u8>::with_capacity(room);
+    let zstd = ZSTD_createCCtx();
+    if zstd.is_null() {
+        return false;
+    }
+    ZSTD_CCtx_setParameter(zstd, ZSTD_c_compressionLevel, 1);
+    ZSTD_CCtx_setParameter(zstd, ZSTD_c_windowLog, window_log);
+    let block = (128 << 10).min(1 << window_log);
+    let (mut seen, mut packed, mut saved) = (0, 0, 0);
+    for part in data.chunks(block) {
+        // Whole blocks come out at once. The rest has to be asked for. It
+        // counts, because many packed files end with a plain list of names.
+        let mode = if part.len() == block {
+            ZSTD_e_continue
+        } else {
+            ZSTD_e_end
+        };
+        let mut input = ZSTD_inBuffer_s {
+            src: part.as_ptr().cast_mut().cast(),
+            size: part.len(),
+            pos: 0,
+        };
+        while input.pos < part.len() {
+            let mut output = ZSTD_outBuffer_s {
+                dst: out.as_mut_ptr().cast(),
+                size: room,
+                pos: 0,
+            };
+            if ZSTD_isError(ZSTD_compressStream2(zstd, &mut output, &mut input, mode)) != 0 {
+                ZSTD_freeCCtx(zstd);
+                return false;
+            }
+            packed += output.pos;
+        }
+        seen += part.len();
+        saved = seen.saturating_sub(packed);
+        // Most files that do shrink get here with their first block.
+        if saved >= enough {
+            break;
+        }
+    }
+    ZSTD_freeCCtx(zstd);
+    if saved >= enough {
+        return false;
+    }
+    let mut zs: z_stream_s = core::mem::zeroed();
+    if deflateInit2_(
+        &mut zs,
+        1,
+        8,
+        -15,
+        8,
+        0,
+        cstr!("1.4"),
+        size_of::<z_stream_s>() as i32,
+    ) != 0
+    {
+        return false;
+    }
+    for part in data.chunks(PART) {
+        // The middle says more than the edges, which often hold a header.
+        let n = part.len().min(SAMPLE);
+        zs.next_in = part[(part.len() - n) / 2..].as_ptr().cast_mut();
+        zs.avail_in = n as u32;
+        // This always fits. A sample cannot grow to four times its size.
+        zs.next_out = out.as_mut_ptr();
+        zs.avail_out = room as u32;
+        deflate(&mut zs, 2);
+        saved += n.saturating_sub(room - zs.avail_out as usize) * (part.len() / n);
+        if saved >= enough {
+            break;
+        }
+    }
+    deflateEnd(&mut zs);
+    saved < enough
+}
+
+// One huge write is slower than several, so send big entries in parts.
+pub(crate) unsafe fn kram_write_parts(fp: *mut _iobuf, data: *mut u8, len: usize) -> bool {
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(4 << 20);
+        if fwrite(data.add(at).cast(), 1, n, fp) != n {
+            return false;
+        }
+        at += n;
+    }
+    true
+}
+
 // ZIP, ARJ and RAR use the same reflected CRC-32 as XZ. Reuse its
 // vectorized implementation, including its native size_t length.
 #[inline]
@@ -254,6 +428,142 @@ pub(crate) unsafe fn kram_crc32_update(crc: u32, data: *mut u8, len: usize) -> u
         crc
     } else {
         lzma_crc32(data, len, crc)
+    }
+}
+
+// Bytes that nothing can make smaller, different for every seed.
+#[cfg(test)]
+pub(crate) fn noise(seed: u64, len: usize) -> alloc::vec::Vec<u8> {
+    let mut state = seed;
+    let mut bytes = alloc::vec::Vec::with_capacity(len + 8);
+    while bytes.len() < len {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        bytes.extend_from_slice(&(x ^ (x >> 31)).to_le_bytes());
+    }
+    bytes.truncate(len);
+    bytes
+}
+
+#[cfg(test)]
+mod quick_look_tests {
+    use super::*;
+
+    #[test]
+    fn only_data_that_cannot_shrink_looks_packed() {
+        let looks_packed = |bytes: &[u8]| unsafe { kram_looks_packed(bytes, 15) };
+        let packed = noise(1, 5 << 20);
+        assert!(looks_packed(&packed));
+        assert!(looks_packed(&packed[..1 << 20]));
+        assert!(looks_packed(&packed[..12345]));
+        assert!(!looks_packed(&[]));
+
+        let mut gap = packed.clone();
+        gap[(3 << 20) + 9..][..20000].fill(b' ');
+        assert!(!looks_packed(&gap));
+        let mut names = packed[..100_000].to_vec();
+        names.resize(120_000, b'n');
+        assert!(!looks_packed(&names));
+        assert!(unsafe { !kram_looks_packed(&names, 21) });
+
+        // A few values are more common. Only Deflate notices that.
+        let uneven: alloc::vec::Vec<_> = packed.iter().map(|byte| byte % 250).collect();
+        assert!(!looks_packed(&uneven));
+
+        // RAR can refer to bytes that are 1.5 MiB back. ZIP and ARJ cannot.
+        let mut repeats = packed;
+        repeats.copy_within((3 << 20) + 73..(3 << 20) + 73 + (512 << 10), (9 << 20) / 2);
+        assert!(looks_packed(&repeats));
+        assert!(unsafe { !kram_looks_packed(&repeats, 21) });
+    }
+}
+
+// A file of a conversion that waits in the scratch file. Its checksum proves
+// that these are still the bytes the unpacker checked.
+pub(crate) unsafe fn read_held(file: &KramInFile, data: *mut u8) -> bool {
+    let held = &*file.held;
+    let n = file.size as usize;
+    (n == 0 || read_at(held.scratch, held.at, data, n)) && kram_crc32(data, n) == held.crc32
+}
+
+pub(crate) unsafe fn read_input(file: &KramInFile, out: &mut KramBuf) -> bool {
+    if file.held.is_null() {
+        return read_input_file(file, out);
+    }
+    let len = file.size as usize;
+    let data = malloc(len + 1).cast::<u8>();
+    if data.is_null() || !read_held(file, data) {
+        free(data.cast());
+        return false;
+    }
+    *out = KramBuf {
+        data,
+        len,
+        cap: len + 1,
+    };
+    true
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use std::{ffi::CString, fs, string::String, vec::Vec};
+
+    // Everything the walk found, in the order of the finished list.
+    unsafe fn walk(inputs: &[CString], remote: bool) -> Option<Vec<(String, String, u64, u32)>> {
+        let paths: Vec<_> = inputs.iter().map(|p| p.as_ptr().cast_mut()).collect();
+        let mut list: KramInList = core::mem::zeroed();
+        let ok = if remote {
+            collect_remote(&paths, &mut list)
+        } else {
+            kram_collect_inputs_multi(&paths, &mut list)
+        };
+        assert!(!list.remote && list.folders.is_null());
+        let text = |p| String::from(core::ffi::CStr::from_ptr(p).to_str().unwrap());
+        let files = (0..list.count).map(|i| {
+            let file = &*list.items.add(i);
+            let full = text(file.full_path);
+            (text(file.rel_path), full, file.size, file.mtime_unix)
+        });
+        let mut files: Vec<_> = files.collect();
+        kram_in_list_free(&mut list);
+        files.sort();
+        ok.then_some(files)
+    }
+
+    #[test]
+    fn a_share_lists_the_same_files_as_a_local_folder() {
+        let root = std::env::temp_dir().join(std::format!("kram-walk-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for i in 0..40 {
+            let dir = root.join(std::format!("a{}/b{}/c", i % 7, i % 3));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(std::format!("{i}.txt")), &[7u8; 50][..i]).unwrap();
+        }
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::write(root.join("top.txt"), "top").unwrap();
+        let input = |name: &str| CString::new(root.join(name).to_str().unwrap()).unwrap();
+        unsafe {
+            for inputs in [
+                &[input("")][..],
+                &[input("top.txt")],
+                &[input("a1"), input("top.txt"), input("a2/b1"), input("a3")],
+            ] {
+                let local = walk(inputs, false).unwrap();
+                assert!(!local.is_empty());
+                assert_eq!(walk(inputs, true).unwrap(), local);
+            }
+            // A missing or an empty input fails as a whole on both ways.
+            for bad in ["empty", "missing", "top.txt/x"] {
+                for inputs in [&[input(bad)][..], &[input("a1"), input(bad), input("a2")]] {
+                    assert!(walk(inputs, false).is_none());
+                    assert!(walk(inputs, true).is_none());
+                }
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -282,7 +592,7 @@ mod checksum_tests {
 }
 
 #[cfg(windows)]
-unsafe fn filetime_to_unix(ft: *mut _FILETIME) -> u32 {
+pub(crate) unsafe fn filetime_to_unix(ft: *mut _FILETIME) -> u32 {
     let t: u64 = ((*ft).dwHighDateTime as u64) << 32 | (*ft).dwLowDateTime as u64;
     if t < 116444736000000000u64 {
         return 0u32;
@@ -291,7 +601,7 @@ unsafe fn filetime_to_unix(ft: *mut _FILETIME) -> u32 {
 }
 
 #[cfg(windows)]
-unsafe fn filetime_to_dos(ft: *mut _FILETIME) -> u32 {
+pub(crate) unsafe fn filetime_to_dos(ft: *mut _FILETIME) -> u32 {
     let mut lft: _FILETIME = unsafe { core::mem::zeroed() };
     let mut fdate: u16 = 0;
     let mut ftime: u16 = 0;
@@ -303,7 +613,7 @@ unsafe fn filetime_to_dos(ft: *mut _FILETIME) -> u32 {
     (((2026 - 1980) << 9 | 1 << 5 | 1) as u32) << 16
 }
 
-unsafe fn in_list_push_ts(
+pub(crate) unsafe fn in_list_push_ts(
     fl: *mut KramInList,
     rel: *mut i8,
     full: *mut i8,
@@ -311,7 +621,12 @@ unsafe fn in_list_push_ts(
     mtime_unix: u32,
     dos_time: u32,
 ) -> bool {
-    if (*fl).count >= KRAM_MAX_FILES as usize {
+    let total = if (*fl).total.is_null() {
+        (*fl).count
+    } else {
+        (*(*fl).total).fetch_add(1, Relaxed)
+    };
+    if total >= KRAM_MAX_FILES as usize {
         return false;
     }
     if (*fl).count == (*fl).cap {
@@ -340,6 +655,7 @@ unsafe fn in_list_push_ts(
     (*it).size = size;
     (*it).mtime_unix = mtime_unix;
     (*it).dos_time = dos_time;
+    (*it).held = ptr::null_mut();
     !(*it).rel_path.is_null() && !(*it).full_path.is_null()
 }
 
@@ -387,6 +703,11 @@ unsafe fn collect_child(
                 (*info).mtime_unix,
                 (*info).dos_time,
             )) as i32
+    } else if !(*fl).folders.is_null()
+        && (*(*(*fl).folders).total).load(Relaxed) < MAX_WAITING_FOLDERS
+    {
+        let depth = u64::from(depth + 1);
+        in_list_push_ts((*fl).folders, path.wrapping_add(a), path, depth, 0, 0) as i32
     } else {
         collect_item(path, path.wrapping_add(a), fl, depth + 1u32) as i32
     }) != 0;
@@ -569,6 +890,130 @@ unsafe extern "C" fn cmp_in_file(a: *mut c_void, b: *mut c_void) -> i32 {
     strcmp(left, right)
 }
 
+// One level of the walk below. A place is an input or a folder. It has its
+// depth instead of a size, and the number of its input instead of a time.
+struct Walk {
+    places: *const KramInFile,
+    found: *mut [KramInList; 2],
+    files: AtomicUsize,
+    folders: AtomicUsize,
+    failed: AtomicUsize,
+}
+
+unsafe extern "C" fn walk_place(i: usize, arg: *mut c_void) {
+    let walk = &*arg.cast::<Walk>();
+    // Do not ask a lost server about all the other folders as well.
+    if walk.failed.load(Relaxed) != usize::MAX {
+        return;
+    }
+    let place = &*walk.places.add(i);
+    let [files, folders] = &mut *walk.found.add(i);
+    files.total = &raw const walk.files;
+    folders.total = &raw const walk.folders;
+    files.folders = folders;
+    if !collect_item(place.full_path, place.rel_path, files, place.size as u32) {
+        walk.failed.fetch_min(i, Relaxed);
+    }
+}
+
+unsafe fn in_list_append(to: &mut KramInList, from: &mut KramInList) -> bool {
+    if from.count == 0 {
+        return true;
+    }
+    let count = to.count + from.count;
+    if count > to.cap {
+        let cap = count.max(to.cap * 2);
+        let items = realloc(to.items.cast(), cap * size_of::<KramInFile>());
+        if items.is_null() {
+            return false;
+        }
+        to.items = items.cast();
+        to.cap = cap;
+    }
+    ptr::copy_nonoverlapping(from.items, to.items.add(to.count), from.count);
+    to.count = count;
+    from.count = 0;
+    true
+}
+
+// A share takes a while for each answer but can work on many at once. Look at
+// all inputs side by side, then at all of their folders, and so on downwards.
+// The finished list is sorted, so the order in which files turn up is free.
+unsafe fn collect_remote(inputs: &[*mut i8], out: &mut KramInList) -> bool {
+    let mut places: KramInList = core::mem::zeroed();
+    let mut failed = None;
+    for (i, &path) in inputs.iter().enumerate() {
+        if path.is_null() || *path == 0 {
+            kram_in_list_free(&raw mut places);
+            return false;
+        }
+        let prefix = if inputs.len() == 1 {
+            cstr!("")
+        } else {
+            kram_get_basename(path)
+        };
+        if !in_list_push_ts(&mut places, prefix, path, 0, i as u32, 0) {
+            failed = Some(i);
+            break;
+        }
+    }
+    let mut files_in = alloc::vec![0; inputs.len()];
+    while places.count != 0 && failed.is_none() {
+        let mut found = alloc::vec![[core::mem::zeroed::<KramInList>(); 2]; places.count];
+        let walk = Walk {
+            places: places.items,
+            found: found.as_mut_ptr(),
+            files: AtomicUsize::new(out.count),
+            folders: AtomicUsize::new(0),
+            failed: AtomicUsize::new(usize::MAX),
+        };
+        kram_parallel_read(
+            true,
+            places.count,
+            0,
+            walk_place,
+            (&raw const walk).cast_mut().cast(),
+        );
+        let mut bad = walk.failed.load(Relaxed);
+        let mut next: KramInList = core::mem::zeroed();
+        for (i, [files, folders]) in found.iter_mut().enumerate() {
+            let input = (*places.items.add(i)).mtime_unix;
+            files_in[input as usize] += files.count;
+            for j in 0..folders.count {
+                (*folders.items.add(j)).mtime_unix = input;
+            }
+            if !in_list_append(out, files) || !in_list_append(&mut next, folders) {
+                bad = bad.min(i);
+            }
+            kram_in_list_free(files);
+            kram_in_list_free(folders);
+        }
+        if bad != usize::MAX {
+            let place = &*places.items.add(bad);
+            if place.size != 0 {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Cannot include input: %s\n"),
+                    place.full_path
+                );
+            }
+            failed = Some(place.mtime_unix as usize);
+        }
+        kram_in_list_free(&raw mut places);
+        places = next;
+    }
+    kram_in_list_free(&raw mut places);
+    let Some(i) = failed.or_else(|| files_in.iter().position(|&n| n == 0)) else {
+        return true;
+    };
+    fprintf!(
+        error_stream(),
+        cstr!("Cannot include input or no files found: %s\n"),
+        inputs[i]
+    );
+    false
+}
+
 pub(crate) unsafe fn kram_collect_inputs(input_path: *mut i8, out: *mut KramInList) -> bool {
     kram_collect_inputs_multi(&[input_path], out)
 }
@@ -579,6 +1024,15 @@ pub(crate) unsafe fn kram_collect_inputs_multi(
 ) -> bool {
     memset(out.cast::<c_void>(), 0, size_of::<KramInList>());
     'fail: {
+        let remote = input_paths
+            .iter()
+            .any(|&path| !path.is_null() && on_network_drive(path));
+        (*out).remote = remote;
+        if remote && !collect_remote(input_paths, &mut *out) {
+            break 'fail;
+        }
+        // Nothing is left to look for if that was a share.
+        let input_paths: &[*mut i8] = if remote { &[] } else { input_paths };
         for &path in input_paths {
             if path.is_null() || *path == 0 {
                 break 'fail;
@@ -598,44 +1052,47 @@ pub(crate) unsafe fn kram_collect_inputs_multi(
                 break 'fail;
             }
         }
-        if (*out).count == 0 {
+        if (*out).count == 0 || !check_inputs(out) {
             break 'fail;
-        }
-        qsort(
-            (*out).items as *mut c_void,
-            (*out).count,
-            size_of::<KramInFile>(),
-            Some(cmp_in_file),
-        );
-        {
-            let mut i: usize = 0;
-            while i < (*out).count {
-                let mut check: [i8; 4096] = [0; 4096];
-                if !kram_safe_out_path(
-                    cstr!("."),
-                    (*(*out).items.wrapping_add(i)).rel_path,
-                    check.as_mut_ptr(),
-                    size_of::<[i8; 4096]>(),
-                ) || i != 0
-                    && cmp_in_file(
-                        (*out).items.wrapping_add(i - 1usize) as *mut c_void,
-                        (*out).items.wrapping_add(i) as *mut c_void,
-                    ) == 0
-                {
-                    fprintf!(
-                        error_stream(),
-                        cstr!("Invalid or duplicate archive name: %s\n"),
-                        (*(*out).items.wrapping_add(i)).rel_path
-                    );
-                    break 'fail;
-                }
-                i += 1usize;
-            }
         }
         return true;
     }
     kram_in_list_free(out);
     false
+}
+
+// Sort the files by name, then refuse unsafe and repeated names.
+unsafe fn check_inputs(out: *mut KramInList) -> bool {
+    qsort(
+        (*out).items as *mut c_void,
+        (*out).count,
+        size_of::<KramInFile>(),
+        Some(cmp_in_file),
+    );
+    let mut i: usize = 0;
+    while i < (*out).count {
+        let mut check: [i8; 4096] = [0; 4096];
+        if !kram_safe_out_path(
+            cstr!("."),
+            (*(*out).items.wrapping_add(i)).rel_path,
+            check.as_mut_ptr(),
+            size_of::<[i8; 4096]>(),
+        ) || i != 0
+            && cmp_in_file(
+                (*out).items.wrapping_add(i - 1usize) as *mut c_void,
+                (*out).items.wrapping_add(i) as *mut c_void,
+            ) == 0
+        {
+            fprintf!(
+                error_stream(),
+                cstr!("Invalid or duplicate archive name: %s\n"),
+                (*(*out).items.wrapping_add(i)).rel_path
+            );
+            return false;
+        }
+        i += 1usize;
+    }
+    true
 }
 
 pub(crate) unsafe fn kram_in_list_free(list: *mut KramInList) {
@@ -647,6 +1104,7 @@ pub(crate) unsafe fn kram_in_list_free(list: *mut KramInList) {
         while i < (*list).count {
             free((*(*list).items.wrapping_add(i)).rel_path as *mut c_void);
             free((*(*list).items.wrapping_add(i)).full_path as *mut c_void);
+            free((*(*list).items.wrapping_add(i)).held as *mut c_void);
             i += 1usize;
         }
     }
@@ -1328,10 +1786,11 @@ pub(crate) unsafe fn kram_arc_unpack(
         ARC_FMT_ZIP => zip_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_RAR => rar_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_ARJ => arj_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
+        // Every readable file gets a format, if only from its extension.
         _ => {
             fprintf!(
                 error_stream(),
-                cstr!("Error: unrecognized archive format: %s\n"),
+                cstr!("Error: cannot read archive: %s\n"),
                 archive_path
             );
             false
@@ -1340,8 +1799,16 @@ pub(crate) unsafe fn kram_arc_unpack(
 }
 
 pub(crate) unsafe fn kram_arc_info(archive_path: *mut i8) -> bool {
+    // The C runtime buffers files and pipes, but sends a console one write
+    // per line. A listing can have 500,000 lines. The stream keeps this
+    // buffer until the program exits, so it has to be static.
+    static mut SCREEN: [i8; 65536] = [0; 65536];
+    let out = output_stream();
+    if _isatty(_fileno(out)) != 0 {
+        setvbuf(out, (&raw mut SCREEN).cast(), 0, 65536);
+    }
     let fmt: i32 = arc_fmt_from_file(archive_path);
-    match fmt {
+    let ok = match fmt {
         ARC_FMT_KRM => kram_info(archive_path),
         ARC_FMT_ZIP => zip_arc_info(archive_path),
         ARC_FMT_RAR => rar_arc_info(archive_path),
@@ -1349,12 +1816,15 @@ pub(crate) unsafe fn kram_arc_info(archive_path: *mut i8) -> bool {
         _ => {
             fprintf!(
                 error_stream(),
-                cstr!("Error: unrecognized archive format: %s\n"),
+                cstr!("Error: cannot read archive: %s\n"),
                 archive_path
             );
             false
         }
-    }
+    };
+    // Show every line, after a failure too, before anything else is printed.
+    fflush(out);
+    ok
 }
 
 pub(crate) unsafe fn kram_arc_listing_free(lst: *mut KramArcListing) {
@@ -1377,14 +1847,24 @@ pub(crate) unsafe fn kram_arc_listing_free(lst: *mut KramArcListing) {
 
 pub(crate) unsafe fn kram_arc_list(archive_path: *mut i8, out: *mut KramArcListing) -> bool {
     memset(out.cast::<c_void>(), 0, size_of::<KramArcListing>());
-    let fmt: i32 = arc_fmt_from_file(archive_path);
-    match fmt {
+    let fp = kram_open_read(archive_path);
+    if fp.is_null() {
+        return false;
+    }
+    let fmt: i32 = detect_format(archive_path, fp);
+    // Identify the file before its directory is read. If it changes in the
+    // meantime, no preview will trust the positions in this listing.
+    let stamp = file_stamp(fp);
+    fclose(fp);
+    let ok = match fmt {
         ARC_FMT_KRM => kram_list_krm(archive_path, out),
         ARC_FMT_ZIP => zip_arc_list(archive_path, out),
         ARC_FMT_RAR => rar_arc_list(archive_path, out),
         ARC_FMT_ARJ => arj_arc_list(archive_path, out),
         _ => false,
-    }
+    };
+    (*out).stamp = stamp.unwrap_or_default();
+    ok
 }
 
 pub(crate) unsafe fn kram_arc_extract_one(
@@ -1420,26 +1900,26 @@ pub(crate) unsafe fn kram_arc_pack_multi(
     if !kram_collect_inputs_multi(input_paths, &raw mut fl) {
         return false;
     }
-    let mut ok: bool = false;
-    match fmt {
-        ARC_FMT_KRM => {
-            ok = kram_pack_list(&raw mut fl, output_path, mode, nopts, stats, quiet);
-        }
-        ARC_FMT_ZIP => {
-            ok = zip_arc_pack_list(&raw mut fl, output_path, mode, stats, quiet);
-        }
-        ARC_FMT_RAR => {
-            ok = rar_arc_pack_list(&raw mut fl, output_path, mode, stats, quiet);
-        }
-        ARC_FMT_ARJ => {
-            ok = arj_arc_pack_list(&raw mut fl, output_path, mode, stats, quiet);
-        }
-        _ => {
-            ok = kram_pack_list(&raw mut fl, output_path, mode, nopts, stats, quiet);
-        }
-    }
+    let ok = pack_inputs(&raw mut fl, output_path, fmt, mode, nopts, stats, quiet);
     kram_in_list_free(&raw mut fl);
     ok
+}
+
+unsafe fn pack_inputs(
+    fl: *mut KramInList,
+    output_path: *mut i8,
+    fmt: i32,
+    mode: i32,
+    nopts: *mut KramNeuralOpts,
+    stats: *mut KramPackStats,
+    quiet: bool,
+) -> bool {
+    match fmt {
+        ARC_FMT_ZIP => zip_arc_pack_list(fl, output_path, mode, stats, quiet),
+        ARC_FMT_RAR => rar_arc_pack_list(fl, output_path, mode, stats, quiet),
+        ARC_FMT_ARJ => arj_arc_pack_list(fl, output_path, mode, stats, quiet),
+        _ => kram_pack_list(fl, output_path, mode, nopts, stats, quiet),
+    }
 }
 
 #[cfg(windows)]
@@ -1541,6 +2021,20 @@ unsafe fn remove_dir_rec(dir: *mut i8) -> bool {
     rmdir(dir) == 0
 }
 
+// Add the files that were unpacked to the folder to those already listed.
+unsafe fn collect_converted(dir: *mut i8, files: *mut KramInList) -> bool {
+    kram_progress_report(0.0f64, cstr!("Scanning files..."));
+    if !collect_item(dir, cstr!(""), files, 0u32) || (*files).count == 0 {
+        fprintf!(
+            error_stream(),
+            cstr!("Cannot include input or no files found: %s\n"),
+            dir
+        );
+        return false;
+    }
+    check_inputs(files)
+}
+
 pub(crate) unsafe fn kram_arc_convert(
     in_archive: *mut i8,
     out_archive: *mut i8,
@@ -1548,6 +2042,15 @@ pub(crate) unsafe fn kram_arc_convert(
     mode: i32,
     nopts: *mut KramNeuralOpts,
 ) -> bool {
+    // Say this now instead of after unpacking a large archive for nothing.
+    if output_exists(out_archive) {
+        fprintf!(
+            error_stream(),
+            cstr!("Destination already exists, choose another path: %s\n"),
+            out_archive
+        );
+        return false;
+    }
     let mut tmp_dir: [i8; 4096] = [0; 4096];
     #[cfg(windows)]
     {
@@ -1631,15 +2134,18 @@ pub(crate) unsafe fn kram_arc_convert(
         out_archive,
         arc_fmt_name(out_fmt)
     );
-    let mut ok: bool = kram_arc_unpack(
+    let mut files: KramInList = core::mem::zeroed();
+    let scratch = Scratch::new(tmp_dir.as_mut_ptr());
+    scratch.start();
+    let ok: bool = kram_arc_unpack(
         in_archive,
         tmp_dir.as_mut_ptr(),
         ptr::null_mut::<KramUnpackStats>(),
         false,
-    );
-    if ok {
-        ok = kram_arc_pack(
-            tmp_dir.as_mut_ptr(),
+    ) && scratch.finish(&mut files)
+        && collect_converted(tmp_dir.as_mut_ptr(), &raw mut files)
+        && pack_inputs(
+            &raw mut files,
             out_archive,
             out_fmt,
             mode,
@@ -1647,7 +2153,7 @@ pub(crate) unsafe fn kram_arc_convert(
             ptr::null_mut::<KramPackStats>(),
             false,
         );
-    }
+    kram_in_list_free(&raw mut files);
     if !remove_dir_rec(tmp_dir.as_mut_ptr()) {
         fprintf!(
             error_stream(),

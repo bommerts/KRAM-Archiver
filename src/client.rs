@@ -10,8 +10,8 @@ mod detector;
 use detector::*;
 mod util;
 use util::{
-    buf_append, buf_free, buf_init, buf_init_cap, buf_push, buf_reserve, kram_now_sec,
-    kram_open_read, kram_read_file, kram_wpath, ReadHandle,
+    buf_append, buf_free, buf_init, buf_init_cap, buf_push, buf_reserve, kram_mkdir_new,
+    kram_now_sec, kram_open_read, kram_read_file, kram_rmdir_empty, kram_wpath, ReadHandle,
 };
 
 macro_rules! engine_api {
@@ -23,11 +23,6 @@ macro_rules! engine_api {
     };
 }
 include!("engine_api.rs");
-
-type Reader = c_void;
-use kram_reader_close as kram_preview_close;
-use kram_reader_current as kram_preview_current;
-use kram_reader_preview as kram_preview_krm;
 
 unsafe fn kram_arc_pack_multi(
     paths: &[*mut i8],

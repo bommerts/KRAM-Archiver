@@ -28,7 +28,7 @@ kram --version
 
 Open Settings with `Ctrl+,` to change the theme, default archive extension, update checks and Explorer options. Preferences are stored under `HKCU\Software\KRAM`. Use **Help > Check for Updates** to check manually even when automatic updates are off.
 
-With **Automatic updates** on, KRAM checks at startup, downloads a verified new installer and asks before installing and restarting. You can defer the update or dismiss it. The installer updates the installed desktop app. It leaves any standalone copy in place. Versions through 1.3.1 require a manual upgrade to 1.3.2 or later.
+With **Automatic updates** on, KRAM checks at startup, at most once a day, downloads a verified new installer and asks before installing and restarting. You can defer the update or dismiss it. An interrupted download continues at the next start. KRAM keeps one installer (about 3 MB) in your temporary folder for up to 14 days, and deletes it when a newer version replaces it or when you turn automatic updates off. The installer updates the installed desktop app. It leaves any standalone copy in place. Versions through 1.3.1 require a manual upgrade to 1.3.2 or later.
 
 KRAM checks the release manifest against its built-in public key, then checks the x64 installer's name, version, length and SHA-256 hash. It checks the file again when you choose **Install Now**. A missing manifest leaves only **View release**. Verification failures block installation. If KRAM itself has a trusted Windows publisher signature, the installer must also match that publisher. A signed manifest does not remove Windows' unknown publisher warning.
 
@@ -44,15 +44,28 @@ Drag files into Kram, open a folder in the desktop app, or use the CLI. With no 
 .\kram.exe convert .\backup.krm .\backup.zip
 ```
 
+`verify`, `info` and `unpack` also take several archives. For many small ones, a single command is much faster than a loop.
+
+```powershell
+.\kram.exe verify .\backups\*.krm
+.\kram.exe unpack .\january.zip .\february.rar .\restored
+```
+
+With several archives, `unpack` puts each one in its own new subfolder, here `restored\january` and `restored\february`. It never adds to a folder that already exists. A failure does not stop the other archives, and the exit code is 0 only if all of them succeeded. You can use `*` and `?` in a file name, but not in a folder name. A pattern that finds a single archive works like the name of that archive.
+
 Use Fast when time matters most. Max spends more CPU time searching for a smaller archive. Neural can use a supported NVIDIA GPU to compress text. If the stored result uses NeuralGPU, recovery requires a compatible GPU and the matching model. For an archive you must be able to open on a CPU alone, choose Fast, Balanced or Max.
 
 Before removing any originals, verify your archive and check the restored files. If extraction is interrupted, files that were already restored can remain in the destination. Kram represents files by their relative paths. Empty subfolders have no entries. Links and junctions inside a selection are rejected.
 
 ## Memory and temporary space
 
-Kram limits how much work it queues based on available memory. Large jobs switch to block compression above 64 MiB of input or 4,096 files. Folder batches can share repeated bytes. Oversized files stream through smaller blocks. The compression and extraction queues use a fixed maximum number of workers and release completed output in order. The scheduling budget is separate from codec buffers, file metadata, GPU memory and the optional model.
+Kram limits how much work it queues based on available memory. Large jobs switch to block compression above 64 MiB of input or 4,096 files. Folder batches can share repeated bytes. Oversized files stream through smaller blocks. ZIP packs and checks files of 4 MiB and more in small pieces, while RAR and ARJ load each file as a whole. The compression and extraction queues use a fixed maximum number of workers and release completed output in order. The scheduling budget is separate from codec buffers, file metadata, GPU memory and the optional model.
+
+For smaller .krm jobs, checking and extracting keep the largest block in memory, plus up to a quarter of free memory (64 to 512 MiB) for the other blocks. This avoids unpacking the same data again for every file.
 
 A large single file that fits in one batch is written directly. For multi-batch jobs, leave room beside the output for up to twice the compressed size. Conversion also needs temporary room for the extracted files. The verification and comparison scripts use unique temporary directories and remove them when finished.
+
+Big files in RAR archives are checked and written while they are decoded, so each needs one and a half dictionaries plus up to 16 MiB of memory instead of room for the whole file. Files in solid RAR archives are still held whole.
 
 ## Optional NVIDIA support
 

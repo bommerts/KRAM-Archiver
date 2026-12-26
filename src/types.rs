@@ -25,6 +25,9 @@ pub(crate) struct KramOutput {
     pub(crate) fp: *mut _iobuf,
     pub(crate) path: *mut i8,
     pub(crate) temp: [i8; 4096],
+    // Closing this handle deletes the file, until it is finished.
+    #[cfg(windows)]
+    pub(crate) guard: *mut c_void,
 }
 
 // A pending transform owns every stream and child until the archive
@@ -58,6 +61,11 @@ impl KramTxOut {
             data,
             chunks: Vec::new(),
         });
+    }
+
+    pub(crate) fn stream_bytes(&self) -> u64 {
+        self.streams.iter().map(|s| s.data.len() as u64).sum::<u64>()
+            + self.children.iter().map(Self::stream_bytes).sum::<u64>()
     }
 }
 
@@ -171,6 +179,18 @@ pub(crate) struct KramInFile {
     pub(crate) size: u64,
     pub(crate) mtime_unix: u32,
     pub(crate) dos_time: u32,
+    // Null for a normal file. During a conversion there may be no file at
+    // full_path, because the bytes wait in a scratch file instead.
+    pub(crate) held: *mut KramHeld,
+}
+
+// Where a conversion keeps one small file, and the checksum it had there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct KramHeld {
+    pub(crate) scratch: ReadHandle,
+    pub(crate) at: u64,
+    pub(crate) crc32: u32,
 }
 
 #[repr(C)]
@@ -179,6 +199,23 @@ pub(crate) struct KramInList {
     pub(crate) items: *mut KramInFile,
     pub(crate) count: usize,
     pub(crate) cap: usize,
+    // At least one input is on a network drive.
+    pub(crate) remote: bool,
+    // Used only while several threads look for files on a share: where to leave
+    // folders for later, and the number of entries that all of them have found.
+    pub(crate) folders: *mut KramInList,
+    pub(crate) total: *const core::sync::atomic::AtomicUsize,
+}
+
+// Tells whether an archive is still the file that was read before.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) volume: u64,
+    pub(crate) file: u64,
+    pub(crate) size: u64,
+    pub(crate) modified: u64,
+    pub(crate) changed: u64,
 }
 
 #[repr(C)]
@@ -187,6 +224,11 @@ pub(crate) struct KramListEntry {
     pub(crate) path: *mut i8,
     pub(crate) raw_size: u64,
     pub(crate) packed_size: u64,
+    // Where the entry is. This is its number in a KRAM manifest, the local
+    // header in a ZIP, and the packed data in a RAR or ARJ.
+    pub(crate) offset: u64,
+    // The remaining header fields of a ZIP, RAR or ARJ entry.
+    pub(crate) how: u32,
     pub(crate) checksum: u32,
     pub(crate) method: [i8; 24],
     pub(crate) is_dir: bool,
@@ -216,6 +258,21 @@ pub(crate) struct KramArcListing {
     pub(crate) n_buckets: usize,
     // When present, all entry names are slices of this one allocation.
     pub(crate) paths: *mut i8,
+    // The listed file. All zero when Windows cannot identify it.
+    pub(crate) stamp: FileStamp,
+    // ZIP entries must end before the central directory starts.
+    pub(crate) data_end: u64,
+}
+
+// One listed entry, copied for the preview thread. The desktop can drop or
+// replace the listing while that thread is still working.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct KramPreviewAt {
+    pub(crate) fmt: i32,
+    pub(crate) stamp: FileStamp,
+    pub(crate) data_end: u64,
+    pub(crate) entry: KramListEntry,
 }
 
 #[repr(C)]
@@ -254,6 +311,8 @@ pub(crate) struct KramInput {
     pub(crate) cache: *mut u8,
     #[cfg(windows)]
     pub(crate) offsets: ReadHandle,
+    // Set for a preview only. Reads fail once the value is not zero.
+    pub(crate) stop: *const i32,
 }
 
 // Wire integers can start at any byte boundary. The caller has already
@@ -350,6 +409,9 @@ pub(crate) const SCLASS_SKELETON: i32 = 13;
 pub(crate) const SCLASS_JPEG_CODED: i32 = 14;
 pub(crate) const SCLASS_RAW_BINARY: i32 = 15;
 pub(crate) const SCLASS_COUNT: i32 = 16;
+
+// Readers refuse a larger block, and a file whose parts unpack to more.
+pub(crate) const MAX_BLOCK: u64 = 512 << 20;
 
 pub(crate) const TX_RAW: i32 = 0;
 pub(crate) const TX_ZIP_DEFLATE: i32 = 1;

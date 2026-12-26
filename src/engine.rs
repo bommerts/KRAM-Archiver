@@ -50,15 +50,24 @@ use tx_xml::*;
 #[path = "formats/fmt_common.rs"]
 mod fmt_common;
 use fmt_common::*;
+#[cfg_attr(windows, path = "formats/scratch.rs")]
+#[cfg_attr(target_os = "linux", path = "formats/scratch_linux.rs")]
+mod scratch;
+use scratch::*;
 #[path = "formats/fmt_zip.rs"]
 mod fmt_zip;
 use fmt_zip::*;
+#[path = "formats/fmt_zip_big.rs"]
+mod fmt_zip_big;
+use fmt_zip_big::*;
 #[path = "formats/fmt_rar.rs"]
 mod fmt_rar;
 use fmt_rar::*;
 #[path = "formats/fmt_arj.rs"]
 mod fmt_arj;
 use fmt_arj::*;
+mod preview;
+use preview::*;
 #[path = "neural/neural_internal.rs"]
 mod neural_internal;
 use neural_internal::*;

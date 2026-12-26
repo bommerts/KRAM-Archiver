@@ -47,6 +47,7 @@ extern "C" {
         arg0: *mut pthread_cond_t,
         arg1: *mut pthread_condattr_t,
     ) -> i32;
+    pub(crate) fn pthread_cond_signal(arg0: *mut pthread_cond_t) -> i32;
     pub(crate) fn pthread_cond_wait(arg0: *mut pthread_cond_t, arg1: *mut pthread_mutex_t) -> i32;
     pub(crate) fn pthread_create(
         arg0: *mut u64,
