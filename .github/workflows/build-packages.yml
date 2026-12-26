@@ -115,7 +115,11 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
+          tag="refs/tags/$GITHUB_REF_NAME"
+          # The checkout keeps only the commit of the tag. Fetch the tag again for its text.
+          git fetch --force origin "$tag:$tag"
+          git for-each-ref --format='%(contents:body)' "$tag" > "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" --verify-tag --latest \
-            --title "KRAM Archiver $version" --notes-from-tag \
+            --title "KRAM Archiver $version" --notes-file "$RUNNER_TEMP/notes.md" \
             "dist/KRAM-Setup-$version-x64.exe" "dist/kram_${version}_amd64.deb" \
             dist/SHA256SUMS.txt dist/KRAM-Update-x64.txt

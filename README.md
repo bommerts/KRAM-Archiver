@@ -100,7 +100,7 @@ If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%
 
 To produce `dist/KRAM-Setup-1.4.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
-For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt` before tagging the release. The tag workflow verifies the manifest and installer before publishing all four files.
+For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt` before tagging the release. The tag workflow verifies the manifest and installer before publishing all four files. The text of the tag below its title becomes the text of the release page.
 
 The signing script uses the non-exportable Windows user key `KRAM.Archiver.Release.v1` (ECDSA P-256). Only its public key belongs in `resources/update-public-key.bin`. Keep the signing profile available. Losing the key requires a manual upgrade to a build that trusts a replacement. The `-InitializeKey` option is for initial provisioning only.
 
