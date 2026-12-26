@@ -2087,7 +2087,7 @@ unsafe fn register_pack_menu(root_key: *mut u16, exe_path: *mut u16) -> bool {
     let _ = swprintf!(
         &raw mut lbl as *mut u16,
         64usize,
-        wide!("Add to %s (KRAM Max)"),
+        wide!("Add to %s (KRAM)"),
         gui_kram_ext_w()
     );
     fmt_icon_ref(
