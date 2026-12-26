@@ -11,6 +11,8 @@ use core::{
 };
 
 const MAX_THREADS: usize = 32;
+// Threads that only wait for a file server. One wait covers up to 64 handles.
+const MAX_READERS: usize = 64;
 const MAX_SLOTS: usize = 1024;
 
 #[cfg(windows)]
@@ -24,7 +26,7 @@ type ThreadResult = *mut c_void;
 type EntryPoint = unsafe extern "C" fn(*mut c_void) -> ThreadResult;
 
 struct Threads {
-    handles: [Handle; MAX_THREADS],
+    handles: [Handle; MAX_READERS],
     count: usize,
 }
 
@@ -35,7 +37,7 @@ impl Threads {
             handles: core::mem::zeroed(),
             count: 0,
         };
-        for _ in 0..n.min(MAX_THREADS) {
+        for _ in 0..n.min(MAX_READERS) {
             let handle = &mut group.handles[group.count];
             #[cfg(windows)]
             {
@@ -124,6 +126,23 @@ pub(crate) unsafe fn kram_parallel_for(
     }
 }
 
+// Each folder and each small file on a share takes a few answers from the
+// server. Asking for many at once keeps the line busy, and a thread that only
+// waits needs no CPU of its own.
+pub(crate) unsafe fn kram_parallel_read(
+    remote: bool,
+    count: usize,
+    max_threads: i32,
+    task: TaskFn,
+    context: *mut c_void,
+) {
+    if remote {
+        run_entries(count, count.min(MAX_READERS), false, task, context);
+    } else {
+        parallel_entries(count, max_threads, false, task, context);
+    }
+}
+
 // Start the largest jobs first, even if several would land in the
 // same lane. Only the work list changes, preserving archive order.
 pub(crate) fn heavy_first<T>(jobs: &mut [T], workers: usize, cost: impl Fn(&T) -> usize) {
@@ -168,7 +187,17 @@ pub(crate) unsafe fn parallel_entries(
     } else {
         limit.min(kram_cpu_count().max(1) as usize)
     };
-    if workers == 1 {
+    run_entries(count, workers, spread, task, context);
+}
+
+unsafe fn run_entries(
+    count: usize,
+    workers: usize,
+    spread: bool,
+    task: TaskFn,
+    context: *mut c_void,
+) {
+    if workers <= 1 {
         for i in 0..count {
             task(i, context);
         }
