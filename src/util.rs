@@ -764,6 +764,51 @@ pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
     true
 }
 
+// Create a folder that must be new, and any missing parents.
+pub(crate) unsafe fn kram_mkdir_new(path: *mut i8) -> bool {
+    #[cfg(windows)]
+    let exists = {
+        let mut wide = [0; KRAM_PATH_CAP as usize];
+        prepare_path(path, &mut wide) && {
+            if CreateDirectoryW(wide.as_mut_ptr(), ptr::null_mut()) != 0 {
+                return true;
+            }
+            GetLastError() == 183u32
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let exists = kram_mkdirs_for_file(path) && {
+        if mkdir(path, 493u32) == 0 {
+            return true;
+        }
+        *__errno_location() == 17
+    };
+    fprintf!(
+        error_stream(),
+        cstr!("Error: %s: %s\n"),
+        if exists {
+            cstr!("this folder already exists, and each archive needs a new one")
+        } else {
+            cstr!("cannot create folder")
+        },
+        path
+    );
+    false
+}
+
+// The system refuses to remove a folder that still holds something.
+pub(crate) unsafe fn kram_rmdir_empty(path: *mut i8) {
+    #[cfg(windows)]
+    {
+        let mut wide = [0; KRAM_PATH_CAP as usize];
+        if kram_wpath(path, wide.as_mut_ptr(), wide.len()) {
+            RemoveDirectoryW(wide.as_mut_ptr());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    rmdir(path);
+}
+
 #[cfg(windows)]
 unsafe fn temporary_name(path: *mut i8, temp: &mut [i8; 4096]) -> bool {
     static mut SEQ: i32 = 0;

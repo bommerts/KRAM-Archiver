@@ -27,6 +27,59 @@ pub(crate) unsafe fn kram_get_ext(path: *mut i8) -> *mut i8 {
     }
 }
 
+/// The last part of a path. On Windows it can follow a drive letter: C:a.zip.
+pub(crate) fn file_name(path: &[u8]) -> &[u8] {
+    let ends_folder = |c: &u8| matches!(c, b'/' | b'\\') || cfg!(windows) && *c == b':';
+    &path[path.iter().rposition(ends_folder).map_or(0, |i| i + 1)..]
+}
+
+/// The folder an archive is unpacked into: its name without the extension.
+/// Windows drops dots and spaces at the end of a folder name, so do the same.
+pub(crate) fn archive_folder(path: &[u8]) -> &[u8] {
+    let name = file_name(path);
+    let dot = name.iter().rposition(|&c| c == b'.').unwrap_or(name.len());
+    match name[..dot].iter().rposition(|c| !matches!(c, b'.' | b' ')) {
+        Some(last) => &name[..=last],
+        None => name,
+    }
+}
+
+/// Windows also searches short names: *.zip finds old.zipx as OLD~1.ZIP. It
+/// has compared the letters already, so the length is enough to tell.
+pub(crate) fn extension_fits(pattern: &[u8], name: &[u8]) -> bool {
+    let letters = |s: &[u8]| s.iter().filter(|&&b| b & 0xc0 != 0x80).count();
+    let wanted = path_extension(pattern);
+    wanted.is_empty()
+        || wanted.iter().any(|c| matches!(c, b'*' | b'?'))
+        || letters(wanted) == letters(path_extension(name))
+}
+
+#[cfg(test)]
+#[test]
+fn folder_is_named_after_the_archive() {
+    for (path, folder) in [
+        ("backups/january.zip", "january"),
+        ("backups.old\\photos.v2.KRM", "photos.v2"),
+        ("backups.old/notes", "notes"),
+        ("spaced . .rar", "spaced"),
+        (".zip", ".zip"),
+        ("...zip", "...zip"),
+    ] {
+        assert_eq!(archive_folder(path.as_bytes()), folder.as_bytes());
+    }
+    #[cfg(windows)]
+    assert_eq!(archive_folder(b"C:january.zip"), b"january");
+}
+
+#[cfg(test)]
+#[test]
+fn short_names_do_not_widen_a_pattern() {
+    let fits = |a: &str, b: &str| extension_fits(a.as_bytes(), b.as_bytes());
+    assert!(fits("in\\*.zip", "OLD.ZIP") && fits("*.\u{17e}ip", "a.\u{17d}IP"));
+    assert!(fits("*", "a.zipx") && fits("*.*", "notes") && fits("*.z*", "a.zipx"));
+    assert!(!fits("*.zip", "a.zipx") && !fits("in.zip/*.zip", "a.zip~") && !fits("*.zip", "zip"));
+}
+
 #[cfg(test)]
 #[test]
 fn extension_stops_at_the_filename() {

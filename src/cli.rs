@@ -1,8 +1,7 @@
 //! Command-line entry points. Paths stay in UTF-8 on Windows and retain
 //! their original bytes on Linux.
 use crate::*;
-#[cfg(windows)]
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::{cell::UnsafeCell, ffi::CStr, ptr::null_mut, slice};
 
 #[derive(Default)]
@@ -97,12 +96,14 @@ fn usage() {
         printf!(cstr!("KRAM v%s (Lossless Multi-Format Archiver + Direct CUDA Neural Engine)\n\
             Formats: .kram / .krm (KRAM), .zip (ZIP/ZIP64), .rar (RAR5/RAR4), .arj (ARJ)\n\n\
             Usage:\n  kram pack <input> <output.kram|.krm|.zip|.rar|.arj> [--format kram|krm|zip|rar|arj] [--mode fast|balanced|max|neural] [--model Qwen/Qwen2.5-0.5B|1.5B|3B] [--fp8|--bf16] [--ctx 512|1024]\n  \
-            kram unpack <archive> <output_dir>\n  \
-            kram verify <archive>\n  \
-            kram info <archive>   (alias: list)\n  \
+            kram unpack <archive> ... <output_dir>\n  \
+            kram verify <archive> ...\n  \
+            kram info <archive> ...   (alias: list)\n  \
             kram convert <in_archive> <out_archive> [--format kram|krm|zip|rar|arj] [--mode ...]\n\
             %s  kram bench [corpus_dir] [--modes fast,balanced,max,neural] [--model ...] [--fp8|--bf16] [--ctx 512|1024]\n  \
             kram --version\n\n\
+            unpack, verify and info take one or more archives, also as a pattern such as *.zip.\n\
+            unpack puts one archive straight into the folder. With more, each gets its own new subfolder.\n\n\
             Restoring neural data requires a compatible NVIDIA GPU and the matching model.\n\
             Use --mode max for CPU-only recovery.\n"), VERSION, GUI.as_ptr().cast_mut());
     }
@@ -112,7 +113,7 @@ struct Options<'a> {
     mode: i32,
     format: i32,
     neural: KramNeuralOpts,
-    paths: [Option<&'a CStr>; 2],
+    paths: Vec<&'a CStr>,
     modes: Option<&'a CStr>,
 }
 
@@ -133,7 +134,7 @@ impl<'a> Options<'a> {
         let mut opt = Self {
             mode: MODE_BALANCED,
             format: ARC_FMT_AUTO,
-            paths: [None; 2],
+            paths: Vec::new(),
             modes: None,
             neural: KramNeuralOpts {
                 model_spec: cstr!("Qwen/Qwen2.5-0.5B"),
@@ -143,7 +144,6 @@ impl<'a> Options<'a> {
                 use_fp8: 1,
             },
         };
-        let mut paths = opt.paths.iter_mut();
         while let Some(arg) = args.next() {
             match arg.to_bytes() {
                 b"--fp8" => opt.neural.use_fp8 = 1,
@@ -162,11 +162,7 @@ impl<'a> Options<'a> {
                     }
                 }
                 [b'-', ..] => {}
-                _ => {
-                    if let Some(path) = paths.next() {
-                        *path = Some(arg);
-                    }
-                }
+                _ => opt.paths.push(arg),
             }
         }
         opt
@@ -206,6 +202,202 @@ impl<'a> Options<'a> {
         }
         ok
     }
+}
+
+/// What to do with each archive on the command line.
+#[derive(Clone, Copy)]
+enum Job<'a> {
+    Info,
+    Verify,
+    Unpack(&'a CStr),
+}
+
+impl Job<'_> {
+    fn done(self) -> *mut i8 {
+        match self {
+            Job::Info => cstr!("Listed"),
+            Job::Verify => cstr!("Verified"),
+            Job::Unpack(_) => cstr!("Unpacked"),
+        }
+    }
+
+    unsafe fn run(self, archive: &CStr, stats: &mut KramUnpackStats, several: bool) -> bool {
+        let path = archive.as_ptr().cast_mut();
+        if is_pattern(archive) {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: no files found, or cannot read the folder: %s\n"),
+                path
+            );
+            return false;
+        }
+        match self {
+            Job::Info => kram_arc_info(path),
+            Job::Verify => kram_arc_unpack(path, null_mut(), stats, several),
+            Job::Unpack(folder) if several => unpack_to_subfolder(archive, folder, stats),
+            Job::Unpack(folder) => kram_arc_unpack(path, folder.as_ptr().cast_mut(), stats, false),
+        }
+    }
+}
+
+/// Give the archive its own new folder. Adding to an existing one could mix files.
+unsafe fn unpack_to_subfolder(archive: &CStr, folder: &CStr, stats: &mut KramUnpackStats) -> bool {
+    let name = archive_folder(archive.to_bytes());
+    let mut out = [0i8; 4096];
+    let n = snprintf!(
+        out.as_mut_ptr(),
+        out.len(),
+        cstr!("%s/%.*s"),
+        folder.as_ptr().cast_mut(),
+        name.len() as i32,
+        name.as_ptr().cast_mut()
+    );
+    if n < 0 || n as usize >= out.len() {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: the folder name is too long\n")
+        );
+        return false;
+    }
+    if !kram_mkdir_new(out.as_mut_ptr()) {
+        return false;
+    }
+    let path = archive.as_ptr().cast_mut();
+    let ok = kram_arc_unpack(path, out.as_mut_ptr(), stats, true);
+    if !ok {
+        kram_rmdir_empty(out.as_mut_ptr());
+    }
+    ok
+}
+
+// No file on Windows can have these in its name. Linux shells expand them.
+fn is_pattern(path: &CStr) -> bool {
+    let special = |c| matches!(c, &b'*' | &b'?');
+    cfg!(windows) && file_name(path.to_bytes()).iter().any(special)
+}
+
+/// Add the files that match, sorted by name. False means there are too many.
+#[cfg(windows)]
+unsafe fn find_files(pattern: &CStr, list: &mut Vec<Cow<'_, CStr>>) -> bool {
+    // Bounds the memory for names in a folder with millions of files.
+    const MAX_ARCHIVES: usize = 500_000;
+    let bytes = pattern.to_bytes();
+    let folder = &bytes[..bytes.len() - file_name(bytes).len()];
+    let mut wide = [0; 4096];
+    if !kram_wpath(pattern.as_ptr().cast_mut(), wide.as_mut_ptr(), wide.len()) {
+        return true;
+    }
+    let mut item: _WIN32_FIND_DATAW = core::mem::zeroed();
+    let search = FindFirstFileW(wide.as_mut_ptr(), &raw mut item);
+    if search == -1isize as *mut c_void {
+        return true;
+    }
+    let first = list.len();
+    let complete = loop {
+        // A name that is not valid Unicode is still listed, and then reported.
+        let mut name = [0i8; 1024];
+        WideCharToMultiByte(
+            65001,
+            0,
+            item.cFileName.as_mut_ptr(),
+            -1,
+            name.as_mut_ptr(),
+            name.len() as i32,
+            null_mut(),
+            null_mut(),
+        );
+        let name = CStr::from_ptr(name.as_ptr());
+        if item.dwFileAttributes & 16 == 0 && extension_fits(bytes, name.to_bytes()) {
+            let name = name.to_bytes_with_nul();
+            let mut path = Vec::new();
+            if list.len() == MAX_ARCHIVES
+                || list.try_reserve(1).is_err()
+                || path.try_reserve_exact(folder.len() + name.len()).is_err()
+            {
+                break false;
+            }
+            path.extend_from_slice(folder);
+            path.extend_from_slice(name);
+            let path = alloc::ffi::CString::from_vec_with_nul_unchecked(path);
+            list.push(Cow::Owned(path));
+        }
+        if FindNextFileW(search, &raw mut item) == 0 {
+            // Do not pass off part of a folder as all of it.
+            if GetLastError() != 18 {
+                list.truncate(first);
+            }
+            break true;
+        }
+    };
+    FindClose(search);
+    qsort(
+        list.as_mut_ptr().add(first).cast(),
+        list.len() - first,
+        size_of::<Cow<CStr>>(),
+        Some(by_name),
+    );
+    complete
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn by_name(a: *mut c_void, b: *mut c_void) -> i32 {
+    let name = |item: *mut c_void| (*item.cast::<Cow<CStr>>()).as_ptr().cast_mut();
+    _stricmp(name(a), name(b))
+}
+
+/// Handle the archives in order. A single one prints what it always did. With
+/// several, a failure does not stop the rest and each result has a name.
+unsafe fn each_archive(job: Job, args: &[&CStr]) -> bool {
+    let mut archives = Vec::new();
+    for &arg in args {
+        let first = archives.len();
+        // Windows shells leave patterns to the program.
+        #[cfg(windows)]
+        if is_pattern(arg) && !find_files(arg, &mut archives) {
+            fprintf!(error_stream(), cstr!("Error: too many archives\n"));
+            return false;
+        }
+        // A pattern without any files stays in the list as a failure.
+        if archives.len() == first {
+            archives.push(Cow::Borrowed(arg));
+        }
+    }
+    let total = archives.len();
+    let mut good = 0usize;
+    for archive in &archives {
+        let mut stats: KramUnpackStats = core::mem::zeroed();
+        let ok = job.run(archive, &mut stats, total > 1);
+        if total == 1 {
+            return ok;
+        }
+        good += usize::from(ok);
+        let path = archive.as_ptr().cast_mut();
+        if ok && matches!(job, Job::Info) {
+            printf!(cstr!("\n"));
+        } else if ok || stats.file_count != 0 {
+            printf!(
+                cstr!("%s %s: %zu/%zu files (%.2f MB) in %.2fs\n"),
+                if ok { job.done() } else { cstr!("FAILED") },
+                path,
+                stats.verified_ok,
+                stats.file_count,
+                stats.total_raw_bytes as f64 / 1048576.0,
+                stats.elapsed_sec
+            );
+        } else {
+            printf!(cstr!("FAILED %s\n"), path);
+        }
+        // Errors are never held back, so show this before the next archive.
+        fflush(output_stream());
+    }
+    printf!(
+        cstr!("%s %zu of %zu archives, %zu failed\n"),
+        job.done(),
+        good,
+        total,
+        total - good
+    );
+    good == total
 }
 
 #[cfg(all(windows, not(feature = "standalone")))]
@@ -287,34 +479,32 @@ fn run<'a>(mut args: impl Iterator<Item = &'a CStr>) -> i32 {
         return 1;
     };
     let mut opt = Options::parse(args);
-    let [first, second] = opt.paths;
+    let paths = core::mem::take(&mut opt.paths);
     let path = |s: &CStr| s.as_ptr().cast_mut();
     // The codec calls borrow argument bytes only for this invocation.
     unsafe {
-        let ok = match (command.to_bytes(), first, second) {
-            (b"--version" | b"-v" | b"version", _, _) => {
+        let ok = match (command.to_bytes(), paths.as_slice()) {
+            (b"--version" | b"-v" | b"version", _) => {
                 printf!(cstr!("kram %s\n"), VERSION);
                 return 0;
             }
-            (b"--help" | b"-h" | b"help", _, _) => {
+            (b"--help" | b"-h" | b"help", _) => {
                 usage();
                 return 0;
             }
-            (b"pack", Some(p), Some(q)) => opt.pack(path(p), path(q)),
-            (b"unpack" | b"extract", Some(p), Some(q)) => {
-                kram_arc_unpack(path(p), path(q), null_mut(), false)
+            (b"pack", [p, q]) => opt.pack(path(p), path(q)),
+            (b"unpack" | b"extract", [archives @ .., folder]) if !archives.is_empty() => {
+                each_archive(Job::Unpack(folder), archives)
             }
-            (b"verify" | b"test", Some(p), _) => {
-                kram_arc_unpack(path(p), null_mut(), null_mut(), false)
-            }
-            (b"info" | b"list", Some(p), _) => kram_arc_info(path(p)),
-            (b"convert", Some(p), Some(q)) => {
+            (b"verify" | b"test", [_, ..]) => each_archive(Job::Verify, &paths),
+            (b"info" | b"list", [_, ..]) => each_archive(Job::Info, &paths),
+            (b"convert", [p, q]) => {
                 kram_arc_convert(path(p), path(q), opt.format, opt.mode, &raw mut opt.neural)
             }
             #[cfg(not(all(windows, feature = "standalone")))]
-            (b"gui", _, _) => open_gui(first),
-            (b"bench", _, _) => {
-                let corpus = path(first.unwrap_or(c"bench/corpus"));
+            (b"gui", _) => open_gui(paths.first().copied()),
+            (b"bench", _) => {
+                let corpus = path(paths.first().copied().unwrap_or(c"bench/corpus"));
                 let rc = kram_run_bench(
                     corpus,
                     opt.modes.map_or(null_mut(), path),

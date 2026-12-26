@@ -44,6 +44,15 @@ Drag files into Kram, open a folder in the desktop app, or use the CLI. With no 
 .\kram.exe convert .\backup.krm .\backup.zip
 ```
 
+`verify`, `info` and `unpack` also take several archives. For many small ones, a single command is much faster than a loop.
+
+```powershell
+.\kram.exe verify .\backups\*.krm
+.\kram.exe unpack .\january.zip .\february.rar .\restored
+```
+
+With several archives, `unpack` puts each one in its own new subfolder, here `restored\january` and `restored\february`. It never adds to a folder that already exists. A failure does not stop the other archives, and the exit code is 0 only if all of them succeeded. You can use `*` and `?` in a file name, but not in a folder name. A pattern that finds a single archive works like the name of that archive.
+
 Use Fast when time matters most. Max spends more CPU time searching for a smaller archive. Neural can use a supported NVIDIA GPU to compress text. If the stored result uses NeuralGPU, recovery requires a compatible GPU and the matching model. For an archive you must be able to open on a CPU alone, choose Fast, Balanced or Max.
 
 Before removing any originals, verify your archive and check the restored files. If extraction is interrupted, files that were already restored can remain in the destination. Kram represents files by their relative paths. Empty subfolders have no entries. Links and junctions inside a selection are rejected.
