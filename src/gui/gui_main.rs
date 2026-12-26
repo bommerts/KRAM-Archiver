@@ -4221,18 +4221,17 @@ unsafe fn paint_status_bar(st: *mut MainState, mem: *mut HDC__, _part: &tagRECT)
     } else {
         let _ = swprintf!(&raw mut sleft as *mut u16, 256usize, wide!("  %zu items  |  %d selected  |  Drag & drop files to pack, or double-click any .kram / .krm / .zip / .rar / .arj"), (*st).n_rows, scnt);
     }
-    let mut sh: GuiShellStatus = unsafe { core::mem::zeroed() };
-    gui_shell_get_status(&raw mut sh);
+    let (modern_menu, classic_menu) = gui_shell_explorer_menus();
     let menu_st: *mut u16 = if (*st).shell_busy {
         wide!("Updating...")
     } else {
-        if sh.modern_menu && sh.classic_menu {
+        if modern_menu && classic_menu {
             wide!("Active")
         } else {
-            if sh.modern_menu {
+            if modern_menu {
                 wide!("Win11 Only")
             } else {
-                if sh.classic_menu {
+                if classic_menu {
                     wide!("Classic Only")
                 } else {
                     wide!("Not Installed")
@@ -5835,6 +5834,7 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 return 0isize;
             }
             (*st).shell_busy = false;
+            gui_shell_check_menus_again();
             InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
             if (*ev).is_register {
                 if (*ev).ok {
@@ -5973,6 +5973,13 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
         }
         WM_ERASEBKGND => {
             return 1isize;
+        }
+        WM_ACTIVATE => {
+            // The Explorer menus may have been changed while another window was in front
+            if (wp & 65535usize) as u16 != 0 {
+                gui_shell_check_menus_again();
+                InvalidateRect(hwnd, &raw mut (*st).rc_status, 0);
+            }
         }
         WM_PAINT => {
             let mut ps: tagPAINTSTRUCT = unsafe { core::mem::zeroed() };
