@@ -84,6 +84,80 @@ try {
         [IO.File]::WriteAllBytes($short, $data[0..($data.Length-2)])
         $null = Invoke-KramTest @('verify', $short) 1
     }
+
+    # One archive prints one line, as before. With several, each result has a
+    # name, a failure does not stop the rest, and only full success returns 0.
+    $text = Invoke-KramTest @('verify', "$root/sample.zip")
+    if ($text -notmatch '^Verified ZIP 4/4 files \(\d+\.\d\d MB\) in \d+\.\d\ds \(\d+\.\d MB/s\)$') {
+        throw "The output for one archive has changed: $text"
+    }
+    $all = foreach ($ext in 'kram','zip','rar','arj') { "$root/sample.$ext" }
+    $text = Invoke-KramTest (@('verify') + $all)
+    $list = Invoke-KramTest (@('info') + $all)
+    foreach ($archive in $all) {
+        if (!$text.Contains("Verified ${archive}: 4/4 files") -or !$list.Contains(" Archive: $archive (")) {
+            throw "Skipped $archive. $text $list"
+        }
+    }
+    if (!$text.EndsWith('Verified 4 of 4 archives, 0 failed') -or !$list.EndsWith('Listed 4 of 4 archives, 0 failed')) {
+        throw "Wrong summary. $text $list"
+    }
+    $data = [IO.File]::ReadAllBytes("$root/sample.arj")
+    $middle = $data.Length -shr 1
+    $data[$middle] = $data[$middle] -bxor 85
+    [IO.File]::WriteAllBytes("$root/damaged.arj", $data)
+    $text = Invoke-KramTest @('verify', "$root/short.zip", "$root/sample.zip", "$root/damaged.arj", "$root/sample.rar") 1
+    foreach ($result in "FAILED $root/short.zip", "Verified $root/sample.zip: 4/4", "FAILED $root/damaged.arj",
+                        "Verified $root/sample.rar: 4/4", 'Verified 2 of 4 archives, 2 failed') {
+        if (!$text.Contains($result)) { throw "Expected '$result' in: $text" }
+    }
+
+    # Each archive gets its own new folder. One with a name that is already
+    # taken must fail, and a broken archive must not leave an empty folder.
+    $several = "$root/several/new"
+    Copy-Item -LiteralPath "$root/sample.arj" -Destination "$root/other.name.arj"
+    $text = Invoke-KramTest @('unpack', "$root/sample.zip", "$root/short.zip", "$root/sample.rar", "$root/other.name.arj", $several) 1
+    if ($text -notmatch 'folder already exists.*/new/sample' -or !$text.EndsWith('Unpacked 2 of 4 archives, 2 failed')) {
+        throw "Expected a clash between two names. $text"
+    }
+    if (((Get-ChildItem -LiteralPath $several).Name | Sort-Object) -join ' ' -ne 'other.name sample') { throw 'Wrong folders' }
+    foreach ($folder in 'sample','other.name') {
+        foreach ($name in 'empty','sub/quotes.xml','pixels.png',$unicode) {
+            Assert-SameFile "$src/$name" "$several/$folder/$name"
+        }
+    }
+    [IO.File]::WriteAllText("$several/sample/empty", 'keep')
+    Remove-Item -LiteralPath "$several/sample/pixels.png"
+    $null = Invoke-KramTest @('unpack', "$root/sample.zip", "$root/other.name.arj", $several) 1
+    if ([IO.File]::ReadAllText("$several/sample/empty") -ne 'keep' -or (Test-Path "$several/sample/pixels.png")) {
+        throw 'Added files to a folder that already existed'
+    }
+
+    if ($IsWindows) {
+        # Windows shells pass patterns on. Short names must not widen them.
+        $set = "$root/set"
+        [void][IO.Directory]::CreateDirectory("$set/folder.zip")
+        foreach ($name in 'b.zip','A.ZIP') { Copy-Item -LiteralPath "$root/sample.zip" -Destination "$set/$name" }
+        [IO.File]::WriteAllText("$set/other-format.zipx", 'not an archive')
+        $text = Invoke-KramTest @('verify', "$set/*.zip")
+        if ($text -notmatch '(?s)/A\.ZIP: 4/4.*/b\.zip: 4/4.*Verified 2 of 2 archives, 0 failed$') { throw "Wrong files: $text" }
+        $text = Invoke-KramTest @('verify', "$set/*.rar", "$set/?.zip") 1
+        if ($text -notmatch '(?s)no files found.*/\*\.rar.*Verified 2 of 3 archives, 1 failed$') { throw "Expected no match: $text" }
+        $null = Invoke-KramTest @('verify', "$set/*.rar") 1
+        # A pattern that finds one archive works like its name.
+        Invoke-KramTest @('unpack', "$set/b*.zip", "$set/out")
+        Assert-SameFile "$src/pixels.png" "$set/out/pixels.png"
+    }
+
+    # Refuse what has no meaning, before doing any work.
+    foreach ($extra in @('pack', $src, "$root/extra.krm", "$root/second.krm"),
+                       @('convert', "$root/sample.zip", "$root/extra.krm", "$root/second.krm"),
+                       @('pack', $src, "$root/extra.krm", '--unknown'), @('verify', "$root/sample.zip", '-short.zip')) {
+        if ((Invoke-KramTest $extra 1) -notmatch 'unexpected argument: ' -or (Test-Path "$root/extra.krm")) {
+            throw "Ignored an extra argument: $extra"
+        }
+    }
+
     # A partial final group exercises the interleaved directory writers.
     # Include both stored and compressed entries near block boundaries.
     $mixed = Join-Path $root 'mixed-entries'
