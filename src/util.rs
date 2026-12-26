@@ -1,5 +1,8 @@
 use crate::*;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32,
+    Ordering::{Relaxed, SeqCst},
+};
 const KRAM_PATH_CAP: i32 = 4096;
 
 #[repr(C)]
@@ -793,6 +796,21 @@ fn write_error_reason(error: u32) -> *mut i8 {
     }
 }
 
+// Is the server that gets the files gone? Windows makes everything that goes
+// there by name wait for its own timeout, up to minutes each. So the first lost
+// connection ends all writing until the next job.
+pub(crate) fn output_lost() -> bool {
+    #[cfg(windows)]
+    return connection_lost(WRITE_ERROR.load(Relaxed));
+    #[cfg(target_os = "linux")]
+    false
+}
+
+// Did writing to this file fail? Then the archive may well be fine.
+pub(crate) unsafe fn write_failed(file: *mut _iobuf) -> bool {
+    !file.is_null() && (output_lost() || ferror(file) != 0)
+}
+
 // If a write of this job failed, say why, but only once. Returns false if there
 // is nothing to say.
 pub(crate) unsafe fn tell_write_error(path: *mut i8) -> bool {
@@ -826,6 +844,9 @@ pub(crate) unsafe fn fwrite(
     count: usize,
     stream: *mut _iobuf,
 ) -> usize {
+    if output_lost() {
+        return 0;
+    }
     let n = crt_fwrite(data, size, count, stream);
     noted(n == count);
     n
@@ -937,10 +958,24 @@ pub(crate) unsafe fn kram_mkdir(path: *mut i8) -> bool {
     ok
 }
 
+// Is something there? A server that is gone gives the same answer as a name that
+// is free, and the next question would wait just as long.
+#[cfg(windows)]
+unsafe fn attributes(path: *mut u16) -> u32 {
+    let attr = GetFileAttributesW(path);
+    if attr == u32::MAX && connection_lost(GetLastError()) {
+        noted(false);
+    }
+    attr
+}
+
 #[cfg(windows)]
 unsafe fn mkdir_wide(path: *mut u16) -> bool {
-    let mut attr = GetFileAttributesW(path);
+    let mut attr = attributes(path);
     if attr == u32::MAX {
+        if output_lost() {
+            return false;
+        }
         if CreateDirectoryW(path, ptr::null_mut()) != 0 {
             return true;
         }
@@ -982,7 +1017,7 @@ pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
 #[cfg(windows)]
 unsafe fn prepare_path(filepath: *mut i8, wide: &mut [u16]) -> bool {
     const SEP: u16 = b'\\' as u16;
-    if *filepath == 0 || strlen(filepath) >= KRAM_PATH_CAP as usize {
+    if *filepath == 0 || strlen(filepath) >= KRAM_PATH_CAP as usize || output_lost() {
         return false;
     }
     let n = MultiByteToWideChar(65001, 8, filepath, -1, wide.as_mut_ptr(), wide.len() as i32);
@@ -1410,10 +1445,14 @@ unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool 
     (*out).path = path;
     let mut guarded = !spool && !NO_GUARD.load(Relaxed);
     'exists: {
-        if GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX {
+        if attributes(wide.as_mut_ptr()) != u32::MAX {
             break 'exists;
         }
         'cycle1: for _ in 0..64 {
+            (*out).temp[0] = 0;
+            if output_lost() {
+                break;
+            }
             if !temporary_name(path, &mut (*out).temp)
                 || !kram_wpath(
                     &raw mut (*out).temp as *mut i8,
@@ -1451,6 +1490,10 @@ unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool 
         }
         noted_path(false, wide.as_mut_ptr());
         tell_write_error(path);
+        if output_lost() && (*out).temp[0] != 0 {
+            // The server may have made the file just before.
+            kram_output_abort(out);
+        }
         return false;
     }
     tell_exists(path);
@@ -1498,6 +1541,56 @@ pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bo
     false
 }
 
+// Delete an unfinished file on a share. False means that the server is gone and
+// the file may still be there. Windows can wait minutes for such a server, so a
+// thread does it and the caller only gives it a moment. A stuck thread ends by
+// itself in the end. Until then no more of them start.
+#[cfg(windows)]
+unsafe fn delete_remote(path: *mut u16) -> bool {
+    const ERROR_SEM_TIMEOUT: u32 = 121;
+    static STUCK: AtomicBool = AtomicBool::new(false);
+    unsafe extern "C" fn delete(path: *mut c_void) -> u32 {
+        let error = if DeleteFileW(path.cast()) != 0 {
+            0
+        } else {
+            GetLastError()
+        };
+        free(path);
+        STUCK.store(false, SeqCst);
+        error
+    }
+    if STUCK.load(SeqCst) {
+        // Maybe since the last job, which may have had another server.
+        return !output_lost()
+            && noted(DeleteFileW(path) != 0 || !connection_lost(GetLastError()));
+    }
+    let size = 2 * (wcslen(path) + 1);
+    let copy = malloc(size);
+    if copy.is_null() {
+        return false;
+    }
+    memcpy(copy, path.cast(), size);
+    let thread = CreateThread(ptr::null_mut(), 0, Some(delete), copy, 0, ptr::null_mut());
+    if thread.is_null() {
+        free(copy);
+        return false;
+    }
+    // If the connection is lost already, only a server that is back right away
+    // can still do it. If nobody knows, a busy server gets more time.
+    let mut error = ERROR_SEM_TIMEOUT;
+    let late = WaitForSingleObject(thread, if output_lost() { 250 } else { 10_000 }) != 0;
+    if !late {
+        GetExitCodeThread(thread, &mut error);
+    }
+    CloseHandle(thread);
+    SetLastError(error);
+    let ok = noted(!connection_lost(error));
+    if late {
+        STUCK.store(true, SeqCst);
+    }
+    ok
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
     tell_write_error((*out).path);
@@ -1513,7 +1606,17 @@ pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
         wide.as_mut_ptr(),
         KRAM_PATH_CAP as usize,
     ) {
-        DeleteFileW(wide.as_mut_ptr());
+        if !on_network_drive((*out).path) {
+            DeleteFileW(wide.as_mut_ptr());
+        } else if !delete_remote(wide.as_mut_ptr()) {
+            // If only reading the new archive back failed, nobody said this yet.
+            tell_write_error((*out).path);
+            fprintf!(
+                error_stream(),
+                cstr!("An unfinished file may be left: %s\n"),
+                (*out).temp.as_mut_ptr()
+            );
+        }
     }
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
 }
@@ -1567,7 +1670,8 @@ pub(crate) unsafe fn kram_output_finish_checked(
     check: Option<unsafe extern "C" fn(*mut i8, *mut c_void) -> bool>,
     ctx: *mut c_void,
 ) -> bool {
-    let mut ok: bool = noted(fflush((*out).fp) == 0) && ferror((*out).fp) == 0;
+    let mut ok: bool =
+        !output_lost() && noted(fflush((*out).fp) == 0) && ferror((*out).fp) == 0;
     if !noted(fclose((*out).fp) == 0) {
         ok = false;
     }

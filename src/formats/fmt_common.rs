@@ -1157,6 +1157,10 @@ pub(crate) unsafe fn kram_safe_out_path(
     dst: *mut i8,
     dst_cap: usize,
 ) -> bool {
+    // Nothing can be written there anymore, so do not even decode it.
+    if output_lost() {
+        return false;
+    }
     if out_dir.is_null() || *out_dir == 0 || entry_name.is_null() {
         return false;
     }

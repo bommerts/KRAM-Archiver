@@ -1840,8 +1840,8 @@ unsafe fn arj_read_entry(
         } else if let Some(crc) = arj_decode_ring(&mut bits, (*e).method, size, file.fp) {
             arj_crc_matches(e, crc)
         } else {
-            // If a write failed, nothing is wrong with the archive.
-            if file.fp.is_null() || ferror(file.fp) == 0 {
+            // If a write failed, nothing may be wrong with the archive.
+            if !write_failed(file.fp) {
                 fprintf!(
                     error_stream(),
                     cstr!("Error: ARJ decompress failed (method %u) on %s\n"),

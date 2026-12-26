@@ -2523,6 +2523,7 @@ extern "C" {
         arg3: u32,
     ) -> i32;
     pub(crate) fn GetFocus() -> *mut HWND__;
+    pub(crate) fn GetExitCodeThread(arg0: *mut c_void, arg1: *mut u32) -> i32;
     pub(crate) fn GetFullPathNameW(
         arg0: *mut u16,
         arg1: u32,

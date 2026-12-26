@@ -463,9 +463,15 @@ try {
             try { $stream.Write([byte[]]::new($size)) } finally { $stream.Dispose() }
         }
     } finally { $zip.Dispose() }
-    $message = Invoke-KramTest @('unpack', "$root/same.zip", "$root/same") 1
-    if ([regex]::Matches($message, 'Destination already exists.*same\.bin').Count -ne 1) {
-        throw "Expected the taken name. $message"
+    # On a share the unfinished file is deleted in a different way.
+    $places = @("$root/same")
+    if ($IsWindows -and (Test-Path -LiteralPath $share)) { $places += "$share/same-far" }
+    foreach ($place in $places) {
+        $message = Invoke-KramTest @('unpack', "$root/same.zip", $place) 1
+        if ([regex]::Matches($message, 'Destination already exists.*same\.bin').Count -ne 1) {
+            throw "Expected the taken name. $message"
+        }
+        if (@(Get-ChildItem -LiteralPath $place -Force).Count -ne 1) { throw "Expected one file in $place" }
     }
 
     # Exercise matching and early rejection of DEFLATE streams. A sync flush
