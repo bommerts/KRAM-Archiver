@@ -117,6 +117,23 @@ static mut gp: GdiPlus = unsafe { core::mem::zeroed() };
 static mut s_cache: [IconCacheEntry; 192] = [unsafe { core::mem::zeroed() }; 192];
 static mut s_cache_count: i32 = 0;
 
+// Finished rounded boxes, because copying one is many times faster than drawing it with
+// GDI+. Those used longest ago go when there are too many.
+#[derive(Clone, Copy)]
+struct KeptPicture {
+    key: [u32; 6],
+    hbmp: *mut HBITMAP__,
+    bytes: usize,
+    used: u32,
+}
+const KEPT_BYTES: usize = 2 << 20;
+static mut s_kept: [KeptPicture; 256] = [unsafe { core::mem::zeroed() }; 256];
+static mut s_kept_count: usize = 0;
+static mut s_kept_bytes: usize = 0;
+static mut s_kept_clock: u32 = 0;
+// Shared by all copies: making one for each took as long as the copy itself
+static mut s_copy_dc: *mut HDC__ = ptr::null_mut::<HDC__>();
+
 // --- Color Utilities ---
 unsafe fn make_argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
@@ -344,10 +361,19 @@ pub(crate) unsafe fn gui_icons_clear_cache() {
         }
     }
     s_cache_count = 0;
+    for i in 0..s_kept_count {
+        DeleteObject(s_kept[i].hbmp.cast::<c_void>());
+    }
+    s_kept_count = 0;
+    s_kept_bytes = 0;
 }
 
 pub(crate) unsafe fn gui_icons_shutdown() {
     gui_icons_clear_cache();
+    if !s_copy_dc.is_null() {
+        DeleteDC(s_copy_dc);
+        s_copy_dc = ptr::null_mut::<HDC__>();
+    }
     if gp.ready {
         if let Some(shutdown) = gp.Shutdown {
             shutdown(gp.token);
@@ -580,33 +606,22 @@ unsafe fn v_vgrad(c: *mut IconCtx, y1: f32, y2: f32, top_col: u32, bot_col: u32)
     br
 }
 
-pub(crate) unsafe fn gui_gdip_fill_round_rect(
-    hdc: *mut HDC__,
-    rc: *mut tagRECT,
+unsafe fn draw_box(
+    g: *mut c_void,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
     rad: f32,
     fill: u32,
     border: u32,
-) -> bool {
-    if !gp.ready || rc.is_null() {
-        return false;
-    }
-    let w: f32 = ((*rc).right - (*rc).left) as f32;
-    let h: f32 = ((*rc).bottom - (*rc).top) as f32;
-    if w <= 0.0f32 || h <= 0.0f32 || RectVisible(hdc, rc) == 0 {
-        return true;
-    }
-    let mut g: *mut c_void = ptr::null_mut::<c_void>();
-    if (gp.CreateFromHDC).unwrap()(hdc, &raw mut g) != GP_OK || g.is_null() {
-        return false;
-    }
-    (gp.SetSmoothingMode).unwrap()(g, GP_SMOOTH_ANTIALIAS);
-    (gp.SetPixelOffsetMode).unwrap()(g, GP_PIXELOFFSET_HQ);
+) {
     if fill != u32::MAX {
         let mut br: *mut c_void = ptr::null_mut::<c_void>();
         if (gp.CreateSolidFill).unwrap()(cref_argb(fill, 255u8), &raw mut br) == GP_OK
             && !br.is_null()
         {
-            let p: *mut c_void = make_rrect_path((*rc).left as f32, (*rc).top as f32, w, h, rad);
+            let p: *mut c_void = make_rrect_path(x, y, w, h, rad);
             if !p.is_null() {
                 (gp.FillPath).unwrap()(g, br, p);
                 (gp.DeletePath).unwrap()(p);
@@ -625,8 +640,8 @@ pub(crate) unsafe fn gui_gdip_fill_round_rect(
             && !pen.is_null()
         {
             let p: *mut c_void = make_rrect_path(
-                (*rc).left as f32 + 0.5f32,
-                (*rc).top as f32 + 0.5f32,
+                x + 0.5f32,
+                y + 0.5f32,
                 w - 1.0f32,
                 h - 1.0f32,
                 if rad > 0.5f32 { rad - 0.5f32 } else { 0.0f32 },
@@ -638,6 +653,139 @@ pub(crate) unsafe fn gui_gdip_fill_round_rect(
             (gp.FreePen).unwrap()(pen);
         }
     }
+}
+
+// The picture for `key`, drawn first if it is not there yet. Null if it is too large to keep.
+unsafe fn kept_picture(
+    key: [u32; 6],
+    w: i32,
+    h: i32,
+    draw: impl FnOnce(*mut c_void),
+) -> *mut HBITMAP__ {
+    let kept: &mut [KeptPicture; 256] = &mut *(&raw mut s_kept);
+    s_kept_clock = s_kept_clock.wrapping_add(1);
+    if let Some(hit) = kept[..s_kept_count].iter_mut().find(|k| k.key == key) {
+        hit.used = s_kept_clock;
+        return hit.hbmp;
+    }
+    // Windows gives each picture whole memory pages
+    let bytes: usize = (w as usize * h as usize * 4).next_multiple_of(4096);
+    if bytes > KEPT_BYTES / 8 {
+        return ptr::null_mut::<HBITMAP__>();
+    }
+    let hbmp: *mut HBITMAP__ = render_to_dib(w, h, draw);
+    if hbmp.is_null() {
+        return hbmp;
+    }
+    while s_kept_count == kept.len() || s_kept_bytes + bytes > KEPT_BYTES {
+        let oldest: usize = (0..s_kept_count).min_by_key(|&i| kept[i].used).unwrap_or(0);
+        DeleteObject(kept[oldest].hbmp.cast::<c_void>());
+        s_kept_bytes -= kept[oldest].bytes;
+        s_kept_count -= 1;
+        kept[oldest] = kept[s_kept_count];
+    }
+    kept[s_kept_count] = KeptPicture {
+        key,
+        hbmp,
+        bytes,
+        used: s_kept_clock,
+    };
+    s_kept_count += 1;
+    s_kept_bytes += bytes;
+    hbmp
+}
+
+// Copy a part of a picture that may be see-through in places
+unsafe fn blend_picture(
+    hdc: *mut HDC__,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    hbmp: *mut HBITMAP__,
+    from_x: i32,
+) {
+    if s_copy_dc.is_null() {
+        s_copy_dc = CreateCompatibleDC(ptr::null_mut::<HDC__>());
+    }
+    let old: *mut c_void = SelectObject(s_copy_dc, hbmp.cast::<c_void>());
+    let bf: _BLENDFUNCTION = _BLENDFUNCTION {
+        BlendOp: 0u8,
+        BlendFlags: 0u8,
+        SourceConstantAlpha: 255u8,
+        AlphaFormat: 1u8,
+    };
+    AlphaBlend(hdc, x, y, w, h, s_copy_dc, from_x, 0, w, h, bf);
+    SelectObject(s_copy_dc, old);
+}
+
+pub(crate) unsafe fn gui_gdip_fill_round_rect(
+    hdc: *mut HDC__,
+    rc: *mut tagRECT,
+    rad: f32,
+    fill: u32,
+    border: u32,
+) -> bool {
+    if !gp.ready || rc.is_null() {
+        return false;
+    }
+    let w: i32 = (*rc).right - (*rc).left;
+    let h: i32 = (*rc).bottom - (*rc).top;
+    if w <= 0 || h <= 0 {
+        return true;
+    }
+    // A box is plain between its rounded ends, so keep only those and use them for every width
+    let ends: i32 = w.min(2 * (rad as i32 + 1));
+    let key: [u32; 6] = [0, ends as u32, h as u32, rad.to_bits(), fill, border];
+    let pic: *mut HBITMAP__ = kept_picture(key, ends, h, |g| {
+        draw_box(g, 0.0f32, 0.0f32, ends as f32, h as f32, rad, fill, border)
+    });
+    if !pic.is_null() {
+        if ends == w {
+            blend_picture(hdc, (*rc).left, (*rc).top, w, h, pic, 0);
+            return true;
+        }
+        let end: i32 = ends / 2;
+        blend_picture(hdc, (*rc).left, (*rc).top, end, h, pic, 0);
+        blend_picture(hdc, (*rc).right - end, (*rc).top, end, h, pic, end);
+        let mut mid: tagRECT = tagRECT {
+            left: (*rc).left + end,
+            right: (*rc).right - end,
+            ..*rc
+        };
+        if border != u32::MAX && h >= 2 {
+            mid.bottom = mid.top + 1;
+            gui_fill_rect(hdc, &raw mut mid, border);
+            mid.top = (*rc).bottom - 1;
+            mid.bottom = (*rc).bottom;
+            gui_fill_rect(hdc, &raw mut mid, border);
+            mid.top = (*rc).top + 1;
+            mid.bottom = (*rc).bottom - 1;
+        }
+        if fill != u32::MAX {
+            gui_fill_rect(hdc, &raw mut mid, fill);
+        }
+        return true;
+    }
+    if RectVisible(hdc, rc) == 0 {
+        return true;
+    }
+    let mut g: *mut c_void = ptr::null_mut::<c_void>();
+    if (gp.CreateFromHDC).unwrap()(hdc, &raw mut g) != GP_OK || g.is_null() {
+        return false;
+    }
+    (gp.SetSmoothingMode).unwrap()(g, GP_SMOOTH_ANTIALIAS);
+    (gp.SetPixelOffsetMode).unwrap()(g, GP_PIXELOFFSET_HQ);
+    draw_box(
+        g,
+        (*rc).left as f32,
+        (*rc).top as f32,
+        w as f32,
+        h as f32,
+        rad,
+        fill,
+        border,
+    );
     (gp.DeleteGraphics).unwrap()(g);
     true
 }
@@ -1590,12 +1738,7 @@ unsafe fn render_icon_gdip(g: *mut c_void, ox: f32, oy: f32, sz: f32, icon_id: i
 }
 
 // Premultiplied 32bpp ARGB Bitmap Creation + Fast AlphaBlend Cache
-unsafe fn render_icon_to_dib(icon_id: i32, sz: i32, pad: i32, col: u32) -> *mut HBITMAP__ {
-    if !gp.ready || sz <= 0 {
-        return ptr::null_mut::<HBITMAP__>();
-    }
-    let bw: i32 = sz + pad * 2;
-    let bh: i32 = sz + pad * 2;
+unsafe fn render_to_dib(bw: i32, bh: i32, draw: impl FnOnce(*mut c_void)) -> *mut HBITMAP__ {
     let mut bmi: tagBITMAPINFO = unsafe { core::mem::zeroed() };
     memset(&raw mut bmi as *mut c_void, 0, size_of::<tagBITMAPINFO>());
     bmi.bmiHeader.biSize = size_of::<tagBITMAPINFOHEADER>() as u32;
@@ -1636,12 +1779,21 @@ unsafe fn render_icon_to_dib(icon_id: i32, sz: i32, pad: i32, col: u32) -> *mut 
         if (gp.GetImageGraphicsContext).unwrap()(gpbmp, &raw mut g) == GP_OK && !g.is_null() {
             (gp.SetSmoothingMode).unwrap()(g, GP_SMOOTH_ANTIALIAS);
             (gp.SetPixelOffsetMode).unwrap()(g, GP_PIXELOFFSET_HQ);
-            render_icon_gdip(g, pad as f32, pad as f32, sz as f32, icon_id, col);
+            draw(g);
             (gp.DeleteGraphics).unwrap()(g);
         }
         (gp.DisposeImage).unwrap()(gpbmp);
     }
     hbmp
+}
+
+unsafe fn render_icon_to_dib(icon_id: i32, sz: i32, pad: i32, col: u32) -> *mut HBITMAP__ {
+    if !gp.ready || sz <= 0 {
+        return ptr::null_mut::<HBITMAP__>();
+    }
+    render_to_dib(sz + pad * 2, sz + pad * 2, |g| {
+        render_icon_gdip(g, pad as f32, pad as f32, sz as f32, icon_id, col)
+    })
 }
 
 pub(crate) unsafe fn gui_icon_create_menu_bitmap(
@@ -1723,34 +1875,9 @@ pub(crate) unsafe fn gui_draw_vector_icon(
         (*hit).bw = sz + pad * 2;
         (*hit).bh = sz + pad * 2;
     }
-    let mem: *mut HDC__ = CreateCompatibleDC(hdc);
-    if mem.is_null() {
-        return;
-    }
-    let old: *mut c_void = SelectObject(mem, (*hit).hbmp);
-    let bf: _BLENDFUNCTION = _BLENDFUNCTION {
-        BlendOp: 0u8,
-        BlendFlags: 0u8,
-        SourceConstantAlpha: 255u8,
-        AlphaFormat: 1u8,
-    };
     let dx: i32 = cx - (*hit).bw / 2;
     let dy: i32 = cy - (*hit).bh / 2;
-    AlphaBlend(
-        hdc,
-        dx,
-        dy,
-        (*hit).bw,
-        (*hit).bh,
-        mem,
-        0,
-        0,
-        (*hit).bw,
-        (*hit).bh,
-        bf,
-    );
-    SelectObject(mem, old);
-    DeleteDC(mem);
+    blend_picture(hdc, dx, dy, (*hit).bw, (*hit).bh, (*hit).hbmp, 0);
 }
 
 pub(crate) unsafe fn gui_draw_spinner(
@@ -2003,4 +2130,127 @@ pub(crate) unsafe fn gui_icon_for_filename(name: *mut i8, out_col: *mut u32) -> 
         *out_col = g_theme.text_secondary;
     }
     VICON_FILE
+}
+
+#[cfg(test)]
+pub(crate) mod picture_tests {
+    use super::*;
+    // The theme and the kept pictures belong to the whole program, but tests run side by side.
+    pub(crate) fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static DRAWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // After a failed test the others can still go on.
+        DRAWING.lock().unwrap_or_else(|failed| failed.into_inner())
+    }
+
+    // The pixels of a one-colored picture after drawing on it.
+    pub(crate) unsafe fn drawn(
+        w: i32,
+        h: i32,
+        blank: u32,
+        draw: impl FnOnce(*mut HDC__),
+    ) -> Vec<u32> {
+        let mut info: tagBITMAPINFO = core::mem::zeroed();
+        info.bmiHeader.biSize = size_of::<tagBITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits: *mut c_void = ptr::null_mut();
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let bmp = CreateDIBSection(dc, &raw mut info, 0, &raw mut bits, ptr::null_mut(), 0);
+        assert!(!bits.is_null());
+        let old = SelectObject(dc, bmp.cast());
+        let pixels = core::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
+        pixels.fill(blank);
+        draw(dc);
+        // Also waits until everything is drawn.
+        SelectObject(dc, old);
+        let out = pixels.iter().map(|p| p & 0x00FF_FFFF).collect();
+        DeleteObject(bmp.cast());
+        DeleteDC(dc);
+        out
+    }
+
+    #[test]
+    fn a_kept_box_looks_like_a_drawn_one() {
+        let _one = one_at_a_time();
+        unsafe {
+            gui_icons_init();
+            assert!(gp.ready);
+            let (fill, border, none) = (0x00AA_5522, 0x0022_DDEE, u32::MAX);
+            for (w, h) in [(1, 1), (3, 6), (5, 6), (48, 8), (23, 23), (66, 48), (301, 28)] {
+                for rad in [0, 2, 3, 6, 11, 40] {
+                    for (fill, border) in [(fill, none), (fill, border), (none, border)] {
+                        let mut rc = tagRECT {
+                            left: 7,
+                            top: 5,
+                            right: 7 + w,
+                            bottom: 5 + h,
+                        };
+                        let size = (w + 14, h + 10);
+                        let direct = drawn(size.0, size.1, 0x0030_4050, |dc| {
+                            let mut g: *mut c_void = ptr::null_mut();
+                            assert_eq!((gp.CreateFromHDC).unwrap()(dc, &raw mut g), GP_OK);
+                            (gp.SetSmoothingMode).unwrap()(g, GP_SMOOTH_ANTIALIAS);
+                            (gp.SetPixelOffsetMode).unwrap()(g, GP_PIXELOFFSET_HQ);
+                            let (x, y, w, h) = (7.0, 5.0, w as f32, h as f32);
+                            draw_box(g, x, y, w, h, rad as f32, fill, border);
+                            (gp.DeleteGraphics).unwrap()(g);
+                        });
+                        let kept = drawn(size.0, size.1, 0x0030_4050, |dc| {
+                            assert!(gui_gdip_fill_round_rect(
+                                dc,
+                                &raw mut rc,
+                                rad as f32,
+                                fill,
+                                border
+                            ));
+                        });
+                        // Blending rounds each color by itself, so allow the smallest step.
+                        for (a, b) in direct.iter().zip(&kept) {
+                            for shift in [0, 8, 16] {
+                                let step = (a >> shift & 255).abs_diff(b >> shift & 255);
+                                assert!(step <= 1, "{w}x{h} radius {rad}: {a:06x} and {b:06x}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kept_pictures_stay_within_their_limits() {
+        let _one = one_at_a_time();
+        unsafe {
+            gui_icons_init();
+            gui_icons_clear_cache();
+            let often = kept_picture([9; 6], 8, 8, |_| ());
+            let mut all = vec![often];
+            for (count, side) in [(1000, 8), (200, 200), (3, 2000)] {
+                for i in 0..count {
+                    let pic = kept_picture([side as u32, i, 0, 0, 0, 0], side, side, |_| ());
+                    assert_eq!(pic.is_null(), side == 2000, "too large to keep");
+                    all.push(pic);
+                    assert!(s_kept_count <= 256 && s_kept_bytes <= KEPT_BYTES);
+                    // The one in constant use is never the one to go.
+                    assert_eq!(kept_picture([9; 6], 8, 8, |_| panic!()), often);
+                }
+            }
+            let mut about: tagBITMAP = core::mem::zeroed();
+            let mut check = || {
+                for &pic in &all {
+                    // Windows only describes pictures that still exist.
+                    let size = size_of::<tagBITMAP>() as i32;
+                    let exists = GetObjectW(pic.cast(), size, (&raw mut about).cast()) != 0;
+                    let kept = (0..s_kept_count).any(|i| s_kept[i].hbmp == pic);
+                    assert_eq!(exists, kept, "a picture exists as long as it is kept");
+                }
+            };
+            check();
+            gui_icons_clear_cache();
+            assert_eq!((s_kept_count, s_kept_bytes), (0, 0));
+            check();
+        }
+    }
 }

@@ -2411,6 +2411,16 @@ extern "C" {
     pub(crate) fn EnableWindow(arg0: *mut HWND__, arg1: i32) -> i32;
     pub(crate) fn EndPaint(arg0: *mut HWND__, arg1: *mut tagPAINTSTRUCT) -> i32;
     pub(crate) fn EnterCriticalSection(arg0: *mut _RTL_CRITICAL_SECTION);
+    pub(crate) fn ExtTextOutW(
+        arg0: *mut HDC__,
+        arg1: i32,
+        arg2: i32,
+        arg3: u32,
+        arg4: *mut tagRECT,
+        arg5: *mut u16,
+        arg6: u32,
+        arg7: *mut i32,
+    ) -> i32;
     pub(crate) fn FileTimeToDosDateTime(
         arg0: *mut _FILETIME,
         arg1: *mut u16,

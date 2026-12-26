@@ -6830,6 +6830,7 @@ pub(crate) unsafe fn run_desktop(
 #[cfg(test)]
 mod paint_tests {
     use super::*;
+    use crate::gui_icons::picture_tests::{drawn, one_at_a_time};
     const W: i32 = 1100;
     const H: i32 = 640;
     // Not a color of either theme: marks pixels that the painting left alone.
@@ -6878,25 +6879,9 @@ mod paint_tests {
 
     // The window's pixels after a repaint of one part.
     unsafe fn painted(st: *mut MainState, mut part: tagRECT) -> Vec<u32> {
-        let mut info: tagBITMAPINFO = core::mem::zeroed();
-        info.bmiHeader.biSize = size_of::<tagBITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = W;
-        info.bmiHeader.biHeight = -H;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        let mut bits: *mut c_void = ptr::null_mut();
-        let dc = CreateCompatibleDC(ptr::null_mut());
-        let bmp = CreateDIBSection(dc, &raw mut info, 0, &raw mut bits, ptr::null_mut(), 0);
-        assert!(!bits.is_null());
-        let old = SelectObject(dc, bmp.cast());
-        let pixels = core::slice::from_raw_parts_mut(bits.cast::<u32>(), (W * H) as usize);
-        pixels.fill(UNTOUCHED);
-        paint_main_chrome(st, dc, &raw mut part);
-        SelectObject(dc, old);
-        let out = pixels.iter().map(|p| p & 0x00FF_FFFF).collect();
-        DeleteObject(bmp.cast());
-        DeleteDC(dc);
-        out
+        drawn(W, H, UNTOUCHED, |dc| {
+            paint_main_chrome(st, dc, &raw mut part)
+        })
     }
 
     fn inside(rc: &tagRECT, at: usize) -> bool {
@@ -6906,6 +6891,7 @@ mod paint_tests {
 
     #[test]
     fn a_partial_repaint_looks_like_a_full_one() {
+        let _one = one_at_a_time();
         unsafe {
             gui_icons_init();
             let whole = tagRECT {

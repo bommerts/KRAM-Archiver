@@ -800,6 +800,13 @@ pub(crate) unsafe fn gui_fill_round_rect(
     }
 }
 
+// A plain rectangle, without making a brush for it
+pub(crate) unsafe fn gui_fill_rect(hdc: *mut HDC__, rc: *mut tagRECT, color: u32) {
+    let old: u32 = SetBkColor(hdc, color);
+    ExtTextOutW(hdc, 0, 0, 2u32, rc, ptr::null_mut::<u16>(), 0u32, ptr::null_mut::<i32>());
+    SetBkColor(hdc, old);
+}
+
 pub(crate) unsafe fn gui_draw_pill(
     hdc: *mut HDC__,
     rc: *mut tagRECT,
