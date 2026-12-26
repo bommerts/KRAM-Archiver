@@ -490,7 +490,7 @@ unsafe fn zip_store_again(ctx: *mut ZipPackCtx, big: &ZipBig) -> bool {
 
 // Decode one run from the archive that was just written.
 pub(crate) unsafe extern "C" fn par_zip_run(i: usize, arg: *mut c_void) {
-    let ctx = arg.cast::<ZipUnpackCtx>();
+    let ctx = arg.cast::<ZipRuns>();
     let run = (*ctx).runs.add(i);
     let mut e = ZipEntry {
         method: if (*run).deflated { 8 } else { 0 },
