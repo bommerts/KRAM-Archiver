@@ -4229,22 +4229,16 @@ unsafe fn unpack_groups(
                         i += 1usize;
                     }
                 }
-                // A large primary bucket must be decoded anyway. Keep its small
-                // dependencies beside it to avoid reloading it for every file.
-                let primary: u64 = if g < (*m).buckets.len() {
-                    (*m).buckets.as_slice()[g].raw_size
-                } else {
-                    0u64
-                };
-                (*r).pinned = bytes <= (12u32 * 1024u32 * 1024u32) as u64
-                    || bytes - primary <= (12u32 * 1024u32 * 1024u32 / 2u32) as u64;
+                // Hold all buckets of the group if they fit, to avoid loading
+                // them again for every file.
+                (*r).pinned = bytes <= (*r).shared_cache;
                 if (*r).pinned {
                     // Decode the largest first, before smaller buffers occupy RAM.
                     if g < (*m).buckets.len()
                         && (*(*r).cache.wrapping_add(g)).data.is_null()
                         && !load_buckets(r, g, 1usize)
                     {
-                        return false;
+                        (*r).pinned = false;
                     }
                     {
                         let mut i: usize = 0;
@@ -4253,7 +4247,7 @@ unsafe fn unpack_groups(
                                 && (*(*r).cache.wrapping_add(i)).data.is_null()
                                 && !load_buckets(r, i, 1usize)
                             {
-                                return false;
+                                (*r).pinned = false;
                             }
                             i += 1usize;
                         }
@@ -4653,6 +4647,7 @@ unsafe fn restore_solid_buckets(
         AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed},
     };
+    const DAMAGED: usize = 1 << SCLASS_COUNT;
     struct Group {
         mask: usize,
         first: usize,
@@ -4680,22 +4675,17 @@ unsafe fn restore_solid_buckets(
                     break;
                 }
                 decode_slot(index, check.batch.cast());
+                // The first file that needs a damaged bucket finds its slot
+                // empty, reports itself and stops the others.
                 let slot = &*(*reader).cache.add(index);
-                let bit = if slot.data.is_null() {
-                    usize::MAX
-                } else {
-                    1 << index
-                };
-                check.ready.fetch_or(bit, AcqRel);
+                let bad = if slot.data.is_null() { DAMAGED } else { 0 };
+                check.ready.fetch_or(1 << index | bad, AcqRel);
                 WakeByAddressAll(check.ready.as_ptr());
             }
             return;
         }
         loop {
             let ready = check.ready.load(Acquire);
-            if ready == usize::MAX {
-                return;
-            }
             for group in check.groups {
                 if ready & group.mask != group.mask || group.next.load(Relaxed) >= group.len {
                     continue;
@@ -4721,7 +4711,7 @@ unsafe fn restore_solid_buckets(
                 }
                 return;
             }
-            if ready == (1 << check.buckets) - 1 {
+            if ready & !DAMAGED == (1 << check.buckets) - 1 {
                 return;
             }
             if WaitOnAddress(check.ready.as_ptr(), &ready, size_of::<usize>(), u32::MAX) == 0 {
@@ -5030,7 +5020,8 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
             return ok;
         }
     }
-    let mut blocks: bool = n > 1usize && block_recipes(r);
+    let streamed: bool = block_recipes(r);
+    let mut blocks: bool = n > 1usize && streamed;
     (*r).decode_workers = if blocks {
         worker_limit(work_mib, 12u32, 32)
     } else {
@@ -5057,25 +5048,16 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
         // room than that, repeats decode the same blocks again and again.
         (*r).shared_cache = u64::from(work_mib.min(64)) << 20;
     }
-    let solid: bool = (*m).buckets.len() <= SCLASS_COUNT as usize
-        && (*r).largest_transform <= (64u32 * 1024u32 * 1024u32) as u64;
+    let total: u64 = (*m).buckets.iter().map(|b| b.raw_size).sum();
+    // Large streamed archives already decode each block just once.
+    let solid: bool =
+        (*m).buckets.len() <= SCLASS_COUNT as usize && (!streamed || total <= 64 << 20);
     blocks = blocks && (*r).decode_workers > 1;
     let independent: bool =
         dir.is_null() || n <= 1usize || (solid || blocks) && independent_targets(m);
     if solid {
-        let mut total: u64 = 0;
-        let mut neural: bool = false;
-        {
-            let mut i: usize = 0;
-            while i < (*m).buckets.len() {
-                let b = &(*m).buckets.as_slice()[i];
-                total += b.raw_size;
-                if b.codec == CODEC_NEURAL_GPU {
-                    neural = true;
-                }
-                i += 1usize;
-            }
-        }
+        let largest: u64 = (*m).buckets.iter().map(|b| b.raw_size).max().unwrap_or(0);
+        let neural: bool = (*m).buckets.iter().any(|b| b.codec == CODEC_NEURAL_GPU);
         // Keep the cache immutable while independent files are restored.
         // Reserve room for each worker's temporary buffers.
         let scratch_mib: u32 = ((2u64 * (*r).largest_transform + 1048575u64) >> 20) as u32;
@@ -5100,13 +5082,14 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
         } else {
             1
         };
-        // Always do a single GPU decode. CPU jobs can fall back to groups
-        // when the full decoded archive would use too much memory.
-        let mut limit: u64 = work_mib as u64 * 1024u64 * 1024u64 / 4u64;
-        if neural || limit > (64u32 * 1024u32 * 1024u32) as u64 {
-            limit = (64u32 * 1024u32 * 1024u32) as u64;
-        }
-        if total <= limit && (*r).size - (*r).payload <= limit {
+        // Documents and images can unpack to many times their packed size.
+        // Decoding a bucket again for every file is far slower than holding
+        // it. Any path needs the largest one. Allow a quarter of free memory
+        // (twice work_mib) for the others, but never more than 512 MiB. A GPU
+        // decode is so slow that small neural archives always fit.
+        let share: u32 = if neural { work_mib.max(64) } else { work_mib };
+        (*r).shared_cache = largest + (u64::from(share.min(256)) << 21);
+        if total + (*r).size - (*r).payload <= (*r).shared_cache {
             #[cfg(windows)]
             if workers > 1 {
                 if dir.is_null() {
@@ -5118,13 +5101,20 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
                     return ok;
                 }
             }
-            if !load_buckets(r, 0usize, (*m).buckets.len()) {
+            if load_buckets(r, 0usize, (*m).buckets.len()) {
+                (*r).pinned = true;
+                return unpack_batch(r, dir, count, ptr::null_mut::<usize>(), n, workers);
+            }
+            if neural {
                 return false;
             }
-            (*r).pinned = true;
-            return unpack_batch(r, dir, count, ptr::null_mut::<usize>(), n, workers);
-        }
-        if independent && !neural && total <= (64u32 * 1024u32 * 1024u32) as u64 {
+            // A bucket is damaged or memory ran out. Go on file by file to
+            // restore those before it and to name the first bad one.
+            for i in 0..(*m).buckets.len() {
+                buf_free((*r).cache.add(i));
+            }
+            (*r).held = 0;
+        } else if independent && !neural {
             let groups: *mut u8 = malloc(n).cast::<u8>();
             let indices: *mut usize =
                 malloc((n as u64 * size_of::<usize>() as u64) as usize).cast::<usize>();

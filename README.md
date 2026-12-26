@@ -52,6 +52,8 @@ Before removing any originals, verify your archive and check the restored files.
 
 Kram limits how much work it queues based on available memory. Large jobs switch to block compression above 64 MiB of input or 4,096 files. Folder batches can share repeated bytes. Oversized files stream through smaller blocks. The compression and extraction queues use a fixed maximum number of workers and release completed output in order. The scheduling budget is separate from codec buffers, file metadata, GPU memory and the optional model.
 
+For smaller .krm jobs, checking and extracting keep the largest block in memory, plus up to a quarter of free memory (64 to 512 MiB) for the other blocks. This avoids unpacking the same data again for every file.
+
 A large single file that fits in one batch is written directly. For multi-batch jobs, leave room beside the output for up to twice the compressed size. Conversion also needs temporary room for the extracted files. The verification and comparison scripts use unique temporary directories and remove them when finished.
 
 ## Optional NVIDIA support
