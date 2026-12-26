@@ -183,6 +183,36 @@ unsafe fn center_window(hwnd: *mut HWND__, owner: *mut HWND__) {
     SetWindowPos(hwnd, ptr::null_mut::<HWND__>(), x, y, 0, 0, (1 | 4) as u32);
 }
 
+const PM_REMOVE: u32 = 1;
+const QS_ALLINPUT: u32 = 0x1cff;
+const MWMO_INPUTAVAILABLE: u32 = 4;
+
+/// Waits for the next message to a dialog. False once it is done or KRAM is quitting.
+unsafe fn next_message(msg: &mut tagMSG, done: *const bool) -> bool {
+    while !*done {
+        if PeekMessageW(msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            if msg.message != WM_QUIT {
+                return true;
+            }
+            // The main window is gone. Pass this on, or its own loop waits forever.
+            PostQuitMessage(msg.wParam as i32);
+            return false;
+        }
+        // Windows and installers hand their close request straight to the window.
+        // GetMessageW would answer it and wait on, so look at the flag in between.
+        if !*done {
+            MsgWaitForMultipleObjectsEx(
+                0,
+                ptr::null_mut(),
+                u32::MAX,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+    }
+    false
+}
+
 unsafe fn run_modal_loop_ex(
     hwnd: *mut HWND__,
     owner: *mut HWND__,
@@ -197,9 +227,7 @@ unsafe fn run_modal_loop_ex(
         UpdateWindow(hwnd);
     }
     let mut msg: tagMSG = unsafe { core::mem::zeroed() };
-    'cycle1: while !*done_flag
-        && GetMessageW(&raw mut msg, ptr::null_mut::<HWND__>(), 0u32, 0u32) > 0
-    {
+    'cycle1: while next_message(&mut msg, done_flag) {
         if msg.message == 256u32 && msg.wParam == 27usize {
             SendMessageW(hwnd, 16u32, 0usize, 0isize);
             continue 'cycle1;
@@ -4689,8 +4717,7 @@ pub(crate) unsafe fn gui_show_update_prompt_dialog(
     ShowWindow(hwnd, 5);
     UpdateWindow(hwnd);
     let mut msg: tagMSG = unsafe { core::mem::zeroed() };
-    'cycle1: while !st.done && GetMessageW(&raw mut msg, ptr::null_mut::<HWND__>(), 0u32, 0u32) > 0
-    {
+    'cycle1: while next_message(&mut msg, &raw const st.done) {
         if msg.message == 256u32 {
             if msg.wParam == 27usize {
                 SendMessageW(hwnd, 16u32, 0usize, 0isize);
@@ -5029,8 +5056,7 @@ pub(crate) unsafe fn gui_msgbox(
     ShowWindow(hwnd, 5);
     UpdateWindow(hwnd);
     let mut msg: tagMSG = unsafe { core::mem::zeroed() };
-    'cycle1: while !st.done && GetMessageW(&raw mut msg, ptr::null_mut::<HWND__>(), 0u32, 0u32) > 0
-    {
+    'cycle1: while next_message(&mut msg, &raw const st.done) {
         if msg.message == 256u32 {
             if msg.wParam == 27usize {
                 SendMessageW(hwnd, 16u32, 0usize, 0isize);
@@ -5063,4 +5089,87 @@ pub(crate) unsafe fn gui_msgbox(
         DestroyWindow(hwnd);
     }
     st.result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" {
+        fn FindWindowExW(
+            parent: *mut HWND__,
+            after: *mut HWND__,
+            class: *mut u16,
+            title: *mut u16,
+        ) -> *mut HWND__;
+        fn GetCurrentThreadId() -> u32;
+        fn GetWindowThreadProcessId(window: *mut HWND__, process: *mut u32) -> u32;
+    }
+
+    // Windows never draws a dialog that belongs to HWND_MESSAGE. The rest works as usual.
+    const UNSEEN: *mut HWND__ = -3isize as *mut HWND__;
+
+    // The timer ends the wait when a dialog kept the quit message to itself.
+    unsafe fn quit_reaches_the_main_loop() -> bool {
+        let timer = SetTimer(ptr::null_mut(), 0, 10, None);
+        let mut msg: tagMSG = core::mem::zeroed();
+        let got = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+        KillTimer(ptr::null_mut(), timer);
+        got == 0 && msg.wParam == 7
+    }
+
+    #[test]
+    fn dialogs_pass_the_quit_message_on() {
+        unsafe {
+            PostQuitMessage(7);
+            gui_show_about_dialog(UNSEEN);
+            assert!(quit_reaches_the_main_loop());
+            PostQuitMessage(7);
+            assert!(!gui_show_update_prompt_dialog(UNSEEN, wide!("9.9.9")));
+            assert!(quit_reaches_the_main_loop());
+            PostQuitMessage(7);
+            gui_msgbox(UNSEEN, wide!("Text"), wide!("KRAM"), 64);
+            assert!(quit_reaches_the_main_loop());
+        }
+    }
+
+    // Send the close request like Windows does, from another thread. True if the dialog left.
+    fn ask_to_close(class: &'static str) -> std::thread::JoinHandle<bool> {
+        let owner = unsafe { GetCurrentThreadId() };
+        std::thread::spawn(move || unsafe {
+            let class: Vec<u16> = class.encode_utf16().chain([0]).collect();
+            let class = class.as_ptr().cast_mut();
+            let mut dialog = ptr::null_mut();
+            while GetWindowThreadProcessId(dialog, ptr::null_mut()) != owner {
+                Sleep(1);
+                dialog = FindWindowExW(UNSEEN, dialog, class, ptr::null_mut());
+            }
+            Sleep(100);
+            SendMessageW(dialog, WM_CLOSE, 0, 0);
+            for _ in 0..200 {
+                if IsWindow(dialog) == 0 {
+                    return true;
+                }
+                Sleep(10);
+            }
+            // No other message wakes an idle dialog. Fail here instead of hanging.
+            PostMessageW(dialog, 0, 0, 0);
+            false
+        })
+    }
+
+    #[test]
+    fn dialogs_notice_a_close_request_from_windows() {
+        unsafe {
+            let left = ask_to_close("KramAboutDlg");
+            gui_show_about_dialog(UNSEEN);
+            assert!(left.join().unwrap());
+            let left = ask_to_close("KramUpdatePromptDlg");
+            assert!(!gui_show_update_prompt_dialog(UNSEEN, wide!("9.9.9")));
+            assert!(left.join().unwrap());
+            let left = ask_to_close("KramMsgBoxDlg");
+            gui_msgbox(UNSEEN, wide!("Text"), wide!("KRAM"), 64);
+            assert!(left.join().unwrap());
+        }
+    }
 }

@@ -2578,6 +2578,13 @@ extern "C" {
         arg4: i32,
         arg5: i32,
     ) -> i32;
+    pub(crate) fn MsgWaitForMultipleObjectsEx(
+        arg0: u32,
+        arg1: *mut *mut c_void,
+        arg2: u32,
+        arg3: u32,
+        arg4: u32,
+    ) -> u32;
     pub(crate) fn MulDiv(arg0: i32, arg1: i32, arg2: i32) -> i32;
     pub(crate) fn MultiByteToWideChar(
         arg0: u32,
@@ -2588,6 +2595,13 @@ extern "C" {
         arg5: i32,
     ) -> i32;
     pub(crate) fn OpenProcess(arg0: u32, arg1: i32, arg2: u32) -> *mut c_void;
+    pub(crate) fn PeekMessageW(
+        arg0: *mut tagMSG,
+        arg1: *mut HWND__,
+        arg2: u32,
+        arg3: u32,
+        arg4: u32,
+    ) -> i32;
     pub(crate) fn PostMessageW(arg0: *mut HWND__, arg1: u32, arg2: usize, arg3: isize) -> i32;
     pub(crate) fn PostQuitMessage(arg0: i32);
     pub(crate) fn Process32FirstW(arg0: *mut c_void, arg1: *mut tagPROCESSENTRY32W) -> i32;
