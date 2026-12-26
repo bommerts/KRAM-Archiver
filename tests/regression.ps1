@@ -685,20 +685,24 @@ try {
         }
     }
 
-    # Two large bitmaps unpack to one block of 120 MB. Each small bitmap in the
-    # 50 ZIPs needs it too. Decoding it again every time takes 30 seconds.
+    # A large bitmap and a ZIP of 16 others unpack to one block of 120 MB. Each
+    # small bitmap in the 50 ZIPs needs it too. Decoding it again every time
+    # takes 30 seconds.
     $images = "$root/images"
-    New-Item -ItemType Directory -Path $images, "$root/small" | Out-Null
-    foreach ($i in 1..32) {
-        $width, $height = if ($i -le 2) { 4000, 5000 } else { 32, 32 }
+    New-Item -ItemType Directory -Path $images, "$root/medium", "$root/small" | Out-Null
+    foreach ($i in 1..47) {
+        $path, $width, $height =
+            if ($i -eq 1) { "$images/large.bmp", 4000, 5000 }
+            elseif ($i -le 17) { "$root/medium/$i.bmp", 1000, 1250 }
+            else { "$root/small/$i.bmp", 32, 32 }
         $bitmap = [byte[]]::new(54 + 3 * $width * $height)
         foreach ($field in @(0, 0x4D42), @(2, $bitmap.Length), @(10, 54), @(14, 40),
                            @(18, $width), @(22, $height), @(26, 0x180001), @(90, $i)) {
             [BitConverter]::GetBytes([int]$field[1]).CopyTo($bitmap, $field[0])
         }
-        [IO.File]::WriteAllBytes($(if ($i -le 2) { "$images/large.bmp" } else { "$root/small/$i.bmp" }), $bitmap)
-        if ($i -eq 1) { Invoke-KramTest @('pack', "$images/large.bmp", "$images/large.zip", '--mode', 'fast') }
+        [IO.File]::WriteAllBytes($path, $bitmap)
     }
+    Invoke-KramTest @('pack', "$root/medium", "$images/medium.zip", '--mode', 'fast')
     Invoke-KramTest @('pack', "$root/small", "$root/small.zip", '--mode', 'fast')
     $zip = [IO.File]::ReadAllBytes("$root/small.zip")
     foreach ($i in 1..50) {
