@@ -747,11 +747,6 @@ try {
     } finally { $file.Dispose() }
     # Include small files on either side of a file that spans the read cache.
     [IO.File]::WriteAllText("$many/tail.txt", "last file")
-    Invoke-KramTest @('pack', $many, "$root/blocks.krm", '--mode', 'fast')
-    Invoke-KramTest @('unpack', "$root/blocks.krm", "$root/blocks")
-    Assert-SameFile "$many/large.bin" "$root/blocks/large.bin"
-    Assert-SameFile "$many/99.txt" "$root/blocks/99.txt"
-    Assert-SameFile "$many/tail.txt" "$root/blocks/tail.txt"
     if ($IsWindows) {
         # Larger folders and single files have their own readers.
         foreach ($name in '150.txt','large.bin') {
@@ -764,6 +759,11 @@ try {
         }
         if (Test-Path "$root/busy.krm") { throw 'Unreadable files produced an archive' }
     }
+    Invoke-KramTest @('pack', $many, "$root/blocks.krm", '--mode', 'fast')
+    Invoke-KramTest @('unpack', "$root/blocks.krm", "$root/blocks")
+    Assert-SameFile "$many/large.bin" "$root/blocks/large.bin"
+    Assert-SameFile "$many/99.txt" "$root/blocks/99.txt"
+    Assert-SameFile "$many/tail.txt" "$root/blocks/tail.txt"
 
     if ($Neural) {
         $text = "$root/README.md"
