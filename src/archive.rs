@@ -997,7 +997,9 @@ unsafe fn pack_direct_file(
         repeated.set_len(FILE_BLOCK);
     }
     let mut edits: [BlockEdit; 16] = core::array::from_fn(|_| BlockEdit::default());
-    let workers = (*batch).workers.min(5);
+    // The memory budget of this batch already pays for a worker per block.
+    // Each one starts on a block of its own, so never use more than that.
+    let workers = (*batch).workers.min(n as i32);
     let work = Work {
         batch,
         reads: ReadParts {
@@ -4865,7 +4867,10 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
     }
     let blocks = &r.man.buckets;
     let stored = blocks.iter().all(|b| b.codec == CODEC_STORE);
-    let workers = worker_limit(budget, if stored { 1 } else { 18 }, 4) as usize;
+    // Extraction waits for the disk, and four workers keep up with that.
+    // A check has nothing to write and gets faster with up to twelve.
+    let most = if dir.is_null() { 12 } else { 4 };
+    let workers = worker_limit(budget, if stored { 1 } else { 18 }, most) as usize;
     if workers < 2 {
         return None;
     }

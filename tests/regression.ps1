@@ -530,6 +530,13 @@ try {
             Assert-RejectedBlocks $archive "$root/blocks-bad-$delta"
         }
 
+        # Balanced can compress all 16 blocks at the same time. They must
+        # still be joined in order, up to the short last one.
+        $archive = "$root/blocks-balanced.krm"
+        Invoke-KramTest @('pack', $direct, $archive, '--mode', 'balanced')
+        Invoke-KramTest @('unpack', $archive, "$root/blocks-balanced")
+        Assert-SameFile $direct "$root/blocks-balanced/blocks.bin"
+
         # Alternate stored data and compressed frames, with a short final
         # range. Exercise the direct writer and the parallel restore path.
         $file = [IO.File]::Open($direct, [IO.FileMode]::Open)
