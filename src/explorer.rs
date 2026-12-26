@@ -4,3 +4,7 @@
 include!("runtime.rs");
 #[path = "gui/shell_ext.rs"]
 mod shell_ext;
+
+#[path = "gui/path_list.rs"]
+mod path_list;
+use path_list::*;

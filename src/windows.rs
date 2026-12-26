@@ -614,6 +614,18 @@ pub(crate) struct _MEMORYSTATUSEX {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct _MEMORY_BASIC_INFORMATION {
+    pub(crate) BaseAddress: *mut c_void,
+    pub(crate) AllocationBase: *mut c_void,
+    pub(crate) AllocationProtect: u32,
+    pub(crate) PartitionId: u16,
+    pub(crate) RegionSize: usize,
+    pub(crate) State: u32,
+    pub(crate) Protect: u32,
+    pub(crate) Type: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct _OSVERSIONINFOW {
     pub(crate) dwOSVersionInfoSize: u32,
     pub(crate) dwMajorVersion: u32,
@@ -691,6 +703,12 @@ pub(crate) struct _STARTUPINFOA {
     pub(crate) hStdInput: *mut c_void,
     pub(crate) hStdOutput: *mut c_void,
     pub(crate) hStdError: *mut c_void,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct _STARTUPINFOEXW {
+    pub(crate) StartupInfo: _STARTUPINFOW,
+    pub(crate) lpAttributeList: *mut c_void,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2302,6 +2320,14 @@ extern "C" {
         arg2: i32,
         arg3: *mut u16,
     ) -> *mut c_void;
+    pub(crate) fn CreateFileMappingW(
+        arg0: *mut c_void,
+        arg1: *mut _SECURITY_ATTRIBUTES,
+        arg2: u32,
+        arg3: u32,
+        arg4: u32,
+        arg5: *mut u16,
+    ) -> *mut c_void;
     pub(crate) fn CreateFileW(
         arg0: *mut u16,
         arg1: u32,
@@ -2382,6 +2408,7 @@ extern "C" {
     pub(crate) fn DeleteDC(arg0: *mut HDC__) -> i32;
     pub(crate) fn DeleteFileW(arg0: *mut u16) -> i32;
     pub(crate) fn DeleteObject(arg0: *mut c_void) -> i32;
+    pub(crate) fn DeleteProcThreadAttributeList(arg0: *mut c_void);
     pub(crate) fn DestroyIcon(arg0: *mut HICON__) -> i32;
     pub(crate) fn DestroyMenu(arg0: *mut HMENU__) -> i32;
     pub(crate) fn DestroyWindow(arg0: *mut HWND__) -> i32;
@@ -2533,6 +2560,12 @@ extern "C" {
     pub(crate) fn InitCommonControlsEx(arg0: *mut tagINITCOMMONCONTROLSEX) -> i32;
     pub(crate) fn InitializeConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
     pub(crate) fn InitializeCriticalSection(arg0: *mut _RTL_CRITICAL_SECTION);
+    pub(crate) fn InitializeProcThreadAttributeList(
+        arg0: *mut c_void,
+        arg1: u32,
+        arg2: u32,
+        arg3: *mut usize,
+    ) -> i32;
     pub(crate) fn InsertMenuItemW(
         arg0: *mut HMENU__,
         arg1: u32,
@@ -2561,6 +2594,13 @@ extern "C" {
     pub(crate) fn LoadLibraryExW(arg0: *mut u16, arg1: *mut c_void, arg2: u32) -> *mut HINSTANCE__;
     pub(crate) fn LoadLibraryW(arg0: *mut u16) -> *mut HINSTANCE__;
     pub(crate) fn LocalFree(arg0: *mut c_void) -> *mut c_void;
+    pub(crate) fn MapViewOfFile(
+        arg0: *mut c_void,
+        arg1: u32,
+        arg2: u32,
+        arg3: u32,
+        arg4: usize,
+    ) -> *mut c_void;
     pub(crate) fn MessageBoxW(arg0: *mut HWND__, arg1: *mut u16, arg2: *mut u16, arg3: u32) -> i32;
     pub(crate) fn MoveFileExW(arg0: *mut u16, arg1: *mut u16, arg2: u32) -> i32;
     pub(crate) fn SetFileInformationByHandle(
@@ -2682,6 +2722,7 @@ extern "C" {
     pub(crate) fn SetDllDirectoryA(arg0: *mut i8) -> i32;
     pub(crate) fn SetEvent(arg0: *mut c_void) -> i32;
     pub(crate) fn SetFocus(arg0: *mut HWND__) -> *mut HWND__;
+    pub(crate) fn SetHandleInformation(arg0: *mut c_void, arg1: u32, arg2: u32) -> i32;
     pub(crate) fn SetForegroundWindow(arg0: *mut HWND__) -> i32;
     pub(crate) fn SetMenuItemInfoW(
         arg0: *mut HMENU__,
@@ -2744,7 +2785,22 @@ extern "C" {
     ) -> i32;
     pub(crate) fn TranslateMessage(arg0: *mut tagMSG) -> i32;
     pub(crate) fn TryAcquireSRWLockExclusive(arg0: *mut _RTL_SRWLOCK) -> u8;
+    pub(crate) fn UnmapViewOfFile(arg0: *mut c_void) -> i32;
+    pub(crate) fn UpdateProcThreadAttribute(
+        arg0: *mut c_void,
+        arg1: u32,
+        arg2: usize,
+        arg3: *mut c_void,
+        arg4: usize,
+        arg5: *mut c_void,
+        arg6: *mut usize,
+    ) -> i32;
     pub(crate) fn UpdateWindow(arg0: *mut HWND__) -> i32;
+    pub(crate) fn VirtualQuery(
+        arg0: *mut c_void,
+        arg1: *mut _MEMORY_BASIC_INFORMATION,
+        arg2: usize,
+    ) -> usize;
     pub(crate) fn WTHelperGetProvSignerFromChain(
         arg0: *mut _CRYPT_PROVIDER_DATA,
         arg1: u32,
@@ -2935,6 +2991,7 @@ native_layout!(_LARGE_INTEGER, 8, 8);
 native_layout!(_LARGE_INTEGER_anon, 8, 4);
 native_layout!(_LARGE_INTEGER_u, 8, 4);
 native_layout!(_MEMORYSTATUSEX, 64, 8);
+native_layout!(_MEMORY_BASIC_INFORMATION, 48, 8, RegionSize = 24, State = 32);
 native_layout!(_OSVERSIONINFOW, 276, 4);
 native_layout!(_OVERLAPPED, 32, 8, InternalHigh = 8);
 native_layout!(_OVERLAPPED_anon, 8, 8);
@@ -2944,6 +3001,7 @@ native_layout!(_RTL_CONDITION_VARIABLE, 8, 8);
 native_layout!(_RTL_CRITICAL_SECTION, 40, 8);
 native_layout!(_RTL_SRWLOCK, 8, 8);
 native_layout!(_STARTUPINFOA, 104, 8);
+native_layout!(_STARTUPINFOEXW, 112, 8, lpAttributeList = 104);
 native_layout!(_STARTUPINFOW, 104, 8);
 native_layout!(_SYSTEM_INFO, 48, 8);
 native_layout!(_SYSTEM_INFO_anon, 4, 4);
