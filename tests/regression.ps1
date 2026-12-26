@@ -208,6 +208,28 @@ try {
             $null = Invoke-KramTest @('pack', $src, "$root/locked.krm") 1
             if (Test-Path "$root/locked.krm") { throw 'Locked file was silently skipped' }
         } finally { $blocked.Dispose() }
+
+        # Only a lost connection stops the queue early. With two files in use,
+        # the message names the first one in archive order, even though the
+        # larger one is read first.
+        $busy = "$root/busy"
+        New-Item -ItemType Directory -Path $busy | Out-Null
+        foreach ($i in 100..399) { [IO.File]::WriteAllText("$busy/$i.txt", "item $i") }
+        [IO.File]::WriteAllText("$busy/390.txt", 'large' * 100000)
+        $held = foreach ($name in '390','110') {
+            [IO.File]::Open("$busy/$name.txt", 'Open', 'Read', 'None')
+        }
+        try {
+            $message = Invoke-KramTest @('pack', $busy, "$root/busy.krm") 1
+            if ($message -notmatch 'Error reading file: .*110\.txt' -or $message -match '390') {
+                throw "Named the wrong unreadable file: $message"
+            }
+            foreach ($ext in 'zip','rar','arj') {
+                $message = Invoke-KramTest @('pack', $busy, "$root/busy.$ext") 1
+                if ($message -notmatch '(110|390)\.txt') { throw "Missing file name: $message" }
+            }
+        } finally { $held.ForEach({ $_.Dispose() }) }
+        if (Get-ChildItem $root -File -Filter 'busy.*') { throw 'Unreadable files produced an archive' }
     }
 
     # Stored v3 manifest with one bucket whose offset is past its payload.
@@ -708,6 +730,18 @@ try {
     Assert-SameFile "$many/large.bin" "$root/blocks/large.bin"
     Assert-SameFile "$many/99.txt" "$root/blocks/99.txt"
     Assert-SameFile "$many/tail.txt" "$root/blocks/tail.txt"
+    if ($IsWindows) {
+        # Larger folders and single files have their own readers.
+        foreach ($name in '150.txt','large.bin') {
+            $blocked = [IO.File]::Open("$many/$name", 'Open', 'Read', 'None')
+            try {
+                foreach ($path in $many, "$many/$name") {
+                    $null = Invoke-KramTest @('pack', $path, "$root/busy.krm") 1
+                }
+            } finally { $blocked.Dispose() }
+        }
+        if (Test-Path "$root/busy.krm") { throw 'Unreadable files produced an archive' }
+    }
 
     if ($Neural) {
         $text = "$root/README.md"
