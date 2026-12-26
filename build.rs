@@ -158,6 +158,7 @@ fn windows_codecs() {
     ] {
         b.file(format!("vendor/zlib/{name}.c"));
     }
+    b.file("vendor/zlib/kram_symbols.c");
     b.compile("zlib");
 
     let mut b = codec_build();
