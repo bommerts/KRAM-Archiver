@@ -1128,13 +1128,24 @@ fn mem_available(meminfo: &[u8]) -> Option<u64> {
     None
 }
 
-// Sample at the start of each phase. Leave room for other programs,
-// the filesystem cache, and any one entry larger than the target.
-// Use one eighth of available RAM, with a small fallback if the
-// estimate is unavailable. A phase can request a lower limit.
-pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
-    let share = (available_memory() / (8 << 20)).max(32);
+// Leave room for other programs, the filesystem cache, and any one entry
+// larger than the target. Use a small fallback if the estimate is
+// unavailable. A phase can request a lower limit.
+fn memory_share_mib(available: u64, divisor: u64, cap_mib: u32) -> u32 {
+    let share = (available / (divisor << 20)).max(32);
     share.min(u64::from(cap_mib)) as u32
+}
+
+// Sample at the start of each phase and use one eighth of available RAM.
+pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
+    memory_share_mib(available_memory(), 8, cap_mib)
+}
+
+// An eighth of a small PC's free memory leaves most cores without work.
+// Packing a .krm reads first and compresses after that. Both count the
+// buffers they need, so each can use half.
+pub(crate) unsafe fn kram_half_mib(cap_mib: u32) -> u32 {
+    memory_share_mib(available_memory(), 2, cap_mib)
 }
 
 // Thread-Safe Real-Time Progress Reporting
@@ -1945,6 +1956,16 @@ mod bit_tests {
                 sparse.iter().filter(|&&b| b == b'\n').count()
             );
         }
+    }
+
+    #[test]
+    fn memory_budgets_stay_within_what_is_free() {
+        assert_eq!(memory_share_mib(1000 << 20, 2, 1024), 500);
+        assert_eq!(memory_share_mib(1000 << 20, 8, 1024), 125);
+        // A large PC reaches the same limit either way.
+        assert_eq!(memory_share_mib(8 << 30, 2, 1024), 1024);
+        assert_eq!(memory_share_mib(8 << 30, 8, 1024), 1024);
+        assert_eq!(memory_share_mib(0, 2, 1024), 32);
     }
 
     #[test]
