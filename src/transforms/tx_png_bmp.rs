@@ -700,9 +700,9 @@ fn encode_png(data: &[u8], room: &mut Allowance) -> Option<(Vec<u8>, [Vec<u8>; 4
     meta.put_size(count);
     meta.extend_from_slice(&chunks);
     drop(chunks);
-    let (mut scan, recipe) = unwrap_stream(&idat[2..idat.len() - 4])?;
+    let (mut scan, recipe) = room.unwrap(&idat[2..idat.len() - 4])?;
     drop(combined);
-    if scan.len() != expected || !room.take(expected) {
+    if !room.take(scan.len()) || scan.len() != expected {
         return None;
     }
     let filters = unfilter(image, &mut scan)?;

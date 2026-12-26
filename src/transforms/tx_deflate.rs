@@ -224,6 +224,10 @@ type Recipe = [u8; 3];
 pub(crate) struct Allowance<'a> {
     // Bytes left for one input file, on all levels together.
     file: usize,
+    // As many again for streams that KRAM reads but cannot recreate. They
+    // only take time. How soon it gives up can differ from run to run, but
+    // even all streams of a real file together stay below this.
+    vain: usize,
     // Bytes left for all files. Below zero as soon as one part did not fit.
     archive: &'a AtomicI64,
 }
@@ -242,12 +246,13 @@ impl<'a> Allowance<'a> {
     pub(crate) fn new(file_size: usize, archive: &'a AtomicI64) -> Self {
         Self {
             file: Self::most(file_size),
+            vain: Self::most(file_size),
             archive,
         }
     }
 
     pub(crate) fn is_spent(&self) -> bool {
-        self.file == 0 || self.archive.load(Ordering::Relaxed) < 0
+        self.file == 0 || self.vain == 0 || self.archive.load(Ordering::Relaxed) < 0
     }
 
     // The first part that does not fit ends the unwrapping. What follows it
@@ -257,6 +262,22 @@ impl<'a> Allowance<'a> {
             && self.archive.fetch_sub(bytes as i64, Ordering::Relaxed) >= bytes as i64;
         self.file = if fits { self.file - bytes } else { 0 };
         fits
+    }
+
+    pub(crate) fn unwrap(&mut self, input: &[u8]) -> Option<(Vec<u8>, Recipe)> {
+        if self.is_spent() {
+            return None;
+        }
+        self.settle(try_stream(input, MAX_PLAIN))
+    }
+
+    fn settle(&mut self, trial: Trial) -> Option<(Vec<u8>, Recipe)> {
+        match trial {
+            Trial::Accepted(plain, recipe) if !self.is_spent() => return Some((plain, recipe)),
+            Trial::Declined(bytes) => self.vain = self.vain.saturating_sub(bytes),
+            _ => (),
+        }
+        None
     }
 }
 
@@ -602,20 +623,21 @@ impl<'a> Search<'a> {
 
 enum Trial {
     Accepted(Vec<u8>, Recipe),
-    Declined,
+    // How many bytes were unpacked in vain.
+    Declined(usize),
     Retry,
 }
 
 fn try_stream(input: &[u8], limit: usize) -> Trial {
     if input.is_empty() {
-        return Trial::Declined;
+        return Trial::Declined(0);
     }
     let mut search = Search::new(input);
     if !LAST_WAS_DEFAULT.load(Ordering::Relaxed) {
         search.read_block();
         // Other encoders end their blocks elsewhere. Nothing to inflate then.
         if !RECIPES.iter().any(|recipe| search.possible(recipe, &[])) {
-            return Trial::Declined;
+            return Trial::Declined(0);
         }
     }
     let mut raw = KramBuf::EMPTY;
@@ -631,16 +653,8 @@ fn try_stream(input: &[u8], limit: usize) -> Trial {
             let settings = (recipe.mem_level << 4 | recipe.strategy) as u8;
             Trial::Accepted(plain, [1, recipe.level as u8, settings])
         } else {
-            Trial::Declined
+            Trial::Declined(plain.len())
         }
-    }
-}
-
-pub(crate) fn unwrap_stream(input: &[u8]) -> Option<(Vec<u8>, Recipe)> {
-    if let Trial::Accepted(plain, recipe) = try_stream(input, MAX_PLAIN) {
-        Some((plain, recipe))
-    } else {
-        None
     }
 }
 
@@ -756,7 +770,7 @@ impl Parts {
         pdf: bool,
         room: &mut Allowance,
     ) -> bool {
-        if plain_len > MAX_PLAIN - self.total || !room.take(plain_len) {
+        if !room.take(plain_len) || plain_len > MAX_PLAIN - self.total {
             return false;
         }
         self.total += plain_len;
@@ -880,7 +894,7 @@ pub(crate) unsafe fn tx_zip_forward(
     let mut declined = None;
     let mut next = entries.as_slice();
     let mut prepared = Vec::new();
-    'batches: while !next.is_empty() {
+    'batches: while !next.is_empty() && !room.is_spent() {
         let width = if team.is_some() {
             window_len(next, |e| e.size_hint)
         } else {
@@ -909,13 +923,11 @@ pub(crate) unsafe fn tx_zip_forward(
                 .get_mut(i)
                 .map(|p| core::mem::replace(p, Trial::Retry))
                 .unwrap_or(Trial::Retry);
-            let found = match trial {
-                Trial::Accepted(plain, recipe) => Some((plain, recipe)),
-                Trial::Declined => None,
-                Trial::Retry => {
-                    prepared.clear();
-                    unwrap_stream(&data[span.clone()])
-                }
+            let found = if let Trial::Retry = trial {
+                prepared.clear();
+                room.unwrap(&data[span.clone()])
+            } else {
+                room.settle(trial)
             };
             let Some((plain, recipe)) = found else {
                 declined = Some(span);
@@ -996,7 +1008,7 @@ pub(crate) unsafe fn tx_gzip_forward(
     let Some((pos, name)) = gzip_header(data, fallback) else {
         return false;
     };
-    let Some((plain, recipe)) = unwrap_stream(&data[pos..len - 8]) else {
+    let Some((plain, recipe)) = room.unwrap(&data[pos..len - 8]) else {
         return false;
     };
     if !room.take(plain.len()) {
@@ -1092,7 +1104,7 @@ fn pdf_parts(data: &[u8], room: &mut Allowance) -> Option<(Parts, Vec<u8>)> {
     let mut text = Vec::new();
     let mut next = spans.as_slice();
     let mut prepared = Vec::new();
-    'batches: while !next.is_empty() {
+    'batches: while !next.is_empty() && !room.is_spent() {
         let width = if team.is_some() {
             window_len(next, guess)
         } else {
@@ -1109,9 +1121,8 @@ fn pdf_parts(data: &[u8], room: &mut Allowance) -> Option<(Parts, Vec<u8>)> {
         let mut trials = prepared.drain(..);
         for span in batch {
             let found = match trials.next() {
-                Some(Trial::Accepted(plain, recipe)) => Some((plain, recipe)),
-                Some(Trial::Declined) => None,
-                _ => unwrap_stream(&data[span.clone()]),
+                None | Some(Trial::Retry) => room.unwrap(&data[span.clone()]),
+                Some(trial) => room.settle(trial),
             };
             let Some((plain, recipe)) = found else {
                 continue;
@@ -1353,6 +1364,10 @@ mod tests {
         let mut bytes = Vec::new();
         recreate_stream(plain, &settings(recipe), &mut bytes).unwrap();
         bytes
+    }
+
+    fn unwrap_stream(input: &[u8]) -> Option<(Vec<u8>, Recipe)> {
+        Allowance::new(0, &AtomicI64::new(0)).unwrap(input)
     }
 
     // The slow way: inflate everything, then finish one recipe after another.
@@ -1704,10 +1719,8 @@ mod tests {
         ]);
         let archive = AtomicI64::new(1 << 30);
         let with = |file_bytes| {
-            let mut room = Allowance {
-                file: file_bytes,
-                archive: &archive,
-            };
+            let mut room = Allowance::new(0, &archive);
+            room.file = file_bytes;
             let out = unwrap(c"all.zip", &file, &mut room);
             assert!(rebuild(&out) == file);
             (out, room.file)
@@ -1748,6 +1761,24 @@ mod tests {
             let out = unwrap(c"two.zip", &file, &mut Allowance::new(file.len(), &archive));
             assert_eq!(opened(&out), count);
             assert!(out.stream_bytes() < 65 << 20 && rebuild(&out) == file);
+        }
+    }
+
+    #[test]
+    fn streams_read_in_vain_have_a_limit_too() {
+        let good = packed(&Noise(5).words(5000), &RECIPES[0]);
+        // One byte too many. That shows only after 8 MiB of zeros.
+        let bad = [&packed(&alloc::vec![0; 8 << 20], &RECIPES[0]), &b"\0"[..]].concat();
+        let archive = AtomicI64::new(1 << 30);
+        for (count, kind) in [(8, TX_PDF_FLATE), (9, TX_RAW)] {
+            let mut file = b"%PDF-1.7\n".to_vec();
+            for stream in core::iter::repeat_n(&bad, count).chain([&good]) {
+                file.extend_from_slice(b"stream\n\x78\x9c");
+                file.extend_from_slice(stream);
+                file.extend_from_slice(b"sum.\nendstream\n");
+            }
+            let out = unwrap(c"a.pdf", &file, &mut Allowance::new(file.len(), &archive));
+            assert!(out.kind == kind && rebuild(&out) == file);
         }
     }
 
