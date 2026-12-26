@@ -2523,7 +2523,10 @@ extern "C" {
     pub(crate) fn GetWindowRect(arg0: *mut HWND__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn GetWindowTextLengthW(arg0: *mut HWND__) -> i32;
     pub(crate) fn GetWindowTextW(arg0: *mut HWND__, arg1: *mut u16, arg2: i32) -> i32;
+    pub(crate) fn GlobalLock(arg0: *mut c_void) -> *mut c_void;
     pub(crate) fn GlobalMemoryStatusEx(arg0: *mut _MEMORYSTATUSEX) -> i32;
+    pub(crate) fn GlobalSize(arg0: *mut c_void) -> usize;
+    pub(crate) fn GlobalUnlock(arg0: *mut c_void) -> i32;
     pub(crate) fn HeapSetInformation(
         arg0: *mut c_void,
         arg1: i32,
