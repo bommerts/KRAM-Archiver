@@ -997,7 +997,9 @@ unsafe fn pack_direct_file(
         repeated.set_len(FILE_BLOCK);
     }
     let mut edits: [BlockEdit; 16] = core::array::from_fn(|_| BlockEdit::default());
-    let workers = (*batch).workers.min(5);
+    // The memory budget of this batch already pays for a worker per block.
+    // Each one starts on a block of its own, so never use more than that.
+    let workers = (*batch).workers.min(n as i32);
     let work = Work {
         batch,
         reads: ReadParts {
