@@ -108,16 +108,6 @@ pub(crate) struct PackCheck {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FileStamp {
-    pub(crate) volume: u64,
-    pub(crate) file: u64,
-    pub(crate) size: u64,
-    pub(crate) modified: u64,
-    pub(crate) changed: u64,
-}
-
-#[repr(C)]
 #[derive(Default)]
 pub(crate) struct Reader {
     pub(crate) fp: *mut _iobuf,
@@ -134,7 +124,9 @@ pub(crate) struct Reader {
     pub(crate) neural_decode_failed: bool,
     pub(crate) pinned: bool,
     pub(crate) check: *mut PackCheck,
-    pub(crate) stamp: FileStamp,
+    // Only previews can stop. The reader stays usable when they do.
+    pub(crate) stop: *const i32,
+    pub(crate) stopped: bool,
 }
 
 #[repr(C)]
@@ -2662,7 +2654,7 @@ pub(crate) unsafe fn kram_pack_list(
     wrote
 }
 
-unsafe fn reader_close(r: *mut Reader) {
+pub(crate) unsafe fn reader_close(r: *mut Reader) {
     if !(*r).fp.is_null() {
         fclose((*r).fp);
     }
@@ -3194,6 +3186,10 @@ unsafe fn read_chunk(r: *mut Reader, chunk: *const KramChunkRec) -> *mut u8 {
     let raw: *mut KramBuf = (*r).cache.wrapping_add(id);
     if (*raw).data.is_null() {
         if (*r).pinned {
+            return ptr::null_mut::<u8>();
+        }
+        if kram_stopped((*r).stop) {
+            (*r).stopped = true;
             return ptr::null_mut::<u8>();
         }
         if !(*r).check.is_null() && !(*(*r).check).batch.is_null() {
@@ -5421,6 +5417,7 @@ pub(crate) unsafe fn kram_list_krm(archive_path: *mut i8, out: *mut KramArcListi
                 ptr::copy_nonoverlapping((*fe).path_ptr(), name, len);
                 (*le).path = name;
                 name = name.add(len);
+                (*le).offset = i as u64;
                 (*le).raw_size = (*fe).raw_size;
                 // Estimate per-file solid packed share proportionally using its bucket ratios if available
                 let mut est: f64 = (*fe).raw_size as f64 * overall_ratio;
@@ -5490,7 +5487,7 @@ pub(crate) unsafe fn kram_extract_one_krm(
 #[cfg(windows)]
 // Capture the identity of the open file, including metadata change time so
 // replacing an archive with one of the same size and date invalidates it.
-unsafe fn file_stamp(fp: *mut _iobuf, stamp: *mut FileStamp) -> bool {
+pub(crate) unsafe fn file_stamp(fp: *mut _iobuf) -> Option<FileStamp> {
     let file: *mut c_void = _get_osfhandle(_fileno(fp)) as *mut c_void;
     let mut info: _BY_HANDLE_FILE_INFORMATION = unsafe { core::mem::zeroed() };
     let mut basic: _FILE_BASIC_INFO = unsafe { core::mem::zeroed() };
@@ -5502,131 +5499,88 @@ unsafe fn file_stamp(fp: *mut _iobuf, stamp: *mut FileStamp) -> bool {
             size_of::<_FILE_BASIC_INFO>() as u32,
         ) == 0
     {
-        return false;
+        return None;
     }
-    (*stamp).volume = info.dwVolumeSerialNumber as u64;
-    (*stamp).file = (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64;
-    (*stamp).size = (info.nFileSizeHigh as u64) << 32 | info.nFileSizeLow as u64;
-    (*stamp).modified = basic.LastWriteTime.QuadPart as u64;
-    (*stamp).changed = basic.ChangeTime.QuadPart as u64;
-    true
+    Some(FileStamp {
+        volume: info.dwVolumeSerialNumber as u64,
+        file: (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64,
+        size: (info.nFileSizeHigh as u64) << 32 | info.nFileSizeLow as u64,
+        modified: basic.LastWriteTime.QuadPart as u64,
+        changed: basic.ChangeTime.QuadPart as u64,
+    })
 }
 
 #[cfg(target_os = "linux")]
 // Capture the identity of the open file, including metadata change time so
 // replacing an archive with one of the same size and date invalidates it.
-unsafe fn file_stamp(fp: *mut _iobuf, stamp: *mut FileStamp) -> bool {
+pub(crate) unsafe fn file_stamp(fp: *mut _iobuf) -> Option<FileStamp> {
     let mut st: stat = unsafe { core::mem::zeroed() };
     if fstat(fileno(fp), &raw mut st) != 0 {
-        return false;
+        return None;
     }
-    (*stamp).volume = st.st_dev;
-    (*stamp).file = st.st_ino;
-    (*stamp).size = st.st_size as u64;
-    (*stamp).modified = (st.st_mtime as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(st.st_mtime_nsec as u64);
-    (*stamp).changed = (st.st_ctime as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(st.st_ctime_nsec as u64);
-    true
+    Some(FileStamp {
+        volume: st.st_dev,
+        file: st.st_ino,
+        size: st.st_size as u64,
+        modified: (st.st_mtime as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(st.st_mtime_nsec as u64),
+        changed: (st.st_ctime as u64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(st.st_ctime_nsec as u64),
+    })
 }
 
-pub(crate) unsafe fn kram_preview_current(reader: *mut Reader, archive_path: *mut i8) -> bool {
-    if reader.is_null() {
-        return false;
+// Free the decoded buckets when they hold more than this.
+pub(crate) unsafe fn reader_trim(r: *mut Reader, limit: u64) {
+    if (*r).held > limit {
+        for i in 0..(*r).man.buckets.len() {
+            buf_free((*r).cache.wrapping_add(i));
+        }
+        (*r).held = 0;
     }
-    let fp: *mut _iobuf = kram_open_read(archive_path);
-    if fp.is_null() {
-        return false;
-    }
-    let mut stamp: FileStamp = unsafe { core::mem::zeroed() };
-    let ok: bool = file_stamp(fp, &raw mut stamp)
-        && memcmp(
-            &raw mut stamp as *mut c_void,
-            &raw mut (*reader).stamp as *mut c_void,
-            size_of::<FileStamp>(),
-        ) == 0;
-    fclose(fp);
-    ok
 }
 
-pub(crate) unsafe fn kram_preview_close(reader: *mut *mut Reader) {
-    if reader.is_null() || (*reader).is_null() {
-        return;
-    }
-    reader_close(*reader);
-    free((*reader).cast::<c_void>());
-    *reader = ptr::null_mut::<Reader>();
-}
-
+// Read one entry from an open archive and close the file. The reader keeps
+// the manifest and the decoded buckets for the next preview.
 pub(crate) unsafe fn kram_preview_krm(
-    reader: *mut *mut Reader,
-    archive_path: *mut i8,
-    entry_path: *mut i8,
-    listed_size: u64,
-    checksum: u32,
+    r: *mut Reader,
+    fp: *mut _iobuf,
+    stamp: Option<FileStamp>,
+    item: &KramListEntry,
+    stop: *const i32,
     out: *mut KramBuf,
 ) -> bool {
-    buf_init(out);
-    let fp: *mut _iobuf = kram_open_read(archive_path);
-    let mut stamp: FileStamp = unsafe { core::mem::zeroed() };
-    if fp.is_null() {
-        kram_preview_close(reader);
+    if !(*r).man.files.is_empty() {
+        (*r).fp = fp;
+    } else if !reader_open_file(r, fp) {
         return false;
     }
-    let cacheable: bool = file_stamp(fp, &raw mut stamp);
-    let mut r: *mut Reader = *reader;
-    if !r.is_null()
-        && cacheable
-        && memcmp(
-            &raw mut stamp as *mut c_void,
-            &raw mut (*r).stamp as *mut c_void,
-            size_of::<FileStamp>(),
-        ) == 0
-    {
-        (*r).fp = fp;
-    } else {
-        kram_preview_close(reader);
-        r = malloc(size_of::<Reader>()).cast::<Reader>();
-        if r.is_null() {
-            fclose(fp);
-            return false;
-        }
-        if !reader_open_file(r, fp) {
-            free(r.cast::<c_void>());
-            return false;
-        }
-        if cacheable {
-            (*r).stamp = stamp;
-        }
-        *reader = r;
-    }
-    let f: *mut KramFileEntry = find_entry(r, entry_path);
+    (*r).shared_cache = kram_preview_limit();
+    (*r).stop = stop;
+    (*r).stopped = false;
+    // The listing keeps the order of the manifest. Names can repeat, so only
+    // search for one when the archive has changed.
+    let f: *const KramFileEntry = match (*r).man.files.as_slice().get(item.offset as usize) {
+        Some(f) if strcmp(f.path_ptr(), item.path) == 0 => f,
+        _ => find_entry(r, item.path),
+    };
     let mut ok: bool = !f.is_null()
-        && (*f).raw_size == listed_size
-        && rd_u32le(&raw mut (*f).blake3 as *mut u8) == checksum
+        && (*f).raw_size == item.raw_size
+        && rd_u32le((*f).blake3.as_ptr()) == item.checksum
         && read_entry(r, f, ptr::null_mut::<i8>(), out);
-    // Keep only decoded data between selections, never a lock on the archive.
-    fclose((*r).fp);
-    (*r).fp = ptr::null_mut::<_iobuf>();
-    if ok && cacheable {
-        ok = kram_preview_current(r, archive_path);
+    // The open file cannot be replaced. An edit in place changes its stamp.
+    if ok && stamp.is_some() && file_stamp(fp) != stamp {
+        buf_free(out);
+        ok = false;
     }
-    if !ok || !cacheable {
-        if !ok {
-            buf_free(out);
-        }
-        kram_preview_close(reader);
-    } else if (*r).held > (12u32 * 1024u32 * 1024u32) as u64 {
-        {
-            let mut i: usize = 0;
-            while i < (*r).man.buckets.len() {
-                buf_free((*r).cache.wrapping_add(i));
-                i += 1usize;
-            }
-        }
-        (*r).held = 0u64;
+    // Keep only decoded data between selections, never a lock on the archive.
+    fclose(fp);
+    (*r).fp = ptr::null_mut::<_iobuf>();
+    if ok || (*r).stopped {
+        reader_trim(r, (*r).shared_cache);
+    } else {
+        reader_close(r);
     }
     ok
 }

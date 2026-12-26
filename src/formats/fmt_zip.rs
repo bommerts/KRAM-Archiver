@@ -769,6 +769,8 @@ unsafe fn zip_open(
                     (*item).packed_size = e.comp_size;
                     (*item).checksum = e.crc32;
                     (*item).is_dir = e.is_dir;
+                    (*item).offset = e.lfh_offset;
+                    (*item).how = u32::from(e.method) | u32::from(e.flags) << 16;
                     // The longest label is "Deflate". No formatting is needed.
                     strcpy((*item).method.as_mut_ptr(), zip_method_name(e.method));
                 } else if !r#match.is_null()
@@ -1229,8 +1231,58 @@ pub(crate) unsafe fn zip_arc_list(archive_path: *mut i8, out: *mut KramArcListin
     );
     (*out).archive_bytes = z.r#in.len as u64;
     (*out).total_raw_bytes = z.total_raw;
+    (*out).data_end = z.start as u64;
     kram_input_close(&raw mut z.r#in);
     true
+}
+
+// Unpack one entry of up to 256 MiB into memory.
+unsafe fn zip_read_entry(z: *mut ZipReader, e: *mut ZipEntry, out: *mut KramBuf) -> bool {
+    let mut pos: usize = 0;
+    let mut ok: bool = (*e).uncomp_size <= (256u32 * 1024u32 * 1024u32) as u64
+        && zip_payload(z, e, &raw mut pos);
+    if ok && (*e).uncomp_size != 0 {
+        (*out).data = malloc((*e).uncomp_size as usize).cast::<u8>();
+        if !(*out).data.is_null() {
+            (*out).cap = (*e).uncomp_size as usize;
+        } else {
+            ok = false;
+        }
+    }
+    if ok {
+        ok = zip_stream(z, e, pos, ptr::null_mut::<_iobuf>(), out);
+    }
+    if !ok {
+        buf_free(out);
+    }
+    ok
+}
+
+// The listing has all the fields of the central directory. The local header
+// is read and compared as usual, in one request with a small payload.
+pub(crate) unsafe fn zip_read_listed(
+    input: *mut KramInput,
+    at: &KramPreviewAt,
+    out: *mut KramBuf,
+) -> bool {
+    let item = &at.entry;
+    let mut z = ZipReader {
+        r#in: *input,
+        start: at.data_end as usize,
+        ..core::mem::zeroed()
+    };
+    let mut e = ZipEntry {
+        name: item.path,
+        method: item.how as u16,
+        flags: (item.how >> 16) as u16,
+        crc32: item.checksum,
+        comp_size: item.packed_size,
+        uncomp_size: item.raw_size,
+        lfh_offset: item.offset,
+        ..core::mem::zeroed()
+    };
+    !kram_input_view(&raw mut z.r#in, e.lfh_offset as usize, 30).is_null()
+        && zip_read_entry(&raw mut z, &raw mut e, out)
 }
 
 pub(crate) unsafe fn zip_arc_extract_one(
@@ -1252,24 +1304,7 @@ pub(crate) unsafe fn zip_arc_extract_one(
     {
         return false;
     }
-    let mut pos: usize = 0;
-    let mut ok: bool = !e.name.is_null()
-        && e.uncomp_size <= (256u32 * 1024u32 * 1024u32) as u64
-        && zip_payload(&raw mut z, &raw mut e, &raw mut pos);
-    if ok && e.uncomp_size != 0 {
-        (*out).data = malloc(e.uncomp_size as usize).cast::<u8>();
-        if !(*out).data.is_null() {
-            (*out).cap = e.uncomp_size as usize;
-        } else {
-            ok = false;
-        }
-    }
-    if ok {
-        ok = zip_stream(&raw mut z, &raw mut e, pos, ptr::null_mut::<_iobuf>(), out);
-    }
-    if !ok {
-        buf_free(out);
-    }
+    let ok: bool = !e.name.is_null() && zip_read_entry(&raw mut z, &raw mut e, out);
     free(e.name.cast::<c_void>());
     kram_input_close(&raw mut z.r#in);
     ok
