@@ -955,7 +955,7 @@ unsafe fn pack_direct_file(
             i = next;
         }
     }
-    let fp = kram_open_read(item.full_path);
+    let fp = kram_open_input(item.full_path);
     if fp.is_null() {
         return ptr::null_mut();
     }
@@ -1119,7 +1119,7 @@ unsafe fn pack_stream_blocks(
             return false;
         }
         (*f).root.streams = Box::new([stream]);
-        let fp: *mut _iobuf = kram_open_read((*item).full_path);
+        let fp: *mut _iobuf = kram_open_input((*item).full_path);
         if fp.is_null() {
             return false;
         }
@@ -1231,7 +1231,7 @@ unsafe extern "C" fn read_folder_file(index: usize, ctx: *mut c_void) {
     let read: *mut FolderRead = ctx.cast::<FolderRead>();
     let job: *mut FolderFile = (*read).files.add(index);
     let item: *mut KramInFile = (*job).item;
-    let fp: *mut _iobuf = kram_open_read((*item).full_path);
+    let fp: *mut _iobuf = kram_open_input((*item).full_path);
     if fp.is_null() {
         return;
     }
