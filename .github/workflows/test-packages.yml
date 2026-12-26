@@ -1,0 +1,36 @@
+name: Test Windows Installer & Debian Package
+
+# The packages in dist are tested when they reach main and again before a release publishes them.
+on:
+  push:
+    branches: [main, 'release/*']
+    paths: ['dist/**', tests/installer.ps1, tests/package.sh, .github/workflows/test-packages.yml]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Install, update and remove on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the committed installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tests/installer.ps1
+
+  debian:
+    name: Install, update and remove on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the committed package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./tests/package.sh

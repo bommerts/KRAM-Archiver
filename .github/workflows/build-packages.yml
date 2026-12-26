@@ -86,10 +86,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  package-test:
+    name: Test the committed packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/test-packages.yml
+
   release:
     name: Publish the verified packages from the tag
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [debian-package, windows-installer]
+    needs: [debian-package, windows-installer, package-test]
     permissions:
       contents: write
     runs-on: ubuntu-latest
