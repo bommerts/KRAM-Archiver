@@ -552,6 +552,53 @@ pub(crate) unsafe fn kram_wpath(path: *mut i8, wide: *mut u16, cap: usize) -> bo
     MultiByteToWideChar(65001u32, 8u32, path, -1, wide, cap as i32) > 0
 }
 
+// A file server answers many requests at once as fast as one, so work on a
+// share is planned differently. This looks only at the path and at the list of
+// drives on this PC. It sends nothing and cannot hang on a lost server.
+#[cfg(windows)]
+pub(crate) unsafe fn on_network_drive(path: *mut i8) -> bool {
+    const SEP: u16 = b'\\' as u16;
+    const DRIVE_REMOTE: u32 = 4;
+    let mut name = [0; KRAM_PATH_CAP as usize];
+    let mut full = [0; KRAM_PATH_CAP as usize];
+    if !kram_wpath(path, name.as_mut_ptr(), name.len()) {
+        return false;
+    }
+    let cap = full.len() as u32;
+    let n = GetFullPathNameW(name.as_mut_ptr(), cap, full.as_mut_ptr(), ptr::null_mut());
+    if n < 3 || n >= cap {
+        return false;
+    }
+    if full[..2] == [SEP, SEP] {
+        // Names such as \\?\C:\ and \\.\C:\ keep the ordinary plan.
+        return full[2] != b'?' as u16 && full[2] != b'.' as u16;
+    }
+    full[3] = 0; // only the root, such as C:\
+    GetDriveTypeW(full.as_mut_ptr()) == DRIVE_REMOTE
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn on_network_drive(_path: *mut i8) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn network_drives_are_recognized_by_name() {
+    let remote = |path: &core::ffi::CStr| unsafe { on_network_drive(path.as_ptr().cast_mut()) };
+    assert!(remote(c"\\\\server\\share\\folder\\file.txt"));
+    assert!(remote(c"//server/share"));
+    let system = std::format!("{}\\folder\0", std::env::var("SystemDrive").unwrap());
+    for path in [
+        core::ffi::CStr::from_bytes_with_nul(system.as_bytes()).unwrap(),
+        c"\\\\?\\C:\\folder",
+        c"\\\\.\\C:",
+        c"",
+    ] {
+        assert!(!remote(path), "{path:?}");
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
     let mut wide: [u16; 4096] = [0; 4096];
