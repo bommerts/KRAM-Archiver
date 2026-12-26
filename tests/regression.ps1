@@ -452,6 +452,53 @@ try {
         }
     }
 
+    # ZIP packs these files in pieces and has to give other programs one
+    # normal stream. Every format stores a big file that cannot shrink.
+    $big = "$root/big"
+    [void][IO.Directory]::CreateDirectory($big)
+    $noise = [byte[]]::new(5MB + 57)
+    [Random]::new(88).NextBytes($noise)
+    $lines = [Text.StringBuilder]::new(19MB)
+    foreach ($i in 1..500000) { [void]$lines.Append($i * 7919).Append(" ready to pack`n") }
+    $lines = [Text.Encoding]::ASCII.GetBytes($lines.ToString())
+    [IO.File]::WriteAllBytes("$big/noise.bin", $noise)
+    [IO.File]::WriteAllBytes("$big/lines.txt", $lines)
+    [IO.File]::WriteAllBytes("$big/both.dat", $noise + $lines + $noise)
+    foreach ($ext in 'zip','rar','arj') {
+        $archive = "$root/big.$ext"
+        Invoke-KramTest @('pack', $big, $archive, '--mode', 'fast')
+        Invoke-KramTest @('verify', $archive)
+        Invoke-KramTest @('unpack', $archive, "$root/big-$ext")
+        foreach ($name in 'noise.bin','lines.txt','both.dat') {
+            Assert-SameFile "$big/$name" "$root/big-$ext/$name"
+        }
+        $info = Invoke-KramTest @('info', $archive)
+        if ($info -notmatch "Store\s+$($noise.Length)\s+$($noise.Length) .* noise.bin") {
+            throw "Big file was not stored in $ext. $info"
+        }
+        if ((Get-Item $archive).Length -gt 3 * $noise.Length + $lines.Length) {
+            throw "Big file was not packed in $ext. $info"
+        }
+    }
+    $zip = [IO.Compression.ZipFile]::OpenRead("$root/big.zip")
+    try {
+        foreach ($entry in $zip.Entries) {
+            $stream = $entry.Open()
+            try { $hash = (Get-FileHash -InputStream $stream).Hash } finally { $stream.Dispose() }
+            if ($hash -ne (Get-FileHash "$big/$($entry.FullName)").Hash) {
+                throw "Wrong ZIP content in $($entry.FullName)"
+            }
+        }
+    } finally { $zip.Dispose() }
+    Invoke-KramTest @('pack', "$big/both.dat", "$root/both.zip")
+    $data = [IO.File]::ReadAllBytes("$root/both.zip")
+    foreach ($change in 3MB, 6MB, ($data.Length - 3MB)) {
+        $data[$change] = $data[$change] -bxor 4
+        [IO.File]::WriteAllBytes("$root/both-$change.zip", $data)
+        Assert-RejectedBlocks "$root/both-$change.zip" "$root/both-$change"
+        $data[$change] = $data[$change] -bxor 4
+    }
+
     # Every region looks random in isolation. The last 512 KiB repeat
     # earlier bytes at an unaligned offset and must still compress.
     $noise = [byte[]]::new(2MB)

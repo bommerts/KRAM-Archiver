@@ -241,6 +241,112 @@ unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
     arc_fmt_from_ext(path)
 }
 
+// Big files get a quick look before the slow compressors start on them, and
+// ZIP packs them in pieces. Smaller files are done before that pays off.
+pub(crate) const KRAM_BIG_FILE: u64 = 4 << 20;
+// Compression has to save at least one byte in this many to be worth it.
+pub(crate) const KRAM_WORTHWHILE: usize = 1000;
+
+// Video, photos, installers and encrypted files are packed already. Trying
+// to shrink them again used to take nearly all the time. A fast Zstandard
+// pass finds repeats. Deflate on a small part of every MiB finds the short
+// or uneven patterns that Zstandard skips. Both notice less than the full
+// compressors do, so even a tiny saving here means that packing is worth it.
+pub(crate) unsafe fn kram_looks_packed(data: &[u8], window_log: i32) -> bool {
+    const PART: usize = 1 << 20;
+    const SAMPLE: usize = 32 << 10;
+    let enough = data.len() / KRAM_WORTHWHILE;
+    let room = ZSTD_CStreamOutSize();
+    let mut out = alloc::vec::Vec::<u8>::with_capacity(room);
+    let zstd = ZSTD_createCCtx();
+    if zstd.is_null() {
+        return false;
+    }
+    ZSTD_CCtx_setParameter(zstd, ZSTD_c_compressionLevel, 1);
+    ZSTD_CCtx_setParameter(zstd, ZSTD_c_windowLog, window_log);
+    let block = (128 << 10).min(1 << window_log);
+    let (mut seen, mut packed, mut saved) = (0, 0, 0);
+    for part in data.chunks(block) {
+        // Whole blocks come out at once. The rest has to be asked for. It
+        // counts, because many packed files end with a plain list of names.
+        let mode = if part.len() == block {
+            ZSTD_e_continue
+        } else {
+            ZSTD_e_end
+        };
+        let mut input = ZSTD_inBuffer_s {
+            src: part.as_ptr().cast_mut().cast(),
+            size: part.len(),
+            pos: 0,
+        };
+        while input.pos < part.len() {
+            let mut output = ZSTD_outBuffer_s {
+                dst: out.as_mut_ptr().cast(),
+                size: room,
+                pos: 0,
+            };
+            if ZSTD_isError(ZSTD_compressStream2(zstd, &mut output, &mut input, mode)) != 0 {
+                ZSTD_freeCCtx(zstd);
+                return false;
+            }
+            packed += output.pos;
+        }
+        seen += part.len();
+        saved = seen.saturating_sub(packed);
+        // Most files that do shrink get here with their first block.
+        if saved >= enough {
+            break;
+        }
+    }
+    ZSTD_freeCCtx(zstd);
+    if saved >= enough {
+        return false;
+    }
+    let mut zs: z_stream_s = core::mem::zeroed();
+    if deflateInit2_(
+        &mut zs,
+        1,
+        8,
+        -15,
+        8,
+        0,
+        cstr!("1.4"),
+        size_of::<z_stream_s>() as i32,
+    ) != 0
+    {
+        return false;
+    }
+    for part in data.chunks(PART) {
+        // The middle says more than the edges, which often hold a header.
+        let n = part.len().min(SAMPLE);
+        zs.next_in = part[(part.len() - n) / 2..].as_ptr().cast_mut();
+        zs.avail_in = n as u32;
+        // This always fits. A sample cannot grow to four times its size.
+        zs.next_out = out.as_mut_ptr();
+        zs.avail_out = room as u32;
+        deflate(&mut zs, 2);
+        saved += n.saturating_sub(room - zs.avail_out as usize) * (part.len() / n);
+        if saved >= enough {
+            break;
+        }
+    }
+    deflateEnd(&mut zs);
+    saved < enough
+}
+
+// One huge write is slower than several, so send big entries in parts.
+pub(crate) unsafe fn kram_write_parts(fp: *mut _iobuf, data: *mut u8, len: usize) -> bool {
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(4 << 20);
+        if fwrite(data.add(at).cast(), 1, n, fp) != n {
+            return false;
+        }
+        at += n;
+    }
+    true
+}
+
 // ZIP, ARJ and RAR use the same reflected CRC-32 as XZ. Reuse its
 // vectorized implementation, including its native size_t length.
 #[inline]
@@ -254,6 +360,55 @@ pub(crate) unsafe fn kram_crc32_update(crc: u32, data: *mut u8, len: usize) -> u
         crc
     } else {
         lzma_crc32(data, len, crc)
+    }
+}
+
+// Bytes that nothing can make smaller, different for every seed.
+#[cfg(test)]
+pub(crate) fn noise(seed: u64, len: usize) -> alloc::vec::Vec<u8> {
+    let mut state = seed;
+    let mut bytes = alloc::vec::Vec::with_capacity(len + 8);
+    while bytes.len() < len {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut x = state;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        bytes.extend_from_slice(&(x ^ (x >> 31)).to_le_bytes());
+    }
+    bytes.truncate(len);
+    bytes
+}
+
+#[cfg(test)]
+mod quick_look_tests {
+    use super::*;
+
+    #[test]
+    fn only_data_that_cannot_shrink_looks_packed() {
+        let looks_packed = |bytes: &[u8]| unsafe { kram_looks_packed(bytes, 15) };
+        let packed = noise(1, 5 << 20);
+        assert!(looks_packed(&packed));
+        assert!(looks_packed(&packed[..1 << 20]));
+        assert!(looks_packed(&packed[..12345]));
+        assert!(!looks_packed(&[]));
+
+        let mut gap = packed.clone();
+        gap[(3 << 20) + 9..][..20000].fill(b' ');
+        assert!(!looks_packed(&gap));
+        let mut names = packed[..100_000].to_vec();
+        names.resize(120_000, b'n');
+        assert!(!looks_packed(&names));
+        assert!(unsafe { !kram_looks_packed(&names, 21) });
+
+        // A few values are more common. Only Deflate notices that.
+        let uneven: alloc::vec::Vec<_> = packed.iter().map(|byte| byte % 250).collect();
+        assert!(!looks_packed(&uneven));
+
+        // RAR can refer to bytes that are 1.5 MiB back. ZIP and ARJ cannot.
+        let mut repeats = packed;
+        repeats.copy_within((3 << 20) + 73..(3 << 20) + 73 + (512 << 10), (9 << 20) / 2);
+        assert!(looks_packed(&repeats));
+        assert!(unsafe { !kram_looks_packed(&repeats, 21) });
     }
 }
 

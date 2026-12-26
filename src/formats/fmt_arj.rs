@@ -1192,7 +1192,7 @@ unsafe fn arj_write_bytes(
     len: usize,
     written: *mut u64,
 ) -> bool {
-    if len != 0 && fwrite(data, 1usize, len, fp) != len {
+    if !kram_write_parts(fp, data.cast(), len) {
         return false;
     }
     *written += len as u64;
@@ -1261,7 +1261,9 @@ unsafe extern "C" fn pipe_arj_compress(
     (*w).raw_size = raw.len as u32;
     (*w).crc = kram_crc32(raw.data, raw.len);
     (*w).method = 0u8;
-    if raw.len > 0usize {
+    if raw.len as u64 >= KRAM_BIG_FILE && kram_looks_packed(raw.bytes(), 15) {
+        kram_prog_span_add((*ctx).span, raw.len as u64);
+    } else if raw.len > 0usize {
         let initial = raw.len.div_ceil(8).max(64).min(raw.len);
         let mut c = Vec::with_capacity(initial);
         let fast = (*ctx).mode == MODE_FAST;
