@@ -339,6 +339,8 @@ extern "C" {
         arg6: *mut i8,
         arg7: i32,
     ) -> i32;
+    pub(crate) fn deflateParams(arg0: *mut z_stream_s, arg1: i32, arg2: i32) -> i32;
+    pub(crate) fn deflateReset(arg0: *mut z_stream_s) -> i32;
     pub(crate) fn exit(arg0: i32) -> !;
     pub(crate) fn fclose(arg0: *mut _iobuf) -> i32;
     pub(crate) fn ferror(arg0: *mut _iobuf) -> i32;
@@ -384,6 +386,8 @@ extern "C" {
     pub(crate) fn lzma_index_end(arg0: *mut c_void, arg1: *mut lzma_allocator);
     pub(crate) fn lzma_index_init(arg0: *mut lzma_allocator) -> *mut c_void;
     pub(crate) fn lzma_lzma_preset(arg0: *mut lzma_options_lzma, arg1: u32) -> u8;
+    #[cfg(windows)]
+    pub(crate) fn kram_deflate_symbols(arg0: *mut z_stream_s, arg1: *mut *const u8) -> u32;
     #[cfg(windows)]
     pub(crate) fn kram_lzma2_piece(
         options: *const lzma_options_lzma,

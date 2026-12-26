@@ -24,7 +24,12 @@ const RAW_WINDOW: i32 = -15;
 const Z_DEFLATED: i32 = 8;
 const STREAM_SIZE: i32 = size_of::<z_stream_s>() as i32;
 
-unsafe fn raw_inflate(input: &[u8], plain: &mut KramBuf, probe: &mut Probe, limit: usize) -> bool {
+unsafe fn raw_inflate(
+    input: &[u8],
+    plain: &mut KramBuf,
+    search: &mut Search<'_>,
+    limit: usize,
+) -> bool {
     let (comp, len) = (input.as_ptr().cast_mut(), input.len());
     // All nonzero recipes fill 16,383 or 32,767 symbol slots before
     // ending a non-final Huffman block. Every symbol emits at least one
@@ -50,7 +55,7 @@ unsafe fn raw_inflate(input: &[u8], plain: &mut KramBuf, probe: &mut Probe, limi
         let ret = inflate(&mut zs, if first_block { Z_BLOCK } else { 0 });
         let have = space - zs.avail_out as usize;
         if have > limit - plain.len {
-            probe.needs_retry = limit < MAX_PLAIN;
+            search.needs_retry = limit < MAX_PLAIN;
             break false;
         }
         let before = plain.len;
@@ -62,7 +67,7 @@ unsafe fn raw_inflate(input: &[u8], plain: &mut KramBuf, probe: &mut Probe, limi
                 break false;
             }
         }
-        if before < 65536 && plain.len >= 65536 && !probe.start(input, plain.bytes()) {
+        if before < 65536 && plain.len >= 65536 && !search.advance(&plain.bytes()[..65536], false) {
             break false;
         }
         if ret == Z_STREAM_END {
@@ -85,6 +90,19 @@ impl DeflateRecipe {
         }
     }
 
+    unsafe fn open(&self, zs: &mut z_stream_s) -> bool {
+        deflateInit2_(
+            zs,
+            self.level,
+            Z_DEFLATED,
+            RAW_WINDOW,
+            self.mem_level,
+            self.strategy,
+            cstr!("1.4"),
+            STREAM_SIZE,
+        ) == Z_OK
+    }
+
     unsafe fn encode(
         &self,
         plain: *mut u8,
@@ -93,17 +111,7 @@ impl DeflateRecipe {
         expected: Option<&[u8]>,
     ) -> bool {
         let mut zs: z_stream_s = core::mem::zeroed();
-        if deflateInit2_(
-            &mut zs,
-            self.level,
-            Z_DEFLATED,
-            RAW_WINDOW,
-            self.mem_level,
-            self.strategy,
-            cstr!("1.4"),
-            STREAM_SIZE,
-        ) != Z_OK
-        {
+        if !self.open(&mut zs) {
             return false;
         }
         // Stored blocks depend on avail_out, so level zero must keep 64 KiB.
@@ -210,36 +218,244 @@ unsafe fn match_positions(input: &[u8]) -> Option<[u16; PROBE_COUNT]> {
 
 type Recipe = [u8; 3];
 
-// Probe in order as soon as the first 64 KiB is available. If a match
-// remains possible, continue inflating in the same zlib stream. Never
-// skip a trial on the basis of an unsuccessful probe.
-#[derive(Default)]
-struct Probe {
-    needs_retry: bool,
-    marks: Option<[u16; PROBE_COUNT]>,
-    first: usize,
-    bytes: KramBuf,
+// Reads a Deflate stream bit by bit, lowest bit first.
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
 
-impl Drop for Probe {
-    fn drop(&mut self) {
-        unsafe { buf_free(&mut self.bytes) }
+impl Bits<'_> {
+    // At least 57 bits. Zeros follow the end of the stream.
+    #[inline(always)]
+    fn peek(&self) -> u64 {
+        let rest = self.data.get(self.pos / 8..).unwrap_or_default();
+        let word = rest.first_chunk().copied().unwrap_or_else(|| {
+            let mut tail = [0; 8];
+            tail[..rest.len()].copy_from_slice(rest);
+            tail
+        });
+        u64::from_le_bytes(word) >> (self.pos % 8)
+    }
+
+    #[inline(always)]
+    fn take(&mut self, count: u16) -> u16 {
+        let value = self.peek() as u16 & ((1 << count) - 1);
+        self.pos += usize::from(count);
+        value
+    }
+
+    // Huffman codes alone start with their highest bit.
+    #[inline(always)]
+    fn code(&mut self, lookup: impl Fn(u16) -> Option<(u16, u32)>) -> Option<u16> {
+        let (symbol, count) = lookup((self.peek() as u16).reverse_bits())?;
+        self.pos += count as usize;
+        Some(symbol)
     }
 }
 
-impl Probe {
-    fn start(&mut self, input: &[u8], plain: &[u8]) -> bool {
-        self.marks = unsafe { match_positions(input) };
-        for (i, recipe) in RECIPES.iter().enumerate() {
-            if self.possible(recipe, plain) {
-                self.first = i;
-                return true;
+// The literals and matches of a stream's first block, in the form zlib keeps
+// them until it writes a block: two bytes of distance, zero for a literal,
+// then the literal or the match length less three.
+struct FirstBlock {
+    symbols: Vec<u8>,
+    last: bool,
+}
+
+impl FirstBlock {
+    // None means that there is nothing to compare. Stored blocks have no
+    // symbols, and damage is left for inflate to report.
+    #[inline(never)]
+    fn read(input: &[u8]) -> Option<Self> {
+        const ORDER: [u8; 19] = [
+            16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+        ];
+        let mut bits = Bits {
+            data: input,
+            pos: 0,
+        };
+        let last = bits.take(1) == 1;
+        let mut small = KramHuffDecSmall::EMPTY;
+        let mut lengths = [0; 320];
+        let (mut literals, mut total) = (288, 320);
+        match bits.take(2) {
+            1 => {
+                lengths[..144].fill(8);
+                lengths[144..256].fill(9);
+                lengths[256..280].fill(7);
+                lengths[280..288].fill(8);
+                lengths[288..].fill(5);
             }
+            2 => {
+                literals = usize::from(257 + bits.take(5));
+                total = literals + usize::from(1 + bits.take(5));
+                let mut codes = [0; 19];
+                let count = usize::from(4 + bits.take(4));
+                for &i in &ORDER[..count] {
+                    codes[usize::from(i)] = bits.take(3) as u8;
+                }
+                if !small.build(&codes, 7) {
+                    return None;
+                }
+                let mut at = 0;
+                while at < total {
+                    let (length, run) = match bits.code(|p| small.lookup(p))? {
+                        16 => (lengths[at.checked_sub(1)?], 3 + bits.take(2)),
+                        17 => (0, 3 + bits.take(3)),
+                        18 => (0, 11 + bits.take(7)),
+                        length => (length as u8, 1),
+                    };
+                    let end = at + usize::from(run);
+                    lengths[..total].get_mut(at..end)?.fill(length);
+                    at = end;
+                }
+            }
+            _ => return None,
         }
-        false
+        let mut large = core::mem::MaybeUninit::uninit();
+        if !KramHuffDec::build_uninit(&mut large, &lengths[..literals], 15)
+            || !small.build(&lengths[literals..total], 15)
+        {
+            return None;
+        }
+        let large = unsafe { large.assume_init_ref() };
+        // No recipe puts more than 32,767 symbols in a block. One more is
+        // enough to rule out all of them.
+        let mut symbols = Vec::with_capacity(3 * input.len().min(16384));
+        while symbols.len() <= 3 * 32767 {
+            let length = match bits.code(|p| large.lookup(p))? {
+                literal @ 0..256 => {
+                    symbols.extend_from_slice(&[0, 0, literal as u8]);
+                    continue;
+                }
+                256 => break,
+                code @ 257..265 => code - 257,
+                code @ 265..285 => {
+                    let extra = (code - 261) / 4;
+                    ((4 + (code - 257) % 4) << extra) + bits.take(extra)
+                }
+                285 => 255,
+                _ => return None,
+            };
+            let distance = match bits.code(|p| small.lookup(p))? {
+                code @ 0..4 => 1 + code,
+                code @ 4..30 => {
+                    let extra = code / 2 - 1;
+                    1 + ((2 + code % 2) << extra) + bits.take(extra)
+                }
+                _ => return None,
+            };
+            let [low, high] = distance.to_le_bytes();
+            symbols.extend_from_slice(&[low, high, length as u8]);
+        }
+        (bits.pos <= 8 * input.len()).then_some(Self { symbols, last })
     }
 
-    fn possible(&mut self, recipe: &DeflateRecipe, plain: &[u8]) -> bool {
+    // zlib ends a block when its symbol store is full, never earlier. Only
+    // the last block can be shorter.
+    fn fits(&self, recipe: &DeflateRecipe) -> bool {
+        let (count, room) = (self.symbols.len() / 3, (64 << recipe.mem_level) - 1);
+        recipe.level != 0 && (count == room || self.last && count < room)
+    }
+}
+
+// What zlib has chosen so far for the block it is working on. Only the
+// bundled zlib shows this. Without it, the written bytes alone decide.
+unsafe fn pending_symbols(zs: &mut z_stream_s) -> &[u8] {
+    #[cfg(windows)]
+    {
+        let mut symbols = ptr::null();
+        let len = kram_deflate_symbols(zs, &mut symbols) as usize;
+        core::slice::from_raw_parts(symbols, len)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = zs;
+        &[]
+    }
+}
+
+// Most files use the default settings throughout. After a stream that did,
+// try them on the next one before reading its symbols, which would add about
+// a tenth to the whole check. This only changes how soon a mismatch shows.
+static LAST_WAS_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+// Finds the first recipe that turns the plain data back into the input. zlib
+// writes nothing until a block is full, which can take megabytes. Comparing
+// its choices with the original stops a wrong recipe at the first difference.
+struct Search<'a> {
+    input: &'a [u8],
+    needs_retry: bool,
+    // Whether zlib shows its choices, and the ones to compare them with.
+    watch: bool,
+    block: Option<FirstBlock>,
+    marks: Option<[u16; PROBE_COUNT]>,
+    // The recipe being tried, and how far it got.
+    next: usize,
+    fed: usize,
+    seen: usize,
+    matched: usize,
+    zs: z_stream_s,
+    mem_level: i32,
+}
+
+impl Drop for Search<'_> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl<'a> Search<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self {
+            input,
+            needs_retry: false,
+            watch: cfg!(windows),
+            block: None,
+            marks: None,
+            next: 0,
+            fed: 0,
+            seen: 0,
+            matched: 0,
+            zs: unsafe { core::mem::zeroed() },
+            mem_level: 0,
+        }
+    }
+
+    fn read_block(&mut self) {
+        if self.watch && self.block.is_none() {
+            self.block = FirstBlock::read(self.input);
+        }
+    }
+
+    // Creating a compressor costs more than most failed trials, so keep it
+    // for the next recipe. An older system zlib cannot do that safely.
+    unsafe fn open(&mut self, recipe: &DeflateRecipe) -> bool {
+        self.zs.avail_in = 0;
+        (self.seen, self.matched) = (0, 0);
+        if self.watch && self.mem_level == recipe.mem_level {
+            return deflateReset(&mut self.zs) == Z_OK
+                && deflateParams(&mut self.zs, recipe.level, recipe.strategy) == Z_OK;
+        }
+        self.close();
+        let ok = recipe.open(&mut self.zs);
+        if ok {
+            self.mem_level = recipe.mem_level;
+        }
+        ok
+    }
+
+    fn close(&mut self) {
+        if self.mem_level != 0 {
+            unsafe { deflateEnd(&mut self.zs) };
+            self.mem_level = 0;
+        }
+    }
+
+    // Rule out a recipe without a trial. Never accept one here.
+    fn possible(&self, recipe: &DeflateRecipe, plain: &[u8]) -> bool {
+        if let Some(block) = &self.block {
+            return block.fits(recipe);
+        }
         let Some(expected) = self.marks else {
             return true;
         };
@@ -250,14 +466,94 @@ impl Probe {
         if recipe.strategy == 2 && expected.iter().any(|&p| p != 0) {
             return false;
         }
-        self.bytes.len = 0;
+        let mut bytes = KramBuf::EMPTY;
         unsafe {
-            !recipe.encode(
-                plain.as_ptr().cast_mut(),
-                PROBE_BYTES,
-                &mut self.bytes,
-                None,
-            ) || match_positions(self.bytes.bytes()).is_none_or(|trial| trial == expected)
+            let ok = !recipe.encode(plain.as_ptr().cast_mut(), PROBE_BYTES, &mut bytes, None)
+                || match_positions(bytes.bytes()).is_none_or(|trial| trial == expected);
+            buf_free(&mut bytes);
+            ok
+        }
+    }
+
+    // Go on with the current recipe, or a later one, over the plain data
+    // known so far. False means that no recipe is left.
+    unsafe fn advance(&mut self, plain: &[u8], last: bool) -> bool {
+        if !last && !self.watch {
+            self.marks = match_positions(self.input);
+        }
+        while let Some(recipe) = RECIPES.get(self.next) {
+            if self.agrees(recipe, plain, last) {
+                return true;
+            }
+            self.read_block();
+            self.next += 1;
+            self.fed = 0;
+        }
+        false
+    }
+
+    unsafe fn agrees(&mut self, recipe: &DeflateRecipe, plain: &[u8], last: bool) -> bool {
+        if self.fed == 0 && !self.possible(recipe, plain) {
+            return false;
+        }
+        if recipe.level == 0 {
+            let (data, len) = (plain.as_ptr().cast_mut(), plain.len());
+            return self.input[0] & 6 == 0
+                && (!last || recipe.encode(data, len, ptr::null_mut(), Some(self.input)));
+        }
+        // Restoring gives zlib everything at once. In parts, a system zlib such
+        // as zlib-ng can write other bytes, so wait until all of it is known.
+        if !last && !self.watch {
+            return true;
+        }
+        if self.fed == 0 && !self.open(recipe) {
+            return false;
+        }
+        let mut tmp = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+        loop {
+            let compare = self.matched == 0 && self.block.is_some();
+            // Restoring feeds everything at once. Smaller steps lead zlib to
+            // the same choices as long as they end on whole KiB, because it
+            // then moves its 64 KiB window at the same places.
+            if self.zs.avail_in == 0 && self.fed < plain.len() {
+                let step = if compare {
+                    self.fed.clamp(1024, 16384)
+                } else {
+                    1 << 30
+                };
+                let n = step.min(plain.len() - self.fed);
+                self.zs.next_in = plain.as_ptr().add(self.fed).cast_mut();
+                self.zs.avail_in = n as u32;
+                self.fed += n;
+            }
+            let end = self.fed == plain.len();
+            // Look at the last choices before zlib builds the last block.
+            let finish = end && last && !(compare && self.zs.avail_in != 0);
+            self.zs.next_out = tmp.as_mut_ptr().cast();
+            self.zs.avail_out = 4096;
+            let status = deflate(&mut self.zs, if finish { Z_FINISH } else { 0 });
+            if status != Z_OK && status != Z_STREAM_END {
+                return false;
+            }
+            let n = 4096 - self.zs.avail_out as usize;
+            let written = core::slice::from_raw_parts(tmp.as_ptr().cast::<u8>(), n);
+            if !self.input[self.matched..].starts_with(written) {
+                return false;
+            }
+            self.matched += n;
+            if status == Z_STREAM_END {
+                return self.matched == self.input.len();
+            }
+            if let (0, Some(block)) = (self.matched, &self.block) {
+                let symbols = pending_symbols(&mut self.zs);
+                if block.symbols.get(self.seen..symbols.len()) != Some(&symbols[self.seen..]) {
+                    return false;
+                }
+                self.seen = symbols.len();
+            }
+            if end && !last && self.zs.avail_in == 0 && self.zs.avail_out != 0 {
+                return true;
+            }
         }
     }
 }
@@ -272,42 +568,30 @@ fn try_stream(input: &[u8], limit: usize) -> Trial {
     if input.is_empty() {
         return Trial::Declined;
     }
-    let mut raw = KramBuf::EMPTY;
-    let mut probe = Probe::default();
-    let plain = unsafe {
-        let ok = raw_inflate(input, &mut raw, &mut probe, limit);
-        let vec = raw.take_vec();
-        if probe.needs_retry {
-            return Trial::Retry;
-        }
-        if !ok {
+    let mut search = Search::new(input);
+    if !LAST_WAS_DEFAULT.load(Ordering::Relaxed) {
+        search.read_block();
+        // Other encoders end their blocks elsewhere. Nothing to inflate then.
+        if !RECIPES.iter().any(|recipe| search.possible(recipe, &[])) {
             return Trial::Declined;
         }
-        vec
-    };
-    for (i, recipe) in RECIPES.iter().enumerate().skip(probe.first) {
-        if i != probe.first && !probe.possible(recipe, &plain) {
-            continue;
-        }
-        if unsafe {
-            recipe.encode(
-                plain.as_ptr().cast_mut(),
-                plain.len(),
-                ptr::null_mut(),
-                Some(input),
-            )
-        } {
-            return Trial::Accepted(
-                plain,
-                [
-                    1,
-                    recipe.level as u8,
-                    (recipe.mem_level << 4 | recipe.strategy) as u8,
-                ],
-            );
+    }
+    let mut raw = KramBuf::EMPTY;
+    unsafe {
+        let ok = raw_inflate(input, &mut raw, &mut search, limit);
+        let plain = raw.take_vec();
+        let found = ok && search.advance(&plain, true);
+        LAST_WAS_DEFAULT.store(found && search.next == 0, Ordering::Relaxed);
+        if search.needs_retry {
+            Trial::Retry
+        } else if found {
+            let recipe = RECIPES[search.next];
+            let settings = (recipe.mem_level << 4 | recipe.strategy) as u8;
+            Trial::Accepted(plain, [1, recipe.level as u8, settings])
+        } else {
+            Trial::Declined
         }
     }
-    Trial::Declined
 }
 
 pub(crate) fn unwrap_stream(input: &[u8]) -> Option<(Vec<u8>, Recipe)> {
@@ -683,8 +967,7 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
     if data.len() < 32 || !data.starts_with(b"%PDF-") {
         return None;
     }
-    let mut parts = Parts::default();
-    let mut text = Vec::new();
+    let mut spans = Vec::new();
     let mut pos = 0;
     while pos + 16 < data.len() {
         let Some(jump) = find_byte(&data[pos..data.len() - 15], b's') else {
@@ -740,10 +1023,46 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
         {
             continue;
         }
-        let span = start + 2..end - 4;
-        if let Some((plain, recipe)) = unwrap_stream(&data[span.clone()]) {
-            if !parts.push(data, span, recipe, plain.len(), true) {
-                break;
+        spans.push(start + 2..end - 4);
+    }
+    // A PDF does not say how much a stream expands. The team stops at eight
+    // times its size. The few that need more are read again one by one.
+    let room = |span: &core::ops::Range<usize>| 8 * span.len() + 4096;
+    let team = if spans.len() >= 4 {
+        ZipWorkers::acquire(data.len())
+    } else {
+        None
+    };
+    let mut parts = Parts::default();
+    let mut text = Vec::new();
+    let mut next = spans.as_slice();
+    let mut prepared = Vec::new();
+    'batches: while !next.is_empty() {
+        let width = if team.is_some() {
+            window_len(next, room)
+        } else {
+            1
+        };
+        let (batch, rest) = next.split_at(width);
+        next = rest;
+        if let (Some(workers), 2..) = (&team, width) {
+            prepared.resize_with(width, || Trial::Retry);
+            parallel_items(&mut prepared, workers.0, |i, result| {
+                *result = try_stream(&data[batch[i].clone()], room(&batch[i]));
+            });
+        }
+        let mut trials = prepared.drain(..);
+        for span in batch {
+            let found = match trials.next() {
+                Some(Trial::Accepted(plain, recipe)) => Some((plain, recipe)),
+                Some(Trial::Declined) => None,
+                _ => unwrap_stream(&data[span.clone()]),
+            };
+            let Some((plain, recipe)) = found else {
+                continue;
+            };
+            if !parts.push(data, span.clone(), recipe, plain.len(), true) {
+                break 'batches;
             }
             if text.is_empty() {
                 text = plain;
@@ -768,102 +1087,69 @@ pub(crate) unsafe fn tx_pdf_forward(data: *const u8, len: usize, out: *mut KramT
     true
 }
 
-fn restore<'a>(
-    mut header: Decoder<'_>,
-    count: u64,
-    skeleton: &[u8],
-    recipes: &[u8],
-    mut part: impl FnMut(&mut Decoder<'_>) -> Option<&'a [u8]>,
-    out: &mut Vec<u8>,
-) -> Option<()> {
-    let mut literals = Decoder::new(skeleton);
-    let mut codes = Decoder::new(recipes);
-    for _ in 0..count {
-        let gap = literals.read(usize::try_from(header.varint()?).ok()?)?;
-        let data = part(&mut header)?;
-        let correction = codes.read(usize::try_from(header.varint()?).ok()?)?;
-        out.extend_from_slice(gap);
-        recreate_stream(data, correction, out)?;
-    }
-    out.extend_from_slice(literals.read(usize::try_from(header.varint()?).ok()?)?);
-    (literals.remaining() == 0 && codes.remaining() == 0).then_some(())
-}
-
 struct Member<'a> {
     data: &'a [u8],
     gap: &'a [u8],
     recipe: &'a [u8],
 }
 
-// Only use parallel reconstruction after checking the entire layout and
-// every recipe. Otherwise the sequential reader handles it as usual.
-unsafe fn restore_zip_parallel(
-    header: &[u8],
+// Rebuild the streams of a ZIP or PDF file in their order. With a team, the
+// workers share out one window at a time.
+fn restore<'a>(
+    mut header: Decoder<'_>,
+    count: u64,
     skeleton: &[u8],
     recipes: &[u8],
-    files: &[KramBuf],
-    result: &mut Vec<u8>,
-) -> Option<bool> {
-    if !(4..=65535).contains(&files.len()) || recipes.len() != 3 * files.len() {
-        return None;
-    }
-    let bytes = files.iter().try_fold(0usize, |n, f| n.checked_add(f.len))?;
-    let workers = ZipWorkers::acquire(bytes)?;
-    let mut meta = Decoder::new(header);
-    if meta.varint()? != files.len() as u64 {
-        return None;
-    }
+    bytes: usize,
+    mut part: impl FnMut(&mut Decoder<'_>) -> Option<&'a [u8]>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let mut literals = Decoder::new(skeleton);
-    let mut members = Vec::with_capacity(files.len());
-    for (file, recipe) in files.iter().zip(recipes.as_chunks::<3>().0) {
-        let gap = literals.read(usize::try_from(meta.varint()?).ok()?)?;
-        if meta.varint()? != 3
-            || recipe[0] != 1
-            || recipe[1] > 9
-            || recipe[2] & 15 > 4
-            || !(8..=9).contains(&(recipe[2] >> 4))
-        {
-            return None;
+    let mut codes = Decoder::new(recipes);
+    let team = if count >= 4 {
+        ZipWorkers::acquire(bytes)
+    } else {
+        None
+    };
+    let (mut batch, mut left) = (Vec::new(), 0);
+    for _ in 0..count {
+        let gap = literals.read(usize::try_from(header.varint()?).ok()?)?;
+        let data = part(&mut header)?;
+        let recipe = codes.read(usize::try_from(header.varint()?).ok()?)?;
+        let size = data.len().max(4096);
+        if team.is_none() || size > left {
+            restore_batch(&mut batch, &team, out)?;
+            left = ZIP_WINDOW;
         }
-        // Child storage stays pinned through the join, and the worker
-        // receives just a shared slice, never the owning buffer.
-        let data = unsafe { file.bytes() };
-        members.push(Member { data, gap, recipe });
+        left = left.saturating_sub(size);
+        batch.push(Member { data, gap, recipe });
     }
-    let tail = literals.read(usize::try_from(meta.varint()?).ok()?)?;
-    if literals.remaining() != 0 || meta.remaining() != 0 {
-        return None;
-    }
+    restore_batch(&mut batch, &team, out)?;
+    out.extend_from_slice(literals.read(usize::try_from(header.varint()?).ok()?)?);
+    (literals.remaining() == 0 && codes.remaining() == 0).then_some(())
+}
 
-    let mut parts = members.as_slice();
+fn restore_batch(
+    batch: &mut Vec<Member<'_>>,
+    team: &Option<ZipWorkers>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let mut rebuilt = Vec::new();
-    while !parts.is_empty() {
-        let width = window_len(parts, |m| m.data.len());
-        let (batch, rest) = parts.split_at(width);
-        parts = rest;
-        if let [one] = batch {
-            result.extend_from_slice(one.gap);
-            if recreate_stream(one.data, one.recipe, result).is_none() {
-                return Some(false);
-            }
-            continue;
-        }
-        rebuilt.resize_with(width, || (Vec::new(), false));
+    if let (Some(workers), 2..) = (team, batch.len()) {
+        rebuilt.resize_with(batch.len(), || (Vec::new(), false));
         parallel_items(&mut rebuilt, workers.0, |i, (buf, ok)| {
-            let entry = &batch[i];
-            *ok = recreate_stream(entry.data, entry.recipe, buf).is_some();
+            *ok = recreate_stream(batch[i].data, batch[i].recipe, buf).is_some();
         });
-        for (item, (buf, ok)) in batch.iter().zip(rebuilt.drain(..)) {
-            result.extend_from_slice(item.gap);
-            if ok {
-                result.extend_from_slice(&buf);
-            } else if recreate_stream(item.data, item.recipe, result).is_none() {
-                return Some(false);
-            }
+    }
+    let mut rebuilt = rebuilt.into_iter();
+    for item in batch.drain(..) {
+        out.extend_from_slice(item.gap);
+        match rebuilt.next() {
+            Some((buf, true)) => out.extend_from_slice(&buf),
+            _ => recreate_stream(item.data, item.recipe, out)?,
         }
     }
-    result.extend_from_slice(tail);
-    Some(true)
+    Some(())
 }
 
 pub(crate) unsafe fn tx_zip_inverse(
@@ -878,37 +1164,21 @@ pub(crate) unsafe fn tx_zip_inverse(
     if ns != 2 || len == 0 {
         return false;
     }
-    let meta = core::slice::from_raw_parts(meta, len);
-    let mut header = Decoder::new(meta);
+    let mut header = Decoder::new(core::slice::from_raw_parts(meta, len));
     if header.varint() != Some(nc as u64) {
         return false;
     }
     let mut result = (*out).take_vec();
     let skeleton = (*streams).bytes();
     let recipes = (*streams.add(1)).bytes();
-    if nc >= 4 {
-        if let Some(ok) = restore_zip_parallel(
-            meta,
-            skeleton,
-            recipes,
-            core::slice::from_raw_parts(children, nc),
-            &mut result,
-        ) {
-            *out = KramBuf::from_vec(result);
-            return ok;
-        }
-    }
-    let mut i = 0;
+    let mut files = core::slice::from_raw_parts(children, nc).iter();
     let ok = restore(
         header,
         nc as u64,
         skeleton,
         recipes,
-        |_| {
-            let plain = (*children.add(i)).bytes();
-            i += 1;
-            Some(plain)
-        },
+        files.clone().map(|file| file.len).sum(),
+        |_| files.next().map(|file| file.bytes()),
         &mut result,
     );
     *out = KramBuf::from_vec(result);
@@ -967,6 +1237,7 @@ pub(crate) unsafe fn tx_pdf_inverse(
         count,
         (*streams).bytes(),
         (*streams.add(2)).bytes(),
+        text.remaining(),
         |fields| text.read(usize::try_from(fields.varint()?).ok()?),
         &mut result,
     );
@@ -1011,6 +1282,265 @@ mod tests {
             bytes.push(0);
             assert!(unwrap_stream(&bytes).is_none());
         }
+    }
+
+    fn settings(recipe: &DeflateRecipe) -> Recipe {
+        let params = (recipe.mem_level * 16 + recipe.strategy) as u8;
+        [1, recipe.level as u8, params]
+    }
+
+    fn packed(plain: &[u8], recipe: &DeflateRecipe) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        recreate_stream(plain, &settings(recipe), &mut bytes).unwrap();
+        bytes
+    }
+
+    // The slow way: inflate everything, then finish one recipe after another.
+    fn full_search(input: &[u8]) -> Option<(Vec<u8>, Recipe)> {
+        let mut plain = alloc::vec![0; 1 << 20];
+        unsafe {
+            let mut zs: z_stream_s = core::mem::zeroed();
+            assert!(inflateInit2_(&mut zs, RAW_WINDOW, cstr!("1.4"), STREAM_SIZE) == Z_OK);
+            zs.next_in = input.as_ptr().cast_mut();
+            zs.avail_in = input.len() as u32;
+            zs.next_out = plain.as_mut_ptr();
+            zs.avail_out = plain.len() as u32;
+            let ok = inflate(&mut zs, Z_FINISH) == Z_STREAM_END && zs.avail_in == 0;
+            plain.truncate(zs.total_out as usize);
+            inflateEnd(&mut zs);
+            let data = plain.as_ptr().cast_mut();
+            let recipe = RECIPES.iter().find(|recipe| {
+                ok && recipe.encode(data, plain.len(), ptr::null_mut(), Some(input))
+            })?;
+            Some((plain, settings(recipe)))
+        }
+    }
+
+    // What a zlib that hides its choices gives, as on Linux.
+    fn search_without_symbols(input: &[u8]) -> Option<(Vec<u8>, Recipe)> {
+        if input.is_empty() {
+            return None;
+        }
+        let mut raw = KramBuf::EMPTY;
+        let mut search = Search::new(input);
+        search.watch = false;
+        unsafe {
+            let ok = raw_inflate(input, &mut raw, &mut search, MAX_PLAIN);
+            let plain = raw.take_vec();
+            (ok && search.advance(&plain, true)).then(|| (plain, settings(&RECIPES[search.next])))
+        }
+    }
+
+    fn assert_same_search(input: &[u8]) {
+        let expected = full_search(input);
+        for hint in [false, true] {
+            LAST_WAS_DEFAULT.store(hint, Ordering::Relaxed);
+            assert!(unwrap_stream(input) == expected);
+        }
+        assert!(search_without_symbols(input) == expected);
+    }
+
+    struct Noise(u32);
+
+    impl Noise {
+        fn next(&mut self) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0 as usize
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next() as u8).collect()
+        }
+
+        fn words(&mut self, len: usize) -> Vec<u8> {
+            let list: Vec<_> = (0..300)
+                .map(|_| {
+                    let len = 2 + self.next() % 9;
+                    self.bytes(len)
+                })
+                .collect();
+            let mut text = Vec::new();
+            while text.len() < len {
+                text.extend_from_slice(&list[self.next() % (1 + self.next() % 300)]);
+            }
+            text.truncate(len);
+            text
+        }
+
+        // Few symbols over a long distance, like the rows of a screenshot.
+        fn rows(&mut self, len: usize) -> Vec<u8> {
+            let mut data = Vec::new();
+            while data.len() < len {
+                for _ in 0..=self.next() % 12 {
+                    data.push(self.next() as u8 & 15);
+                }
+                data.resize(data.len() + self.next() % 900, 0);
+            }
+            data.truncate(len);
+            data
+        }
+    }
+
+    #[test]
+    fn search_picks_what_complete_trials_pick() {
+        let mut noise = Noise(1234567);
+        let mut inputs = alloc::vec![Vec::new()];
+        // Stored first blocks have no symbols, whatever their length.
+        for len in [1, 2, 3, 90, 257, 258, 259, 400, 1025, 16383, 16400, 33000] {
+            inputs.push(noise.bytes(len));
+        }
+        for len in [5, 262, 1023, 1024, 1025, 9000, 65535, 65536, 65537, 140000] {
+            inputs.push(noise.words(len));
+        }
+        inputs.push(noise.rows(70000));
+        inputs.push([noise.bytes(20000), noise.words(60000)].concat());
+        inputs.push([noise.words(50000), noise.bytes(40000)].concat());
+        // Other settings that zlib users pick, none of which KRAM can store.
+        let others = [(6, 1, 0), (9, 7, 0), (4, 5, 1), (6, 8, 4), (2, 9, 0)];
+        let others = others.map(|(level, mem, strategy)| DeflateRecipe::new(level, mem, strategy));
+        for plain in &inputs {
+            for recipe in RECIPES.iter().chain(&others) {
+                assert_same_search(&packed(plain, recipe));
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_streams_are_judged_as_before() {
+        let mut noise = Noise(99);
+        let plain = [noise.words(70000), noise.rows(30000)].concat();
+        for recipe in [&RECIPES[0], &RECIPES[12], &RECIPES[13]] {
+            for size in [700, plain.len()] {
+                let good = packed(&plain[..size], recipe);
+                for at in [0, 1, 2, 9, 40, good.len() / 2, good.len() - 1] {
+                    let mut bad = good.clone();
+                    bad[at] ^= 1 << (noise.next() % 8);
+                    assert_same_search(&bad);
+                    assert_same_search(&good[..at]);
+                }
+                assert_same_search(&[&good[..], b"\n"].concat());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wrong_recipes_stop_long_before_the_first_block_ends() {
+        let plain = Noise(5).rows(500000);
+        let input = packed(&plain, &RECIPES[12]);
+        let mut search = Search::new(&input);
+        search.read_block();
+        // All of this is one block, so the bytes alone show nothing earlier.
+        assert!(search.block.as_ref().unwrap().last);
+        let mut read = 0;
+        for recipe in &RECIPES[..12] {
+            search.fed = 0;
+            assert!(!unsafe { search.agrees(recipe, &plain, true) });
+            read += search.fed;
+        }
+        assert!(read < plain.len() / 10, "{read}");
+        assert!(unwrap_stream(&input) == Some((plain, settings(&RECIPES[12]))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn whole_kib_steps_do_not_change_what_zlib_writes() {
+        unsafe fn in_steps(recipe: &DeflateRecipe, plain: &[u8], step: usize) -> Vec<u8> {
+            let mut out = alloc::vec![0; plain.len() + 1000];
+            let mut zs: z_stream_s = core::mem::zeroed();
+            assert!(recipe.open(&mut zs));
+            zs.next_out = out.as_mut_ptr();
+            zs.avail_out = out.len() as u32;
+            for part in plain.chunks(step) {
+                zs.next_in = part.as_ptr().cast_mut();
+                zs.avail_in = part.len() as u32;
+                assert!(deflate(&mut zs, 0) == Z_OK && zs.avail_in == 0);
+            }
+            assert!(deflate(&mut zs, Z_FINISH) == Z_STREAM_END);
+            out.truncate(zs.total_out as usize);
+            deflateEnd(&mut zs);
+            out
+        }
+        // zlib looks back 32,506 bytes at most and may move its window from
+        // position 65,274 on. Let a match of full length end right there,
+        // followed by bytes that were last seen exactly that far back.
+        let mut noise = Noise(31);
+        let mut plain = noise.rows(200000);
+        let (run, mark) = (noise.bytes(258), noise.bytes(40));
+        for at in [65274, 65274 + 32768, 65274 + 2 * 32768] {
+            plain[at - 32507..][..41].copy_from_slice(&[&[1], &mark[..]].concat());
+            plain[at - 601..][..259].copy_from_slice(&[&[2], &run[..]].concat());
+            plain[at - 259..][..299].copy_from_slice(&[&[3], &run[..], &mark[..]].concat());
+        }
+        for recipe in &RECIPES[..15] {
+            let expected = packed(&plain, recipe);
+            for step in [1024, 3072, 16384, 63 * 1024] {
+                assert!(unsafe { in_steps(recipe, &plain, step) } == expected);
+            }
+        }
+        // The rule is needed: one step that ends in between does change it.
+        let expected = packed(&plain, &RECIPES[0]);
+        assert!(unsafe { in_steps(&RECIPES[0], &plain, 65280) } != expected);
+    }
+
+    #[test]
+    fn a_team_changes_nothing_about_a_large_pdf() {
+        let mut noise = Noise(7);
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for i in 0..48 {
+            let plain = match i % 4 {
+                0 => noise.words(90000),
+                // Expands far more than the team allows for.
+                1 => noise.rows(300000),
+                2 => noise.bytes(90000),
+                _ => noise.words(30),
+            };
+            let mut stream = packed(&plain, &RECIPES[i % 16]);
+            if i % 11 == 10 {
+                let middle = stream.len() / 2;
+                stream[middle] ^= 16;
+            }
+            pdf.extend_from_slice(b"1 0 obj\nstream\r\n\x78\x9c");
+            pdf.extend_from_slice(&stream);
+            pdf.extend_from_slice(b"sum.\nendstream\nendobj\n");
+        }
+        let restore = |meta: &[u8], streams: &[Vec<u8>]| unsafe {
+            let inputs: Vec<_> = streams
+                .iter()
+                .map(|s| KramBuf::from_vec(s.clone()))
+                .collect();
+            let mut out = KramBuf::EMPTY;
+            let ok = tx_pdf_inverse(
+                meta.as_ptr(),
+                meta.len(),
+                inputs.as_ptr(),
+                inputs.len(),
+                &mut out,
+            );
+            inputs
+                .into_iter()
+                .for_each(|mut input| buf_free(&mut input));
+            (ok, out.take_vec())
+        };
+        let round_trip = || {
+            let mut out = KramTxOut::default();
+            assert!(unsafe { tx_pdf_forward(pdf.as_ptr(), pdf.len(), &mut out) });
+            let mut streams: Vec<_> = out.streams.into_iter().map(|s| s.data).collect();
+            assert!(restore(&out.meta, &streams) == (true, pdf.clone()));
+            // A recipe that zlib refuses.
+            let level = streams[2][31 * 3 + 1];
+            streams[2][31 * 3 + 1] = 12;
+            assert!(!restore(&out.meta, &streams).0);
+            streams[2][31 * 3 + 1] = level;
+            (out.meta, streams)
+        };
+        // There is only one team. While it is taken, one thread does the work.
+        let slot = ZipWorkers::acquire(1 << 20);
+        let alone = round_trip();
+        drop(slot);
+        assert!(round_trip() == alone);
     }
 
     #[test]
