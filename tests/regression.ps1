@@ -1114,6 +1114,23 @@ public static extern bool GetProcessIoCounters(IntPtr process, [Out] ulong[] cou
     Invoke-KramTest @('unpack', "$root/tiny.krm", "$root/tiny")
     Assert-SameFile "$many/1.txt" "$root/tiny/1.txt"
 
+    if ($IsWindows) {
+        # GPU libraries may only come from the folder beside kram.exe, never from the
+        # current one. These stand-ins are harmless. KRAM reports one that it opens.
+        New-Item -ItemType Directory -Path "$root/away/cuda_rt", "$root/alone" | Out-Null
+        foreach ($name in 'nvcuda', 'nvrtc64_120_0', 'cublasLt64_12') {
+            foreach ($folder in "$root/away", "$root/away/cuda_rt") {
+                Copy-Item "$env:SystemRoot/System32/version.dll" "$folder/$name.dll"
+            }
+        }
+        $saved = $exe
+        Copy-Item $exe, "$(Split-Path $exe)/KramEngine.dll" "$root/alone" -ErrorAction SilentlyContinue
+        $exe = "$root/alone/kram.exe"
+        Push-Location "$root/away"
+        try { $probe = Invoke-KramTest @('bench', "$root/away/none") } finally { Pop-Location; $exe = $saved }
+        if ($probe -match '\[KRAM CUDA\]') { throw 'Opened a GPU library in the current folder' }
+    }
+
     $size = if ($Large) { 4GB + 12345 } else { 65MB + 12345 }
     $file = [IO.File]::Open("$many/large.bin", [IO.FileMode]::CreateNew)
     try {

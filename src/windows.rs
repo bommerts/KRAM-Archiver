@@ -2622,7 +2622,6 @@ extern "C" {
         arg4: i32,
         arg5: u32,
     ) -> *mut c_void;
-    pub(crate) fn LoadLibraryA(arg0: *mut i8) -> *mut HINSTANCE__;
     pub(crate) fn LoadLibraryExW(arg0: *mut u16, arg1: *mut c_void, arg2: u32) -> *mut HINSTANCE__;
     pub(crate) fn LoadLibraryW(arg0: *mut u16) -> *mut HINSTANCE__;
     pub(crate) fn LocalFree(arg0: *mut c_void) -> *mut c_void;
@@ -2759,7 +2758,6 @@ extern "C" {
     pub(crate) fn SendMessageW(arg0: *mut HWND__, arg1: u32, arg2: usize, arg3: isize) -> isize;
     pub(crate) fn SetBkColor(arg0: *mut HDC__, arg1: u32) -> u32;
     pub(crate) fn SetBkMode(arg0: *mut HDC__, arg1: i32) -> i32;
-    pub(crate) fn SetDllDirectoryA(arg0: *mut i8) -> i32;
     pub(crate) fn SetEvent(arg0: *mut c_void) -> i32;
     pub(crate) fn SetEndOfFile(file: *mut c_void) -> i32;
     pub(crate) fn SetFilePointerEx(
