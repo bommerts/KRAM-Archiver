@@ -2345,15 +2345,7 @@ unsafe fn action_pack_paths(
     } else {
         default_fmt
     };
-    cfg.mode = if quick {
-        if cfg.fmt == ARC_FMT_KRM {
-            MODE_MAX
-        } else {
-            MODE_BALANCED
-        }
-    } else {
-        MODE_BALANCED
-    };
+    cfg.mode = MODE_BALANCED;
     strcpy(
         &raw mut cfg.neural_model as *mut i8,
         cstr!("Qwen/Qwen2.5-0.5B"),
@@ -4482,7 +4474,7 @@ unsafe fn show_menubar_popup(st: *mut MainState, tab_idx: i32) {
         let _ = swprintf!(
             &raw mut qk_lbl as *mut u16,
             64usize,
-            wide!("Quick Compress to %s (Max)"),
+            wide!("Quick Compress to %s"),
             gui_kram_ext_w()
         );
         menu_add_item(
@@ -4890,7 +4882,7 @@ unsafe fn show_list_context_menu(st: *mut MainState, screen_pt: tagPOINT) {
         let _ = swprintf!(
             &raw mut pack_lbl as *mut u16,
             64usize,
-            wide!("Compress to %s (KRAM Max)"),
+            wide!("Compress to %s"),
             gui_kram_ext_w()
         );
         menu_add_item(
