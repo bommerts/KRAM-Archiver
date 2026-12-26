@@ -2721,8 +2721,16 @@ extern "C" {
     pub(crate) fn SetBkMode(arg0: *mut HDC__, arg1: i32) -> i32;
     pub(crate) fn SetDllDirectoryA(arg0: *mut i8) -> i32;
     pub(crate) fn SetEvent(arg0: *mut c_void) -> i32;
+    pub(crate) fn SetEndOfFile(file: *mut c_void) -> i32;
+    pub(crate) fn SetFilePointerEx(
+        file: *mut c_void,
+        distance: i64,
+        position: *mut i64,
+        method: u32,
+    ) -> i32;
     pub(crate) fn SetFocus(arg0: *mut HWND__) -> *mut HWND__;
     pub(crate) fn SetForegroundWindow(arg0: *mut HWND__) -> i32;
+    pub(crate) fn SetLastError(code: u32);
     pub(crate) fn SetMenuItemInfoW(
         arg0: *mut HMENU__,
         arg1: u32,
