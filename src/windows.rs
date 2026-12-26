@@ -1949,6 +1949,19 @@ pub(crate) struct tagFORMATETC {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct tagGCP_RESULTSW {
+    pub(crate) lStructSize: u32,
+    pub(crate) lpOutString: *mut u16,
+    pub(crate) lpOrder: *mut u32,
+    pub(crate) lpDx: *mut i32,
+    pub(crate) lpCaretPos: *mut i32,
+    pub(crate) lpClass: *mut i8,
+    pub(crate) lpGlyphs: *mut u16,
+    pub(crate) nGlyphs: u32,
+    pub(crate) nMaxFit: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct tagINITCOMMONCONTROLSEX {
     pub(crate) dwSize: u32,
     pub(crate) dwICC: u32,
@@ -2390,6 +2403,7 @@ extern "C" {
     pub(crate) fn DragAcceptFiles(arg0: *mut HWND__, arg1: i32);
     pub(crate) fn DragFinish(arg0: *mut HDROP__);
     pub(crate) fn DragQueryFileW(arg0: *mut HDROP__, arg1: u32, arg2: *mut u16, arg3: u32) -> u32;
+    pub(crate) fn DrawFocusRect(arg0: *mut HDC__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn DrawIconEx(
         arg0: *mut HDC__,
         arg1: i32,
@@ -2453,8 +2467,17 @@ extern "C" {
     pub(crate) fn FreeConsole() -> i32;
     pub(crate) fn FreeLibrary(arg0: *mut HINSTANCE__) -> i32;
     pub(crate) fn GetStartupInfoW(info: *mut _STARTUPINFOW);
+    pub(crate) fn GetCharacterPlacementW(
+        arg0: *mut HDC__,
+        arg1: *mut u16,
+        arg2: i32,
+        arg3: i32,
+        arg4: *mut tagGCP_RESULTSW,
+        arg5: u32,
+    ) -> u32;
     pub(crate) fn GetClassNameW(arg0: *mut HWND__, arg1: *mut u16, arg2: i32) -> i32;
     pub(crate) fn GetClientRect(arg0: *mut HWND__, arg1: *mut tagRECT) -> i32;
+    pub(crate) fn GetClipBox(arg0: *mut HDC__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn GetComboBoxInfo(arg0: *mut HWND__, arg1: *mut tagCOMBOBOXINFO) -> i32;
     pub(crate) fn GetCommandLineW() -> *mut u16;
     pub(crate) fn GetCurrentDirectoryA(arg0: u32, arg1: *mut i8) -> u32;

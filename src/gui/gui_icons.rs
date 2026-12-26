@@ -117,8 +117,8 @@ static mut gp: GdiPlus = unsafe { core::mem::zeroed() };
 static mut s_cache: [IconCacheEntry; 192] = [unsafe { core::mem::zeroed() }; 192];
 static mut s_cache_count: i32 = 0;
 
-// Finished rounded boxes, because copying one is many times faster than drawing it with
-// GDI+. Those used longest ago go when there are too many.
+// Finished rounded boxes and ratio bars, because copying one is many times faster than
+// drawing it with GDI+. Those used longest ago go when there are too many.
 #[derive(Clone, Copy)]
 struct KeptPicture {
     key: [u32; 6],
@@ -788,6 +788,47 @@ pub(crate) unsafe fn gui_gdip_fill_round_rect(
     );
     (gp.DeleteGraphics).unwrap()(g);
     true
+}
+
+// The bar in the Ratio column, finished on the color of its row
+pub(crate) unsafe fn gui_draw_ratio_bar(
+    hdc: *mut HDC__,
+    track: *mut tagRECT,
+    filled: i32,
+    color: u32,
+    bg: u32,
+) {
+    let w: i32 = (*track).right - (*track).left;
+    let h: i32 = (*track).bottom - (*track).top;
+    let key: [u32; 6] = [1, w as u32, h as u32, filled as u32, color, bg];
+    let pic: *mut HBITMAP__ = if gp.ready {
+        kept_picture(key, w, h, |g| {
+            let (fw, fh) = (w as f32, h as f32);
+            (gp.GraphicsClear).unwrap()(g, cref_argb(bg, 255u8));
+            let (elevated, border) = (g_theme.bg_elevated, g_theme.border);
+            draw_box(g, 0.0f32, 0.0f32, fw, fh, gui_dpi(3) as f32, elevated, border);
+            if filled > 0 {
+                let (fw, fh) = (filled as f32, fh - 2.0f32);
+                draw_box(g, 1.0f32, 1.0f32, fw, fh, gui_dpi(2) as f32, color, u32::MAX);
+            }
+        })
+    } else {
+        ptr::null_mut::<HBITMAP__>()
+    };
+    if pic.is_null() {
+        gui_fill_round_rect(hdc, track, gui_dpi(3), g_theme.bg_elevated, g_theme.border);
+        if filled > 0 {
+            let mut fill: tagRECT = tagRECT {
+                left: (*track).left + 1,
+                top: (*track).top + 1,
+                right: (*track).left + 1 + filled,
+                bottom: (*track).bottom - 1,
+            };
+            gui_fill_round_rect(hdc, &raw mut fill, gui_dpi(2), color, u32::MAX);
+        }
+        return;
+    }
+    blend_picture(hdc, (*track).left, (*track).top, w, h, pic, 0);
 }
 
 // Polished Studio-Grade 24x24 Vector Icon Library

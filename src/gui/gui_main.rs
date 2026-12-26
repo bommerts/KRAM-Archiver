@@ -139,6 +139,8 @@ pub(crate) struct MainState {
     // Total size of the selected rows, and how many rows it covers (-1 after a change)
     sel_bytes: u64,
     sel_counted: i32,
+    // Where the list header has each column, read once per repaint
+    list_cols: [tagRECT; 7],
     pub(crate) upd_state: i32,
     pub(crate) upd_version: [u16; 64],
     pub(crate) pending_upd_installer: PendingInstaller,
@@ -4279,232 +4281,227 @@ unsafe fn paint_status_bar(st: *mut MainState, mem: *mut HDC__, _part: &tagRECT)
     );
 }
 
+// Fill one cell and write its text between `left` and `right`
+unsafe fn draw_list_text(
+    hdc: *mut HDC__,
+    cell: *mut tagRECT,
+    left: i32,
+    right: i32,
+    text: *mut u16,
+    flags: u32,
+) {
+    let len: usize = wcslen(text);
+    // DrawTextW takes several times as long. Plain letters look exactly the same when they are
+    // placed by the font's own spacing, unless the text has to end before the edge of the cell.
+    if (0..len).all(|i| (32..127).contains(&*text.add(i))) {
+        let mut dx: [i32; 300] = [0; 300];
+        let mut place: tagGCP_RESULTSW = unsafe { core::mem::zeroed() };
+        place.lStructSize = size_of::<tagGCP_RESULTSW>() as u32;
+        place.lpDx = dx.as_mut_ptr();
+        place.nGlyphs = dx.len() as u32;
+        let size: u32 = GetCharacterPlacementW(hdc, text, len as i32, 0, &raw mut place, 8);
+        let (w, h) = ((size & 65535) as i32, (size >> 16) as i32);
+        if (size != 0 || len == 0) && (w <= right - left || right == (*cell).right) {
+            let x: i32 = if flags & 2 != 0 { right - w } else { left };
+            let y: i32 = (*cell).top + ((*cell).bottom - (*cell).top - h) / 2;
+            // Opaque and clipped: background and text in one call
+            ExtTextOutW(hdc, x, y, 2 | 4, cell, text, len as u32, place.lpDx);
+            return;
+        }
+    }
+    ExtTextOutW(hdc, 0, 0, 2, cell, text, 0, ptr::null_mut::<i32>());
+    let mut tr: tagRECT = tagRECT {
+        left,
+        right,
+        ..*cell
+    };
+    DrawTextW(hdc, text, len as i32, &raw mut tr, flags);
+}
+
 // Custom-Drawn ListView Rows (Icons + Inline Visual Compression Ratio Bars!)
-unsafe fn handle_lv_customdraw(st: *mut MainState, cd: *mut tagNMLVCUSTOMDRAW) -> isize {
-    match (*cd).nmcd.dwDrawStage {
-        1u32 => {
-            return 32isize;
+// The whole row is drawn here. Asking and answering cell by cell took most of the time.
+unsafe fn draw_list_row(
+    st: *mut MainState,
+    hdc: *mut HDC__,
+    idx: usize,
+    rc: &tagRECT,
+    sel: bool,
+    focus: bool,
+) {
+    // The list also asks for a row next to the repainted part, and with an empty rectangle
+    // when it only measures a row
+    let mut part: tagRECT = unsafe { core::mem::zeroed() };
+    GetClipBox(hdc, &raw mut part);
+    if !overlaps(rc, &part) {
+        return;
+    }
+    let r: *mut ViewRow = (*st).rows.wrapping_add(idx);
+    let is_dir: bool = (*r).kind == ROW_DIR || (*r).kind == ROW_PARENT;
+    let bg: u32 = if sel {
+        g_theme.bg_selected
+    } else if idx & 1 != 0 {
+        g_theme.bg_list_alt
+    } else {
+        g_theme.bg_list
+    };
+    let name_color: u32 = if (*r).kind == ROW_ARCHIVE {
+        g_theme.accent
+    } else {
+        g_theme.text_primary
+    };
+    let old_font: *mut c_void = SelectObject(hdc, g_theme.font_ui.cast::<c_void>());
+    SetBkMode(hdc, 2);
+    SetBkColor(hdc, bg);
+    for i in 0..7 {
+        let mut cell: tagRECT = tagRECT {
+            left: rc.left + (*st).list_cols[i as usize].left,
+            top: rc.top,
+            right: rc.left + (*st).list_cols[i as usize].right,
+            bottom: rc.bottom,
+        };
+        if !overlaps(&cell, &part) {
+            continue;
         }
-        case_val if case_val == (65536 | 1) as u32 => {
-            return 32isize;
-        }
-        case_val if case_val == (65536 | 1 | 131072) as u32 => {
-            let idx: usize = (*cd).nmcd.dwItemSpec;
-            if idx >= (*st).n_rows {
-                return 0isize;
-            }
-            let r: *mut ViewRow = (*st).rows.wrapping_add(idx);
-            let sel: bool = SendMessageW(
-                (*st).h_list,
-                (4096 + 44) as u32,
-                idx as i32 as usize,
-                2isize,
-            ) as u32
-                & 2u32
-                != 0u32;
-            let bg: u32 = if sel {
-                g_theme.bg_selected
-            } else {
-                if idx & 1usize != 0 {
-                    g_theme.bg_list_alt
+        let mut text: [u16; 300] = [0; 300];
+        let mut item: tagLVITEMW = unsafe { core::mem::zeroed() };
+        item.mask = 1;
+        item.iItem = idx as i32;
+        item.iSubItem = i;
+        item.pszText = text.as_mut_ptr();
+        item.cchTextMax = text.len() as i32;
+        list_cell(st, &mut item);
+        if i == 0 {
+            // Crisp vector icon + name, cut off where the next column starts
+            SelectObject(
+                hdc,
+                (if (*r).kind == ROW_ARCHIVE || (*r).kind == ROW_DIR {
+                    g_theme.font_ui_bold
                 } else {
-                    g_theme.bg_list
+                    g_theme.font_ui
+                })
+                .cast::<c_void>(),
+            );
+            SetTextColor(hdc, name_color);
+            let (left, right) = (cell.left + gui_dpi(34), cell.right);
+            draw_list_text(hdc, &raw mut cell, left, right, text.as_mut_ptr(), 4 | 32 | 2048);
+            let mut col: u32 = g_theme.warning;
+            let icon: i32 = match (*r).kind {
+                ROW_PARENT => VICON_FOLDER_UP,
+                ROW_DIR => VICON_FOLDER,
+                ROW_ARCHIVE => {
+                    col = gui_color_for_archive((*r).name);
+                    VICON_ARCHIVE
                 }
+                _ => gui_icon_for_filename((*r).name, &raw mut col),
             };
-            let mut fg: u32 = if (*r).kind == ROW_ARCHIVE {
-                g_theme.accent
+            gui_draw_vector_icon(
+                hdc,
+                cell.left + gui_dpi(17),
+                (cell.top + cell.bottom) / 2,
+                gui_dpi(16),
+                icon,
+                col,
+            );
+            SelectObject(hdc, g_theme.font_ui.cast::<c_void>());
+        } else if i == 4 && (*r).is_archive_entry && !is_dir {
+            // Inline Color-Coded Visual Ratio Bar!
+            let ratio: f64 = if (*r).raw_size != 0 {
+                100.0f64 * (*r).packed_size as f64 / (*r).raw_size as f64
             } else {
-                g_theme.text_primary
+                0.0f64
             };
-            if (*cd).iSubItem >= 1 && (*cd).iSubItem != 4 {
-                fg = if sel {
+            let saved: f64 = 100.0f64 - ratio;
+            let bcol: u32 = if saved >= 60.0f64 {
+                g_theme.success
+            } else if saved >= 30.0f64 {
+                g_theme.info
+            } else {
+                g_theme.warning
+            };
+            let bar_w: i32 = gui_dpi(48);
+            let by: i32 = (cell.top + cell.bottom - gui_dpi(8)) / 2;
+            let mut track: tagRECT = tagRECT {
+                left: cell.left + gui_dpi(6),
+                top: by,
+                right: cell.left + gui_dpi(6) + bar_w,
+                bottom: by + gui_dpi(8),
+            };
+            let mut fw: i32 = ((bar_w - 2) as f64 * (ratio / 100.0f64).clamp(0.0f64, 1.0f64)) as i32;
+            if fw < 3 && (*r).packed_size > 0u64 {
+                fw = 3;
+            }
+            SelectObject(hdc, g_theme.font_ui_small.cast::<c_void>());
+            SetTextColor(hdc, bcol);
+            let left: i32 = track.right + gui_dpi(6);
+            let right: i32 = cell.right - gui_dpi(4);
+            draw_list_text(hdc, &raw mut cell, left, right, text.as_mut_ptr(), 4 | 32);
+            gui_draw_ratio_bar(hdc, &raw mut track, fw, bcol, bg);
+            SelectObject(hdc, g_theme.font_ui.cast::<c_void>());
+        } else {
+            // Margins and dots like the list control's own cells
+            SetTextColor(
+                hdc,
+                if i == 4 {
+                    name_color
+                } else if sel {
                     g_theme.text_primary
                 } else {
                     g_theme.text_secondary
-                };
-            }
-            (*cd).clrTextBk = bg;
-            (*cd).clrText = fg;
-            // Custom paint Column 0 (crisp vector icon + left selection indicator + text)
-            if (*cd).iSubItem == 0 {
-                let hdc: *mut HDC__ = (*cd).nmcd.hdc;
-                let mut rc: tagRECT = unsafe { core::mem::zeroed() };
-                SendMessageW(
-                    (*st).h_list,
-                    (4096 + 56) as u32,
-                    idx as i32 as usize,
-                    if !(&raw mut rc).is_null() {
-                        {
-                            rc.top = 0;
-                            rc.left = 0;
-                            &raw mut rc as isize
-                        }
-                    } else {
-                        ptr::null_mut::<tagRECT>() as isize
-                    },
-                );
-                let br: *mut HBRUSH__ = CreateSolidBrush(bg);
-                FillRect(hdc, &raw mut rc, br);
-                DeleteObject(br.cast::<c_void>());
-                if sel {
-                    let mut bar: tagRECT = tagRECT {
-                        left: rc.left,
-                        top: rc.top + 1,
-                        right: rc.left + gui_dpi(3),
-                        bottom: rc.bottom - 1,
-                    };
-                    let ab: *mut HBRUSH__ = CreateSolidBrush(g_theme.accent);
-                    FillRect(hdc, &raw mut bar, ab);
-                    DeleteObject(ab.cast::<c_void>());
-                }
-                let mut ic: i32 = 0;
-                let mut icol: u32 = 0;
-                if (*r).kind == ROW_PARENT {
-                    ic = VICON_FOLDER_UP;
-                    icol = g_theme.warning;
-                } else if (*r).kind == ROW_DIR {
-                    ic = VICON_FOLDER;
-                    icol = g_theme.warning;
-                } else if (*r).kind == ROW_ARCHIVE {
-                    ic = VICON_ARCHIVE;
-                    icol = gui_color_for_archive((*r).name);
-                } else {
-                    ic = gui_icon_for_filename((*r).name, &raw mut icol);
-                }
-                gui_draw_vector_icon(
-                    hdc,
-                    rc.left + gui_dpi(17),
-                    (rc.top + rc.bottom) / 2,
-                    gui_dpi(16),
-                    ic,
-                    icol,
-                );
-                let mut wname: [u16; 260] = [0; 260];
-                gui_a2w((*r).name, wname.as_mut_ptr(), 260);
-                SetBkMode(hdc, 1);
-                SetTextColor(hdc, fg);
-                let of: *mut c_void = SelectObject(
-                    hdc,
-                    (if (*r).kind == ROW_ARCHIVE || (*r).kind == ROW_DIR {
-                        g_theme.font_ui_bold
-                    } else {
-                        g_theme.font_ui
-                    })
-                    .cast::<c_void>(),
-                );
-                let mut tr: tagRECT = tagRECT {
-                    left: rc.left + gui_dpi(34),
-                    top: rc.top,
-                    right: rc.right - gui_dpi(6),
-                    bottom: rc.bottom,
-                };
-                DrawTextW(
-                    hdc,
-                    wname.as_mut_ptr(),
-                    -1,
-                    &raw mut tr,
-                    (4 | 32 | 32768) as u32,
-                );
-                SelectObject(hdc, of);
-                return 4isize;
-            }
-            // Custom paint Column 4 (Inline Color-Coded Visual Ratio Bar!)
-            if (*cd).iSubItem == 4
-                && (*r).is_archive_entry
-                && (*r).kind != ROW_DIR
-                && (*r).kind != ROW_PARENT
-            {
-                let hdc: *mut HDC__ = (*cd).nmcd.hdc;
-                let mut rc: tagRECT = unsafe { core::mem::zeroed() };
-                SendMessageW(
-                    (*st).h_list,
-                    (4096 + 56) as u32,
-                    idx as i32 as usize,
-                    if !(&raw mut rc).is_null() {
-                        {
-                            rc.top = 4;
-                            rc.left = 0;
-                            &raw mut rc as isize
-                        }
-                    } else {
-                        ptr::null_mut::<tagRECT>() as isize
-                    },
-                );
-                let br: *mut HBRUSH__ = CreateSolidBrush(bg);
-                FillRect(hdc, &raw mut rc, br);
-                DeleteObject(br.cast::<c_void>());
-                let ratio: f64 = if (*r).raw_size != 0 {
-                    100.0f64 * (*r).packed_size as f64 / (*r).raw_size as f64
-                } else {
-                    0.0f64
-                };
-                let saved: f64 = 100.0f64 - ratio;
-                let bcol: u32 = if saved >= 60.0f64 {
-                    g_theme.success
-                } else {
-                    if saved >= 30.0f64 {
-                        g_theme.info
-                    } else {
-                        g_theme.warning
-                    }
-                };
-                let bar_w: i32 = gui_dpi(48);
-                let by: i32 = (rc.top + rc.bottom - gui_dpi(8)) / 2;
-                let mut track: tagRECT = tagRECT {
-                    left: rc.left + gui_dpi(6),
-                    top: by,
-                    right: rc.left + gui_dpi(6) + bar_w,
-                    bottom: by + gui_dpi(8),
-                };
-                gui_fill_round_rect(
-                    hdc,
-                    &raw mut track,
-                    gui_dpi(3),
-                    g_theme.bg_elevated,
-                    g_theme.border,
-                );
-                let mut fw: i32 = ((bar_w - 2) as f64
-                    * (if ratio > 100.0f64 {
-                        1.0f64
-                    } else {
-                        if ratio < 0.0f64 {
-                            0.0f64
-                        } else {
-                            ratio / 100.0f64
-                        }
-                    })) as i32;
-                if fw < 3 && (*r).packed_size > 0u64 {
-                    fw = 3;
-                }
-                if fw > 0 {
-                    let mut fill: tagRECT = tagRECT {
-                        left: track.left + 1,
-                        top: track.top + 1,
-                        right: track.left + 1 + fw,
-                        bottom: track.bottom - 1,
-                    };
-                    gui_fill_round_rect(hdc, &raw mut fill, gui_dpi(2), bcol, u32::MAX);
-                }
-                let mut pct: [u16; 32] = [0; 32];
-                let _ = swprintf!(&raw mut pct as *mut u16, 32usize, wide!("%.1f%%"), ratio);
-                SetBkMode(hdc, 1);
-                SetTextColor(hdc, bcol);
-                let of: *mut c_void = SelectObject(hdc, g_theme.font_ui_small.cast::<c_void>());
-                let mut tr: tagRECT = tagRECT {
-                    left: track.right + gui_dpi(6),
-                    top: rc.top,
-                    right: rc.right - gui_dpi(4),
-                    bottom: rc.bottom,
-                };
-                DrawTextW(hdc, pct.as_mut_ptr(), -1, &raw mut tr, (4 | 32) as u32);
-                SelectObject(hdc, of);
-                return 4isize;
-            }
-            return 2isize;
+                },
+            );
+            let align: u32 = if i == 2 || i == 3 { 2 } else { 0 };
+            let left: i32 = cell.left + 6;
+            let right: i32 = cell.right - if align != 0 { 8 } else { 6 };
+            let flags: u32 = align | 4 | 32 | 2048 | 32768;
+            draw_list_text(hdc, &raw mut cell, left, right, text.as_mut_ptr(), flags);
         }
-        _ => {}
     }
-    0isize
+    if sel {
+        let mut bar: tagRECT = tagRECT {
+            left: rc.left,
+            top: rc.top + 1,
+            right: rc.left + gui_dpi(3),
+            bottom: rc.bottom - 1,
+        };
+        gui_fill_rect(hdc, &raw mut bar, g_theme.accent);
+    }
+    if focus {
+        let mut frame: tagRECT = tagRECT {
+            left: rc.left + 1,
+            top: rc.top + 1,
+            right: rc.right - 1,
+            bottom: rc.bottom - 1,
+        };
+        SetTextColor(hdc, name_color);
+        SetBkColor(hdc, 0xFFFFFF);
+        DrawFocusRect(hdc, &raw mut frame);
+    }
+    SelectObject(hdc, old_font);
+}
+
+unsafe fn handle_lv_customdraw(st: *mut MainState, cd: *mut tagNMLVCUSTOMDRAW) -> isize {
+    let idx: usize = (*cd).nmcd.dwItemSpec;
+    match (*cd).nmcd.dwDrawStage {
+        1u32 => {
+            // Users can drag the columns to another order
+            for i in 0..7 {
+                let col: *mut tagRECT = &raw mut (*st).list_cols[i];
+                SendMessageW((*st).h_header, (4608 + 7) as u32, i, col as isize);
+            }
+            32isize
+        }
+        case_val if case_val == (65536 | 1) as u32 && idx < (*st).n_rows => {
+            let state: isize = SendMessageW((*st).h_list, (4096 + 44) as u32, idx, 3isize);
+            // Windows hides the frame around the current row until the keyboard is used
+            let focus: bool = state & 1 != 0
+                && GetFocus() == (*st).h_list
+                && SendMessageW((*st).h_list, WM_QUERYUISTATE, 0, 0) & 1 == 0;
+            let sel: bool = state & 2 != 0;
+            draw_list_row(st, (*cd).nmcd.hdc, idx, &(*cd).nmcd.rc, sel, focus);
+            4isize
+        }
+        _ => 0isize,
+    }
 }
 
 unsafe fn menu_add_item(
@@ -6943,6 +6940,156 @@ mod paint_tests {
                     }
                 }
                 free(st.cast());
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_row_keeps_every_text_in_its_column() {
+        let _one = one_at_a_time();
+        const HIGH: i32 = 24;
+        const WIDTHS: [i32; 7] = [120, 58, 72, 72, 100, 82, 74];
+        unsafe {
+            gui_icons_init();
+            gui_theme_apply_mode(GUI_THEME_DARK, 96);
+            let st = calloc(1, size_of::<MainState>()).cast::<MainState>();
+            let mut row: ViewRow = core::mem::zeroed();
+            row.kind = ROW_FILE;
+            strcpy(&raw mut row.type_str as *mut i8, cstr!("Text"));
+            (row.raw_size, row.packed_size) = (5000, 2500);
+            (*st).rows = &raw mut row;
+            (*st).n_rows = 1;
+            let rc = tagRECT {
+                left: 0,
+                top: 0,
+                right: WIDTHS.iter().sum(),
+                bottom: HIGH,
+            };
+            let look = |rc: tagRECT, sel: bool, focus: bool| {
+                drawn(W, HIGH, UNTOUCHED, |dc| {
+                    draw_list_row(st, dc, 0, &rc, sel, focus)
+                })
+            };
+            // The pixels of each column, with the columns in this order on the screen.
+            let cells = |order: [usize; 7], sel: bool| -> [Vec<u32>; 7] {
+                let mut x: i32 = 0;
+                for i in order {
+                    (*st).list_cols[i] = tagRECT {
+                        left: x,
+                        right: x + WIDTHS[i],
+                        ..rc
+                    };
+                    x += WIDTHS[i];
+                }
+                let all = look(rc, sel, false);
+                for (at, pixel) in all.iter().enumerate() {
+                    assert_eq!(*pixel == UNTOUCHED, !inside(&rc, at), "pixel {at}");
+                }
+                core::array::from_fn(|i| {
+                    let col = (*st).list_cols[i];
+                    let mine = (0..all.len()).filter(|&at| inside(&col, at));
+                    mine.map(|at| all[at]).collect()
+                })
+            };
+            // Files in archives have a ratio bar, files on disk have text in all seven columns.
+            for (archive, sel) in [(true, false), (true, true), (false, false), (false, true)] {
+                row.is_archive_entry = archive;
+                row.name = cstr!("short.txt");
+                let short = cells([0, 1, 2, 3, 4, 5, 6], sel);
+                row.name = cstr!("a very long name that needs much more than its column.txt");
+                let long = cells([0, 1, 2, 3, 4, 5, 6], sel);
+                for cell in &long[..if archive { 5 } else { 7 }] {
+                    assert!(cell.iter().any(|p| *p != cell[0]), "an empty cell");
+                }
+                assert!(short[0] != long[0]);
+                assert!(short[1..] == long[1..], "the name runs into another column");
+                // Dragging a column takes its contents along. The selection mark stays at the left.
+                let moved = cells([0, 4, 6, 1, 5, 3, 2], sel);
+                assert!(moved == long);
+                let name_last = cells([4, 6, 1, 5, 3, 2, 0], false);
+                assert!(sel || name_last == long);
+
+                // Scrolled sideways, everything moves along with the row.
+                let whole = look(rc, sel, false);
+                let by: i32 = 150;
+                let scrolled = tagRECT {
+                    left: -by,
+                    right: rc.right - by,
+                    ..rc
+                };
+                for (line, old) in look(scrolled, sel, false)
+                    .chunks(W as usize)
+                    .zip(whole.chunks(W as usize))
+                {
+                    let seen = (rc.right - by) as usize;
+                    assert!(line[..seen] == old[by as usize..][..seen]);
+                }
+                // The keyboard frame is one pixel wide and just inside the row.
+                let within = |n: i32, at: usize| {
+                    let frame = tagRECT {
+                        left: n,
+                        top: n,
+                        right: rc.right - n,
+                        bottom: HIGH - n,
+                    };
+                    inside(&frame, at)
+                };
+                for (at, (a, b)) in whole.iter().zip(&look(rc, sel, true)).enumerate() {
+                    assert_eq!(a != b, within(1, at) && !within(2, at), "pixel {at}");
+                }
+                // The list asks like this when it only measures a row.
+                let nothing = look(tagRECT { bottom: 0, ..rc }, sel, true);
+                assert!(nothing.iter().all(|&p| p == UNTOUCHED));
+            }
+            free(st.cast());
+        }
+    }
+
+    #[test]
+    fn list_text_looks_as_if_windows_wrote_it() {
+        let _one = one_at_a_time();
+        unsafe {
+            gui_theme_apply_mode(GUI_THEME_LIGHT, 120);
+            let (text_color, bg) = (g_theme.text_primary, g_theme.bg_list);
+            let mut cell = tagRECT {
+                left: 5,
+                top: 2,
+                right: 165,
+                bottom: 27,
+            };
+            for name in [
+                "",
+                "12.3 KB",
+                "a & b.txt",
+                "LAVA To 2FA7.TXT",
+                "\u{e9}t\u{e9} \u{4e2d}\u{6587}.txt",
+                "a name that needs much more room",
+            ] {
+                let mut text: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                let text = text.as_mut_ptr();
+                // Up to the edge of the cell, with dots, right-aligned, and hardly any room.
+                for (right, more) in [(165, 0), (157, 32768), (157, 32768 | 2), (40, 32768), (9, 2)] {
+                    let flags: u32 = 4 | 32 | 2048 | more;
+                    let mut look = |ours: bool| {
+                        drawn(170, 30, UNTOUCHED, |dc| {
+                            SelectObject(dc, g_theme.font_ui.cast());
+                            SetTextColor(dc, text_color);
+                            SetBkColor(dc, bg);
+                            if ours {
+                                draw_list_text(dc, &raw mut cell, 11, right, text, flags);
+                                return;
+                            }
+                            gui_fill_rect(dc, &raw mut cell, bg);
+                            let mut tr = tagRECT {
+                                left: 11,
+                                right,
+                                ..cell
+                            };
+                            DrawTextW(dc, text, -1, &raw mut tr, flags);
+                        })
+                    };
+                    assert!(look(true) == look(false), "{name:?} up to {right}");
+                }
             }
         }
     }
