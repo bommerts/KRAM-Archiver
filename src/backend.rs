@@ -1735,14 +1735,15 @@ pub(crate) unsafe fn backend_compress_batch(
     let mut capacity = count * NUM_TRIALS as usize;
     let mut input_bytes = 0u64;
     let mut longest_split = 0;
-    let mut retained = 0u64;
+    let mut outputs = 0u64;
+    let mut tables = 0u64;
     let mut peak = 12u64 << 20;
     for (i, b) in buckets.iter().enumerate() {
         let ctx = &mut trials[i];
         init_competition(ctx, b.sc, (*b.raw).data, (*b.raw).len, mode, span, b.window);
         input_bytes += ctx.len as u64;
         // Keep all competing outputs until the last worker stops.
-        retained += ctx.len as u64 * 4;
+        outputs += ctx.len as u64 * 4;
         let weight = ctx.candidates[TRY_LZMA2 as usize].weight;
         if weight == 0 {
             continue;
@@ -1755,7 +1756,7 @@ pub(crate) unsafe fn backend_compress_batch(
             } else {
                 ctx.len.min(ctx.window as usize)
             };
-            retained += window as u64 * 16;
+            tables += window as u64 * 16;
             continue;
         }
         if j.parts.is_null() {
@@ -1792,7 +1793,10 @@ pub(crate) unsafe fn backend_compress_batch(
     let base = longest_split.clamp(8, if mode == MODE_BALANCED { 14 } else { 12 }) as u64;
     let searches = input_bytes.div_ceil(per_worker).clamp(base, ceiling);
     let budget = u64::from(work_mib) << 20;
-    let workers = (budget.saturating_sub(retained) / peak).clamp(1, searches) as i32;
+    // Unpacked documents and images compress so well that their outputs stay
+    // far below this estimate. Always leave a quarter for the search tables.
+    let room = budget.saturating_sub(outputs).max(budget / 4);
+    let workers = (room.saturating_sub(tables) / peak).clamp(1, searches) as i32;
 
     let mut tasks = alloc::vec::Vec::new();
     let queued = tasks.try_reserve_exact(capacity).is_ok();
