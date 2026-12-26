@@ -100,7 +100,7 @@ If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%
 
 To produce `dist/KRAM-Setup-1.4.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
-For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt` before tagging the release. The tag workflow verifies the manifest and installer before publishing all four files.
+For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt` before tagging the release. When that commit reaches `main`, GitHub installs, updates and removes both packages on clean machines. The update starts from the previous release. Wait for that test, then push an annotated tag. The tag workflow repeats the test and verifies the manifest and installer before publishing all four files. The text of the tag below its title becomes the text of the release page.
 
 The signing script uses the non-exportable Windows user key `KRAM.Archiver.Release.v1` (ECDSA P-256). Only its public key belongs in `resources/update-public-key.bin`. Keep the signing profile available. Losing the key requires a manual upgrade to a build that trusts a replacement. The `-InitializeKey` option is for initial provisioning only.
 
@@ -124,6 +124,8 @@ The comparison uses a warm file cache, reverses the run order each time and incl
 Use `-Mode fast`, `-Mode max` or `-Mode neural` to change compression. For neural tests use a text file and a local model. Use `-Format zip`, `-Format rar` or `-Format arj` to measure other formats. The total counts the shared engine once. Add `-Strict` to fail the run if a median time, a median memory peak, a comparable binary size or the total size exceeds the baseline. `-AsObject` returns the raw samples as well as medians.
 
 The desktop test needs 64-bit PowerShell 7.4 or newer. It generates a temporary ZIP with 25,000 entries, opens each build in a hidden window, checks the list length and closes that window. It discards one warm-up per build and alternates the order for ten measured runs. Add `-Sort` to time four clicks on the Name column per run and verify that the preview changes with the order. If automatic updates are enabled, the test uses a short timeout to finish before an update check. Use `-Files 1000` if the list takes too long to load.
+
+`tests/installer.ps1` and `tests/package.sh` test the finished packages in `dist`. They replace the installed KRAM, so they only run on GitHub Actions. Start them for any branch with the workflow in `.github/workflows/test-packages.yml`.
 
 ## Published Windows 1.3.0 performance
 
