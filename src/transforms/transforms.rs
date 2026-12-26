@@ -167,7 +167,9 @@ pub(crate) unsafe fn tx_forward(
         DTYPE_PE_ELF => tx_pe_x64_forward(data, len, out),
         _ => false,
     };
-    if ok {
+    // Readers refuse a file whose parts unpack to more than this. Keep such
+    // an archive as it is. The total includes everything nested inside it.
+    if ok && (depth != 0 || (*out).stream_bytes() <= MAX_BLOCK) {
         if !keep_input {
             buf_free(input);
         }
