@@ -1,4 +1,6 @@
 use crate::*;
+#[cfg(windows)]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 const KRAM_PATH_CAP: i32 = 4096;
 
@@ -1009,14 +1011,21 @@ unsafe fn is_unfinished(path: *mut i8) -> bool {
 // Set when the drive cannot guard files, so that the rest of the job goes
 // without right away. Every question costs time.
 #[cfg(windows)]
-static NO_GUARD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static NO_GUARD: AtomicBool = AtomicBool::new(false);
+// The same for the shortcut that write_verified_file takes.
+#[cfg(windows)]
+static NO_SHORTCUT: AtomicBool = AtomicBool::new(false);
 
 // Comes before the first output of every job, because the last job may have
-// gone to another drive. File servers never guard a file, so do not ask them.
+// gone to another drive. File servers can do neither, so do not ask them.
 #[cfg_attr(target_os = "linux", allow(unused_variables))]
 pub(crate) unsafe fn kram_output_begin(path: *mut i8) {
     #[cfg(windows)]
-    NO_GUARD.store(on_network_drive(path), Relaxed);
+    {
+        let remote = on_network_drive(path);
+        NO_GUARD.store(remote, Relaxed);
+        NO_SHORTCUT.store(remote, Relaxed);
+    }
 }
 
 // Change whether closing this handle, opened with DELETE_ON_CLOSE, deletes the file.
@@ -1157,7 +1166,7 @@ pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const WRITE_DELETE: u32 = 0x4001_0000;
     const CREATE_NEW: u32 = 1;
-    if bytes.len() > 2 << 20 {
+    if bytes.len() > 2 << 20 || NO_SHORTCUT.load(Relaxed) {
         return kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len());
     }
     let mut wide = [0; KRAM_PATH_CAP as usize];
@@ -1205,6 +1214,8 @@ pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
                     && attr.nFileSizeLow as usize == bytes.len();
             }
         }
+        // This drive did not keep the file. Do not write the next ones twice.
+        NO_SHORTCUT.store(true, Relaxed);
     }
     kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
 }
@@ -1300,9 +1311,17 @@ unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool 
             } else if spool {
                 _wfopen(wide.as_mut_ptr(), wide!("w+bxD"))
             } else {
-                _wfopen(wide.as_mut_ptr(), wide!("w+bx"))
+                // Not for reading as well. Windows would then collect what is
+                // written to a share, send it later, and tell nobody if the
+                // share was full.
+                _wfopen(wide.as_mut_ptr(), wide!("wbx"))
             };
             if !(*out).fp.is_null() {
+                if !spool {
+                    // Without that collecting, every write is a round trip.
+                    let room = if guarded { 256 << 10 } else { 1 << 20 };
+                    setvbuf((*out).fp, ptr::null_mut(), 0, room);
+                }
                 return true;
             }
             if *_errno() != 17 {
@@ -1350,6 +1369,7 @@ pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bo
         if fd >= 0 {
             (*out).fp = fdopen(fd, cstr!("w+b"));
             if !(*out).fp.is_null() {
+                setvbuf((*out).fp, ptr::null_mut(), 0, 256 << 10);
                 return true;
             }
             close(fd);
@@ -1905,12 +1925,19 @@ fn one_blocked_file_leaves_the_others_guarded() {
             let mut out: KramOutput = core::mem::zeroed();
             assert!(kram_output_open(&mut out, path.as_ptr().cast_mut()));
             assert_eq!(!out.guard.is_null(), guarded, "{name}");
-            assert!(kram_output_finish(&mut out, 0, 0));
+            // Without one it may be on a share. Windows only tells at once that
+            // a share is full if the file cannot be read as well.
+            let mut byte = 1u8;
+            let data = (&raw mut byte).cast();
+            assert_eq!(fwrite(data, 1, 1, out.fp), 1);
+            assert_eq!(_fseeki64(out.fp, 0, 0), 0);
+            assert!(guarded || fread(data, 1, 1, out.fp) == 0);
+            kram_output_abort(&mut out);
         }
     }
-    assert_eq!(std::fs::read_dir(dir.join("blocked")).unwrap().count(), 1);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Nothing else is left in either folder.
+    std::fs::remove_dir(dir.join("blocked")).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 #[cfg(all(test, windows))]

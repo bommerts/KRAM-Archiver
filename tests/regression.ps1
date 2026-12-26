@@ -234,6 +234,11 @@ try {
                     throw "Expected $bad to be refused. $message"
                 }
             }
+            # Files that go to a share are written in a different way too.
+            Invoke-KramTest @('pack', $mixed, "$share/back/mixed-balanced.$ext")
+            Assert-SameFile "$root/mixed-balanced.$ext" "$root/back/mixed-balanced.$ext"
+            Invoke-KramTest @('unpack', "$root/mixed-balanced.$ext", "$share/back/$ext")
+            foreach ($name in $paths) { Assert-SameFile "$mixed/$name" "$root/back/$ext/$name" }
         }
     }
 

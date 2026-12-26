@@ -1353,7 +1353,6 @@ pub(crate) unsafe fn arj_arc_pack_list(
     if !kram_output_open(&raw mut out_file, output_path) {
         return false;
     }
-    setvbuf(out_file.fp, ptr::null_mut::<i8>(), 0, 262144usize);
     let costs: *mut u64 =
         malloc((fl.count as u64 * size_of::<u64>() as u64) as usize).cast::<u64>();
     if costs.is_null() {
