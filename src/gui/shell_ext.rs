@@ -264,6 +264,7 @@ unsafe fn launch_kramgui(flag: *mut u16, extra_arg: *mut u16, arr: *mut IShellIt
     if !extra_arg.is_null() && *extra_arg != 0 {
         pos += swprintf!(cmd.wrapping_add(pos), cap - pos, wide!(" %s"), extra_arg) as usize;
     }
+    let args_end: usize = pos;
     let max_items: u32 = if !flag.is_null()
         && (wcscmp(flag, wide!("--pack-dialog")) == 0 || wcscmp(flag, wide!("--quick-pack")) == 0)
     {
@@ -272,6 +273,7 @@ unsafe fn launch_kramgui(flag: *mut u16, extra_arg: *mut u16, arr: *mut IShellIt
         1u32
     };
     let mut added: u32 = 0;
+    let mut names: PathList = PathList::new();
     for i in 0u32..max_items {
         let mut it: *mut IShellItem = ptr::null_mut::<IShellItem>();
         if ((*(*arr).lpVtbl).GetItemAt).unwrap()(arr, i, &raw mut it) >= 0 && !it.is_null() {
@@ -292,18 +294,22 @@ unsafe fn launch_kramgui(flag: *mut u16, extra_arg: *mut u16, arr: *mut IShellIt
                     pos +=
                         swprintf!(cmd.wrapping_add(pos), cap - pos, wide!(" \"%s\""), p) as usize;
                 }
+                names.add(p);
                 CoTaskMemFree(p.cast::<c_void>());
             }
             ((*(*it).lpVtbl).Release).unwrap()(it);
         }
     }
     if added != max_items {
-        MessageBoxW(
-            ptr::null_mut::<HWND__>(),
-            wide!("Windows could not pass all paths. Drop the selection directly into KRAM."),
-            wide!("KRAM"),
-            16u32,
-        );
+        // Too long for a command line. Pass all of them in shared memory.
+        if names.count != max_items || !names.start(exe.as_mut_ptr(), cmd, cap, args_end) {
+            MessageBoxW(
+                ptr::null_mut::<HWND__>(),
+                wide!("Windows could not pass all paths. Drop the selection directly into KRAM."),
+                wide!("KRAM"),
+                16u32,
+            );
+        }
         free(cmd.cast::<c_void>());
         return;
     }
@@ -1675,6 +1681,20 @@ unsafe extern "C" fn DDMenu_InvokeCommand(
     } else {
         (*self_).arc_count
     };
+    let mut names: PathList = PathList::new();
+    for i in 0u32..count {
+        names.add(*(*self_).archives.wrapping_add(i as usize));
+    }
+    // Each path takes a space and two quotes on a command line. If that is too
+    // long, pass all of them in shared memory. KRAM leaves out folders then, so
+    // Explorer never waits for the disk here.
+    if pos + names.len + 2 * count as usize + 1 >= cap
+        && names.count == count
+        && names.start(exe.as_mut_ptr(), cmdline, cap, pos)
+    {
+        free(cmdline.cast::<c_void>());
+        return 0;
+    }
     let mut added: u32 = 0;
     'cycle3: for i in 0u32..count {
         let path: *mut u16 = *(*self_).archives.wrapping_add(i as usize);

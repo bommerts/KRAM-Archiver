@@ -6684,6 +6684,20 @@ pub(crate) unsafe fn run_desktop(
             CoUninitialize();
             return if ok { 0 } else { 1 };
         }
+        // A long selection comes in shared memory instead of on the command line.
+        let Some((argc, all_args)) = take_path_list(argc, wargv) else {
+            gui_msgbox(
+                ptr::null_mut::<HWND__>(),
+                wide!("Could not read every selected path. Nothing was changed."),
+                wide!("KRAM"),
+                16u32,
+            );
+            gui_theme_shutdown();
+            CoUninitialize();
+            return 1;
+        };
+        let long_list: bool = all_args != wargv;
+        let wargv: *mut *mut u16 = all_args;
         let quick: bool = _stricmp(cmd.as_mut_ptr(), cstr!("--quick-pack")) == 0;
         if quick && argc >= 4
             || !quick && _stricmp(cmd.as_mut_ptr(), cstr!("--pack-dialog")) == 0 && argc >= 3
@@ -6767,6 +6781,15 @@ pub(crate) unsafe fn run_desktop(
                         arc.as_mut_ptr(),
                         size_of::<[i8; 4096]>() as i32,
                     );
+                    // Leave out folders with a name like an archive, as Explorer
+                    // does itself for a short selection.
+                    if long_list {
+                        let attr: u32 = GetFileAttributesW(*wargv.wrapping_offset(i as isize));
+                        if attr != u32::MAX && attr & 16u32 != 0u32 {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     ok = arc[0] != 0
                         && action_extract_archive_to(
                             ptr::null_mut::<HWND__>(),

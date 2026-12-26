@@ -24,3 +24,6 @@ use gui_dialogs::*;
 #[path = "gui/gui_main.rs"]
 mod gui_main;
 use gui_main::*;
+#[path = "gui/path_list.rs"]
+mod path_list;
+use path_list::*;
