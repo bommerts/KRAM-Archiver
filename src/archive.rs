@@ -2797,7 +2797,9 @@ unsafe fn valid_layout(r: *mut Reader, payload_size: u64) -> bool {
                 scratch + size
             };
         }
-        (*r).largest_transform = (*r).largest_transform.max(scratch);
+        // Count even an empty transform. Zero must mean that all entries are
+        // raw, since the block reader then uses the only stream of each.
+        (*r).largest_transform = (*r).largest_transform.max(scratch).max(1);
     }
     remaining == 0
 }
@@ -5892,6 +5894,38 @@ mod tests {
                 .unwrap();
                 assert_eq!(frame.len, if overlap { 0 } else { n });
                 buf_free(&mut frame);
+            }
+        }
+    }
+
+    #[test]
+    fn transforms_without_data_are_refused() {
+        for kind in TX_RAW + 1..TX_DELTA_REF {
+            let entry = |name| KramFileEntry {
+                path: alloc::ffi::CString::new(name).unwrap(),
+                root: KramTxNode {
+                    kind,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut r = Reader::default();
+            r.man.files = alloc::vec![entry("a"), entry("b")];
+            // This block cannot be decoded, so files are read one by one.
+            r.man.buckets.push(KramBucketRec {
+                codec: CODEC_ZSTD,
+                raw_size: 1,
+                compressed_size: 1,
+                ..Default::default()
+            });
+            let mut count = 0;
+            unsafe {
+                r.fp = kram_open_read(cstr!("Cargo.toml"));
+                r.cache = calloc(1, size_of::<KramBuf>()).cast();
+                assert!(!r.fp.is_null() && !r.cache.is_null());
+                assert!(valid_layout(&raw mut r, 1));
+                assert!(!unpack_entries(&raw mut r, ptr::null_mut(), &mut count));
+                reader_close(&raw mut r);
             }
         }
     }
