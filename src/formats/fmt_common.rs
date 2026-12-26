@@ -44,6 +44,25 @@ pub(crate) unsafe fn kram_input_close(input: *mut KramInput) {
     free(old.cache.cast());
 }
 
+// A failed read always ends on the stream, which keeps its error flag. Report
+// it as such, because a lost share or a bad disk is not a damaged archive.
+pub(crate) unsafe fn kram_input_report(
+    input: *const KramInput,
+    format: *mut i8,
+    path: *mut i8,
+) -> bool {
+    let failed = ferror((*input).fp) != 0;
+    if failed {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: cannot read %s archive: %s\n"),
+            format,
+            path
+        );
+    }
+    failed
+}
+
 // During worker batches the header window is immutable. Each reader has
 // an independent file offset, with the locked stream as a fallback for
 // handles that cannot be reopened for overlapped reads.
@@ -1328,10 +1347,11 @@ pub(crate) unsafe fn kram_arc_unpack(
         ARC_FMT_ZIP => zip_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_RAR => rar_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_ARJ => arj_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
+        // Every readable file gets a format, if only from its extension.
         _ => {
             fprintf!(
                 error_stream(),
-                cstr!("Error: unrecognized archive format: %s\n"),
+                cstr!("Error: cannot read archive: %s\n"),
                 archive_path
             );
             false
@@ -1349,7 +1369,7 @@ pub(crate) unsafe fn kram_arc_info(archive_path: *mut i8) -> bool {
         _ => {
             fprintf!(
                 error_stream(),
-                cstr!("Error: unrecognized archive format: %s\n"),
+                cstr!("Error: cannot read archive: %s\n"),
                 archive_path
             );
             false

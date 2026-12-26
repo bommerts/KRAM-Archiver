@@ -1,5 +1,6 @@
 use crate::*;
 use alloc::{boxed::Box, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 const KRAM_MAX_FILES: u32 = 500000;
 
 // The solid path handles at most 4096 files. A batch can contain up to
@@ -28,7 +29,8 @@ struct NameIndex {
     index: usize,
 }
 
-struct ReadCtx {
+struct ReadCtx<'a> {
+    lost: &'a LostInput,
     files: *const KramInFile,
     work: *mut PackFileWork,
     multi_file: bool,
@@ -66,6 +68,7 @@ pub(crate) struct BlockSlot {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct BlockBatch {
+    lost: *const LostInput,
     pub(crate) slots: [BlockSlot; 170],
     pub(crate) full: usize,
     pub(crate) capacity: usize,
@@ -92,6 +95,7 @@ pub(crate) struct FolderFile {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct FolderRead {
+    lost: *const LostInput,
     large_index: usize,
     large_workers: i32,
     pub(crate) files: *mut FolderFile,
@@ -132,6 +136,9 @@ pub(crate) struct Reader {
     pub(crate) first: usize,
     pub(crate) decode_workers: i32,
     pub(crate) neural_decode_failed: bool,
+    // Set when the archive could not be read, for example after its share was
+    // lost. That is not the same as a damaged archive.
+    pub(crate) unreadable: AtomicBool,
     pub(crate) pinned: bool,
     pub(crate) check: *mut PackCheck,
     pub(crate) stamp: FileStamp,
@@ -251,14 +258,27 @@ unsafe fn find_delta_bases(files: &[KramInFile], work: &mut [PackFileWork]) {
     }
 }
 
+unsafe fn report_unreadable(file: &KramInFile) {
+    fprintf!(
+        error_stream(),
+        cstr!("Error reading file: %s\n"),
+        file.full_path
+    );
+}
+
 unsafe extern "C" fn par_read_hash(index: usize, arg: *mut c_void) {
     let ctx = &*arg.cast::<ReadCtx>();
+    if ctx.lost.file().is_some() {
+        return;
+    }
     let i = usize::from(*ctx.jobs.add(index));
     let file = &*ctx.files.add(i);
     let w = &mut *ctx.work.add(i);
     w.ok = read_input(file, &mut w.raw);
     if w.ok {
         kram_blake3(w.raw.data, w.raw.len, w.hash.as_mut_ptr());
+    } else {
+        ctx.lost.check(file);
     }
     kram_prog_span_add(ctx.span, file.size + 4096);
 }
@@ -582,7 +602,22 @@ unsafe fn read_block_at(batch: *mut DecodeBatch, at: u64, dst: *mut u8, len: usi
     let handle = (*batch).handle;
     #[cfg(target_os = "linux")]
     let handle = fileno((*(*batch).reader).fp);
-    read_at(handle, at, dst, len)
+    read_archive_at((*batch).reader, handle, at, dst, len)
+}
+
+// The stream keeps its own error flag, but workers read past it.
+unsafe fn read_archive_at(
+    r: *const Reader,
+    handle: ReadHandle,
+    at: u64,
+    dst: *mut u8,
+    len: usize,
+) -> bool {
+    let ok = read_at(handle, at, dst, len);
+    if !ok {
+        (*r).unreadable.store(true, Relaxed);
+    }
+    ok
 }
 
 // The BLAKE3 library hashes each aligned part in the reading thread.
@@ -1094,6 +1129,7 @@ unsafe fn pack_stream_blocks(
     spool: *mut _iobuf,
     offset: *mut u64,
 ) -> bool {
+    let lost = &*(*batch).lost;
     let mut block: *mut KramBuf = &raw mut (*batch).slots[0].raw;
     let block_size: usize = (if (*batch).level != 0 {
         8u32 * 1024u32 * 1024u32
@@ -1120,6 +1156,7 @@ unsafe fn pack_stream_blocks(
         (*f).root.streams = Box::new([stream]);
         let fp: *mut _iobuf = kram_open_read((*item).full_path);
         if fp.is_null() {
+            lost.check(item);
             return false;
         }
         let mut hash: blake3_hasher = unsafe { core::mem::zeroed() };
@@ -1143,6 +1180,7 @@ unsafe fn pack_stream_blocks(
                     &mut tree,
                 )
             {
+                lost.check(item);
                 fclose(fp);
                 return false;
             }
@@ -1154,6 +1192,7 @@ unsafe fn pack_stream_blocks(
                 n = left as usize;
             }
             if !preloaded && fread((*block).data.add((*block).len).cast(), 1, n, fp) != n {
+                lost.check(item);
                 fclose(fp);
                 return false;
             }
@@ -1193,10 +1232,12 @@ unsafe fn pack_stream_blocks(
         let complete = (!preloaded || _fseeki64(fp, (*item).size as i64, 0) == 0)
             && fgetc(fp) == -1
             && ferror(fp) == 0;
-        fclose(fp);
         if !complete {
+            lost.check(item);
+            fclose(fp);
             return false;
         }
+        fclose(fp);
         if preloaded {
             (*f).blake3 = tree.digest;
         } else {
@@ -1228,10 +1269,15 @@ unsafe extern "C" fn compare_folder_files(a: *mut c_void, b: *mut c_void) -> i32
 
 unsafe extern "C" fn read_folder_file(index: usize, ctx: *mut c_void) {
     let read: *mut FolderRead = ctx.cast::<FolderRead>();
+    let lost = &*(*read).lost;
+    if lost.file().is_some() {
+        return;
+    }
     let job: *mut FolderFile = (*read).files.add(index);
     let item: *mut KramInFile = (*job).item;
     let fp: *mut _iobuf = kram_open_read((*item).full_path);
     if fp.is_null() {
+        lost.check(item);
         return;
     }
     let n: usize = (*item).size as usize;
@@ -1246,10 +1292,12 @@ unsafe extern "C" fn read_folder_file(index: usize, ctx: *mut c_void) {
         fread((*job).data.cast(), 1, n, fp) == n
     };
     let complete = read_ok && fgetc(fp) == -1 && ferror(fp) == 0;
-    fclose(fp);
     if !complete {
+        lost.check(item);
+        fclose(fp);
         return;
     }
+    fclose(fp);
     if let Some(sum) = digest {
         (*(*job).entry).blake3 = sum;
     } else {
@@ -1630,6 +1678,7 @@ unsafe fn pack_folder_batches(
             .unwrap_or(0);
         let available = (*batch).workers - readers.min(count as i32) + 1;
         let mut jobs = FolderRead {
+            lost: (*batch).lost,
             files: files.add(first),
             progress: &raw mut (*batch).progress,
             large_index,
@@ -1679,7 +1728,9 @@ unsafe fn stream_pack(
         );
         return false;
     }
+    let lost = LostInput::default();
     let mut batch: BlockBatch = unsafe { core::mem::zeroed() };
+    batch.lost = &raw const lost;
     let budget: u32 = kram_work_mib(1024u32);
     let mut room: usize = (budget / (3u32 * 2u32)) as usize * (2u32 * 1024u32 * 1024u32) as usize;
     // Keep a whole job together when it avoids a spool. Otherwise two
@@ -1820,6 +1871,7 @@ unsafe fn stream_pack(
             if direct && mode == MODE_BALANCED {
                 source = pack_direct_file(&*(*list).items, &mut man, &raw mut batch, &mut offset);
             }
+            // Opening the file again also gets past a brief network drop.
             if source.is_null()
                 && !pack_stream_blocks(
                     (*list).items,
@@ -1913,6 +1965,9 @@ unsafe fn stream_pack(
                 }
             }
         }
+    }
+    if let Some(file) = lost.file() {
+        report_unreadable(file);
     }
     if !source.is_null() {
         fclose(source);
@@ -2267,7 +2322,9 @@ pub(crate) unsafe fn kram_pack_list(
         heavy_first(&mut reads, prep_workers as usize, |&id| {
             files[usize::from(id)].size as usize
         });
+        let lost = LostInput::default();
         let mut ctx = ReadCtx {
+            lost: &lost,
             files: files.as_ptr(),
             work: work.as_mut_ptr(),
             multi_file: file_count > 1,
@@ -2282,11 +2339,8 @@ pub(crate) unsafe fn kram_pack_list(
         );
         drop(reads);
         if let Some(i) = (first..end).find(|&i| !work[i].ok) {
-            fprintf!(
-                error_stream(),
-                cstr!("Error reading file: %s\n"),
-                files[i].full_path
-            );
+            // Skipped files are not ready either. Name the one that failed.
+            report_unreadable(lost.file().unwrap_or(&files[i]));
             return false;
         }
         let mut jobs = transform_jobs(&files, &mut work, first, end, &mut prep);
@@ -2664,6 +2718,7 @@ pub(crate) unsafe fn kram_pack_list(
 
 unsafe fn reader_close(r: *mut Reader) {
     if !(*r).fp.is_null() {
+        *(*r).unreadable.get_mut() |= ferror((*r).fp) != 0;
         fclose((*r).fp);
     }
     if !(*r).cache.is_null() {
@@ -2806,6 +2861,7 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
     r.write(Reader::default());
     (*r).fp = fp;
     if (*r).fp.is_null() {
+        *(*r).unreadable.get_mut() = true;
         return false;
     }
     let mut hdr: [u8; 11] = [0; 11];
@@ -2882,12 +2938,26 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
         return true;
     }
     buf_free(&raw mut decoded);
+    *(*r).unreadable.get_mut() = size < 0;
     reader_close(r);
     false
 }
 
 unsafe fn reader_open(r: *mut Reader, path: *mut i8) -> bool {
     reader_open_file(r, kram_open_read(path))
+}
+
+// Like kram_input_report. Call it once the reader is closed.
+unsafe fn reader_report(r: &Reader, path: *mut i8) -> bool {
+    let failed = r.unreadable.load(Relaxed);
+    if failed {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: cannot read KRAM archive: %s\n"),
+            path
+        );
+    }
+    failed
 }
 
 // Zstd can decode with its source at the end of the destination buffer.
@@ -4897,6 +4967,7 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
         return Some(false);
     }
     struct Job<'a> {
+        reader: *const Reader,
         blocks: &'a [KramBucketRec],
         handle: ReadHandle,
         out: &'a OrderedWriter,
@@ -4932,7 +5003,8 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
                 for (j, part) in parts[..size.div_ceil(PIECE)].iter_mut().enumerate() {
                     let offset = j * PIECE;
                     let len = PIECE.min(size - offset);
-                    if !read_at(job.handle, at + offset as u64, scratch.as_mut_ptr(), len) {
+                    let at = at + offset as u64;
+                    if !read_archive_at(job.reader, job.handle, at, scratch.as_mut_ptr(), len) {
                         return false;
                     }
                     let bytes = core::slice::from_raw_parts(scratch.as_ptr(), len);
@@ -4955,7 +5027,7 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
                     cap,
                     len: 0,
                 };
-                if !read_at(job.handle, at, frame.data.add(cap - n), n)
+                if !read_archive_at(job.reader, job.handle, at, frame.data.add(cap - n), n)
                     || !decode_frame(&mut frame, b)
                 {
                     return false;
@@ -4974,6 +5046,7 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
     blake3_hasher_init(&mut hash);
     let started = OrderedWriter::run(output.fp, |out| {
         let mut job = Job {
+            reader: r,
             blocks,
             handle,
             out,
@@ -5250,11 +5323,13 @@ pub(crate) unsafe fn kram_unpack_file(
 ) -> bool {
     let mut r = Reader::default();
     if !reader_open_file(&raw mut r, fp) {
-        fprintf!(
-            error_stream(),
-            cstr!("Invalid or unsupported KRAM archive: %s\n"),
-            archive_path
-        );
+        if !reader_report(&r, archive_path) {
+            fprintf!(
+                error_stream(),
+                cstr!("Invalid or unsupported KRAM archive: %s\n"),
+                archive_path
+            );
+        }
         return false;
     }
     let mut count: usize = 0;
@@ -5282,17 +5357,22 @@ pub(crate) unsafe fn kram_unpack_file(
         );
     }
     reader_close(&raw mut r);
+    if !ok {
+        reader_report(&r, archive_path);
+    }
     ok
 }
 
 pub(crate) unsafe fn kram_info(archive_path: *mut i8) -> bool {
     let mut r = Reader::default();
     if !reader_open(&raw mut r, archive_path) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error: invalid KRAM archive: %s\n"),
-            archive_path
-        );
+        if !reader_report(&r, archive_path) {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: invalid KRAM archive: %s\n"),
+                archive_path
+            );
+        }
         return false;
     }
     let man = &r.man;
