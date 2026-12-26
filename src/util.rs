@@ -780,6 +780,116 @@ unsafe fn temporary_name(path: *mut i8, temp: &mut [i8; 4096]) -> bool {
     n > 0 && (n as usize) < temp.len()
 }
 
+// Set when a drive could not guard a file, so that the rest of the archive goes
+// without right away. Every question costs time on a slow share.
+#[cfg(windows)]
+pub(crate) static NO_GUARD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+// Change whether closing this handle, opened with DELETE_ON_CLOSE, deletes the file.
+#[cfg(windows)]
+unsafe fn delete_on_close(file: *mut c_void, delete: bool) -> bool {
+    const FILE_DISPOSITION_INFO_EX: i32 = 21;
+    const FILE_DISPOSITION_ON_CLOSE: u32 = 8;
+    let mut flags = FILE_DISPOSITION_ON_CLOSE | u32::from(delete);
+    SetFileInformationByHandle(
+        file,
+        FILE_DISPOSITION_INFO_EX,
+        (&raw mut flags).cast(),
+        size_of::<u32>() as u32,
+    ) != 0
+}
+
+// Can a file that was opened with DELETE_ON_CLOSE still be kept? NTFS on this
+// PC can do that since Windows 10 version 1607, the first one that sets this
+// flag. File servers do not set it. Other filesystems are not worth the risk.
+// In case a drive only claims to be NTFS, see if it accepts the call that is
+// needed at the end. Asking for the deletion again changes nothing.
+#[cfg(windows)]
+unsafe fn can_keep(file: *mut c_void) -> bool {
+    const SUPPORTS_POSIX_UNLINK_RENAME: u32 = 0x400;
+    let mut flags = 0;
+    let mut name = [0u16; 8];
+    GetVolumeInformationByHandleW(
+        file,
+        ptr::null_mut(),
+        0,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        &mut flags,
+        name.as_mut_ptr(),
+        name.len() as u32,
+    ) != 0
+        && flags & SUPPORTS_POSIX_UNLINK_RENAME != 0
+        && wcscmp(name.as_mut_ptr(), wide!("NTFS")) == 0
+        && delete_on_close(file, true)
+}
+
+// Like _wfopen with "w+bx", but the file is created by a handle of its own, the
+// guard. Windows deletes the file when that one closes, however the program
+// ends. It comes first, so that a kill never finds the file without it.
+#[cfg(windows)]
+unsafe fn create_guarded(path: *mut u16, guard: &mut *mut c_void) -> *mut _iobuf {
+    const DELETE: u32 = 0x0001_0000;
+    const READ_WRITE: u32 = 0xc000_0000;
+    const SHARE_ALL: u32 = 7;
+    const CREATE_NEW: u32 = 1;
+    const OPEN_EXISTING: u32 = 3;
+    const ATTRIBUTE_NORMAL: u32 = 128;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    const ERROR_FILE_EXISTS: u32 = 80;
+    const EEXIST: i32 = 17;
+    const BINARY_READ_WRITE: i32 = 0x8002;
+    let open = |access, mode, flags| {
+        let file = CreateFileW(
+            path,
+            access,
+            SHARE_ALL,
+            ptr::null_mut(),
+            mode,
+            flags,
+            ptr::null_mut(),
+        );
+        if file == -1isize as *mut c_void {
+            ptr::null_mut()
+        } else {
+            file
+        }
+    };
+    let first = open(DELETE, CREATE_NEW, DELETE_ON_CLOSE);
+    if first.is_null() {
+        *_errno() = if GetLastError() == ERROR_FILE_EXISTS {
+            EEXIST
+        } else {
+            0
+        };
+        return ptr::null_mut();
+    }
+    if can_keep(first) {
+        let file = open(READ_WRITE, OPEN_EXISTING, ATTRIBUTE_NORMAL);
+        let fd = if file.is_null() {
+            -1
+        } else {
+            _open_osfhandle(file as isize, BINARY_READ_WRITE)
+        };
+        if fd >= 0 {
+            let fp = _fdopen(fd, cstr!("w+b"));
+            if !fp.is_null() {
+                *guard = first;
+                return fp;
+            }
+            _close(fd);
+        } else if !file.is_null() {
+            CloseHandle(file);
+        }
+    }
+    CloseHandle(first);
+    // It is gone by now, unless the drive ignores DELETE_ON_CLOSE.
+    DeleteFileW(path);
+    *_errno() = 0;
+    ptr::null_mut()
+}
+
 // Small entries can be checked in memory before opening a destination.
 // Oversized entries still use the streaming writer.
 pub(crate) const BUFFERED_ENTRY_LIMIT: u64 = 64 << 10;
@@ -853,12 +963,51 @@ pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
 
 #[cfg(windows)]
 pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bool {
+    output_open(out, path, false)
+}
+
+// For a file that is written piece by piece. That can take long enough for the
+// program to be killed on the way, which must not leave a partial file behind.
+// Several such files growing side by side would each end up in many pieces on
+// the drive, so reserve the space for `size` bytes. A failure does no harm.
+#[cfg(windows)]
+pub(crate) unsafe fn kram_output_open_guarded(
+    out: *mut KramOutput,
+    path: *mut i8,
+    mut size: u64,
+) -> bool {
+    const FILE_ALLOCATION_INFO: i32 = 5;
+    let opened = output_open(out, path, true);
+    if opened && !(*out).guard.is_null() {
+        SetFileInformationByHandle(
+            _get_osfhandle(_fileno((*out).fp)) as *mut c_void,
+            FILE_ALLOCATION_INFO,
+            (&raw mut size).cast(),
+            size_of::<u64>() as u32,
+        );
+    }
+    opened
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_output_open_guarded(
+    out: *mut KramOutput,
+    path: *mut i8,
+    _size: u64,
+) -> bool {
+    kram_output_open(out, path)
+}
+
+#[cfg(windows)]
+unsafe fn output_open(out: *mut KramOutput, path: *mut i8, guard: bool) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
     let mut wide = [0; KRAM_PATH_CAP as usize];
     if !prepare_path(path, &mut wide) {
         return false;
     }
     (*out).path = path;
+    let mut guarded = guard && !NO_GUARD.load(Relaxed);
     'exists: {
         if GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX {
             break 'exists;
@@ -873,12 +1022,23 @@ pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bo
             {
                 return false;
             }
-            (*out).fp = _wfopen(wide.as_mut_ptr(), wide!("w+bx"));
+            (*out).fp = if guarded {
+                create_guarded(wide.as_mut_ptr(), &mut (*out).guard)
+            } else {
+                _wfopen(wide.as_mut_ptr(), wide!("w+bx"))
+            };
             if !(*out).fp.is_null() {
+                if guard && !guarded {
+                    NO_GUARD.store(true, Relaxed);
+                }
                 return true;
             }
             if *_errno() != 17 {
-                break 'cycle1;
+                if !guarded {
+                    break 'cycle1;
+                }
+                // Not on this drive. Go on without a guard, under a new name.
+                guarded = false;
             }
         }
         return false;
@@ -938,6 +1098,9 @@ pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
     if !(*out).fp.is_null() {
         fclose((*out).fp);
     }
+    if !(*out).guard.is_null() {
+        CloseHandle((*out).guard);
+    }
     let mut wide: [u16; 4096] = [0; 4096];
     if kram_wpath(
         &raw mut (*out).temp as *mut i8,
@@ -958,12 +1121,56 @@ pub(crate) unsafe fn kram_output_abort(out: *mut KramOutput) {
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
 }
 
+// The caller has verified the content. Rename the file while the guard can
+// still delete it, then let go of it. A kill at any point leaves either
+// nothing or the complete file. A name that is taken by now stays untouched.
+#[cfg(windows)]
+unsafe fn finish_guarded(out: *mut KramOutput, checked: bool) -> bool {
+    const FILE_RENAME_INFO: i32 = 3;
+    #[repr(C)]
+    struct RenameInfo {
+        replace: u32,
+        root: *mut c_void,
+        bytes: u32,
+        name: [u16; KRAM_PATH_CAP as usize],
+    }
+    let guard = (*out).guard;
+    let mut info: RenameInfo = core::mem::zeroed();
+    let mut ok = checked
+        && ferror((*out).fp) == 0
+        && fflush((*out).fp) == 0
+        && kram_wpath((*out).path, info.name.as_mut_ptr(), info.name.len());
+    if ok {
+        info.bytes = 2 * wcslen(info.name.as_mut_ptr()) as u32;
+        ok = SetFileInformationByHandle(
+            guard,
+            FILE_RENAME_INFO,
+            (&raw mut info).cast(),
+            size_of::<RenameInfo>() as u32,
+        ) != 0
+            && delete_on_close(guard, false);
+    }
+    if !ok {
+        kram_output_abort(out);
+        return false;
+    }
+    CloseHandle(guard);
+    ok = fclose((*out).fp) == 0;
+    memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
+    // Report success only if the file is really still there.
+    ok && GetFileAttributesW(info.name.as_mut_ptr()) != u32::MAX
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_output_finish_checked(
     out: *mut KramOutput,
     check: Option<unsafe extern "C" fn(*mut i8, *mut c_void) -> bool>,
     ctx: *mut c_void,
 ) -> bool {
+    if !(*out).guard.is_null() {
+        // Nobody can open a guarded file by name for a second check.
+        return finish_guarded(out, check.is_none());
+    }
     let mut ok: bool = ferror((*out).fp) == 0;
     if fclose((*out).fp) != 0 {
         ok = false;
@@ -1049,7 +1256,13 @@ pub(crate) unsafe fn kram_output_finish(
 
 pub(crate) unsafe fn kram_write_file(path: *mut i8, data: *mut u8, len: usize) -> bool {
     let mut out: KramOutput = unsafe { core::mem::zeroed() };
-    if !kram_output_open(&raw mut out, path) {
+    // On Windows, smaller files only get here if a guard cannot work.
+    let opened = if len > 2 << 20 {
+        kram_output_open_guarded(&raw mut out, path, len as u64)
+    } else {
+        kram_output_open(&raw mut out, path)
+    };
+    if !opened {
         return false;
     }
     if len != 0 && fwrite(data.cast::<c_void>(), 1usize, len, out.fp) != len {
@@ -1272,6 +1485,48 @@ pub(crate) unsafe fn read_at(fd: ReadHandle, mut at: u64, mut data: *mut u8, mut
         n -= got as usize;
     }
     true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn guarded_output_vanishes_unless_finished() {
+    use std::ffi::CString;
+    let dir = std::env::temp_dir().join(std::format!("kram-output-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("file.bin");
+    let name = CString::new(path.to_str().unwrap()).unwrap();
+    let count = || std::fs::read_dir(&dir).unwrap().count();
+    let start = || unsafe {
+        let mut out: KramOutput = core::mem::zeroed();
+        let path_arg = name.as_ptr().cast_mut();
+        assert!(kram_output_open_guarded(&mut out, path_arg, 1 << 20));
+        assert!(!out.guard.is_null(), "needs a local NTFS drive");
+        assert_eq!(fwrite(b"content".as_ptr().cast(), 1, 7, out.fp), 7);
+        assert!(!path.exists());
+        out
+    };
+    unsafe {
+        // All Windows does for a killed program is to close its handles.
+        let out = start();
+        assert_eq!(fclose(out.fp), 0);
+        assert_eq!(count(), 1);
+        assert_ne!(CloseHandle(out.guard), 0);
+        assert_eq!(count(), 0);
+        kram_output_abort(&mut start());
+        assert_eq!(count(), 0);
+        // A name that was taken in the meantime keeps its file.
+        let mut out = start();
+        std::fs::write(&path, "other").unwrap();
+        assert!(!kram_output_finish(&mut out, 0, 0));
+        assert_eq!(std::fs::read(&path).unwrap(), b"other");
+        assert_eq!(count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert!(kram_output_finish(&mut start(), 0, 0));
+        assert_eq!(std::fs::read(&path).unwrap(), b"content");
+        assert_eq!(count(), 1);
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 #[cfg(all(test, windows))]

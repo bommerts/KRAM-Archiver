@@ -2519,6 +2519,16 @@ extern "C" {
         arg3: *mut tagSIZE,
     ) -> i32;
     pub(crate) fn GetTickCount64() -> u64;
+    pub(crate) fn GetVolumeInformationByHandleW(
+        arg0: *mut c_void,
+        arg1: *mut u16,
+        arg2: u32,
+        arg3: *mut u32,
+        arg4: *mut u32,
+        arg5: *mut u32,
+        arg6: *mut u16,
+        arg7: u32,
+    ) -> i32;
     pub(crate) fn GetWindowLongPtrW(arg0: *mut HWND__, arg1: i32) -> isize;
     pub(crate) fn GetWindowRect(arg0: *mut HWND__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn GetWindowTextLengthW(arg0: *mut HWND__) -> i32;
@@ -2852,7 +2862,9 @@ extern "C" {
         arg4: *mut _OVERLAPPED,
     ) -> i32;
     pub(crate) fn __acrt_iob_func(arg0: u32) -> *mut _iobuf;
+    pub(crate) fn _close(arg0: i32) -> i32;
     pub(crate) fn _errno() -> *mut i32;
+    pub(crate) fn _fdopen(arg0: i32, arg1: *mut i8) -> *mut _iobuf;
     pub(crate) fn _fileno(arg0: *mut _iobuf) -> i32;
     pub(crate) fn _fread_nolock(
         arg0: *mut c_void,
@@ -2866,6 +2878,7 @@ extern "C" {
     pub(crate) fn _get_osfhandle(arg0: i32) -> isize;
     pub(crate) fn _isatty(arg0: i32) -> i32;
     pub(crate) fn _lock_file(arg0: *mut _iobuf);
+    pub(crate) fn _open_osfhandle(arg0: isize, arg1: i32) -> i32;
     pub(crate) fn _strdup(arg0: *mut i8) -> *mut i8;
     pub(crate) fn _stricmp(arg0: *mut i8, arg1: *mut i8) -> i32;
     pub(crate) fn _strnicmp(arg0: *mut i8, arg1: *mut i8, arg2: usize) -> i32;
