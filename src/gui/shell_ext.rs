@@ -28,6 +28,8 @@ pub(crate) struct KramDragDrop {
     pub(crate) dest_dir: [u16; 520],
     pub(crate) archives: *mut *mut u16,
     pub(crate) arc_count: u32,
+    // How many of the first archives are known to be files.
+    pub(crate) arc_checked: u32,
     pub(crate) hbmp_app: *mut HBITMAP__,
 }
 
@@ -141,6 +143,11 @@ unsafe fn get_preferred_kram_ext() -> *mut u16 {
     wide!(".kram")
 }
 
+unsafe fn is_folder(path: *mut u16) -> bool {
+    let attr: u32 = GetFileAttributesW(path);
+    attr != u32::MAX && attr & 16u32 != 0u32
+}
+
 unsafe fn is_archive_path(path: *mut u16) -> bool {
     has_ext_ci(path, wide!(".kram"))
         || has_ext_ci(path, wide!(".krm"))
@@ -174,8 +181,14 @@ unsafe fn extract_stem_for_selection(
     if ((*(*item).lpVtbl).GetDisplayName).unwrap()(item, SIGDN_FILESYSPATH, &raw mut fpath) >= 0
         && !fpath.is_null()
     {
-        let attr: u32 = GetFileAttributesW(fpath);
-        let is_dir: bool = attr != u32::MAX && attr & 16u32 != 0u32;
+        // Ask Explorer, which knows this already. Asking the disk would hold up
+        // the menu for as long as a lost server takes to give up. Explorer also
+        // opens files such as .zip like folders, but those have a stream.
+        let kind: u32 = SFGAO_FOLDER | SFGAO_STREAM;
+        let mut attr: u32 = 0;
+        let is_dir: bool = cnt == 1u32
+            && ((*(*item).lpVtbl).GetAttributes).unwrap()(item, kind, &raw mut attr) >= 0
+            && attr & kind == SFGAO_FOLDER;
         if cnt == 1u32 {
             if !is_dir && is_archive_path(fpath) {
                 *out_single_archive = true;
@@ -950,6 +963,7 @@ unsafe fn dd_clear_archives(self_: *mut KramDragDrop) {
         (*self_).archives = ptr::null_mut::<*mut u16>();
     }
     (*self_).arc_count = 0u32;
+    (*self_).arc_checked = 0u32;
     (*self_).dest_dir[0] = 0u16;
 }
 
@@ -1367,43 +1381,38 @@ unsafe extern "C" fn DDInit_Initialize(
         0u32
     };
     if total > 0u32 {
-        let cap: u32 = total;
-        (*self_).archives = calloc(cap as usize, size_of::<*mut u16>()).cast::<*mut u16>();
+        (*self_).archives = calloc(total as usize, size_of::<*mut u16>()).cast::<*mut u16>();
         if !(*self_).archives.is_null() {
-            {
-                let mut i: u32 = 0;
-                'cycle2: while i < total && (*self_).arc_count < cap {
-                    let need: u32 = DragQueryFileW(hdrop, i, ptr::null_mut::<u16>(), 0u32);
-                    if need == 0u32 || need > 4096u32 {
-                        hr = -2147467259;
-                        break 'cycle2;
-                    }
-                    let path: *mut u16 =
-                        malloc((need + 1u32) as usize * size_of::<u16>()).cast::<u16>();
-                    if path.is_null() {
-                        hr = -2147024882;
-                        break 'cycle2;
-                    }
-                    if DragQueryFileW(hdrop, i, path, need + 1u32) != need {
-                        free(path.cast::<c_void>());
-                        hr = -2147467259;
-                        break 'cycle2;
-                    }
-                    let attr: u32 = GetFileAttributesW(path);
-                    let is_dir: bool = attr != u32::MAX && attr & 16u32 != 0u32;
-                    if !is_dir && is_archive_path(path) {
-                        *(*self_).archives.wrapping_add(
-                            ({
-                                let before = (*self_).arc_count;
-                                (*self_).arc_count += 1;
-                                before
-                            }) as usize,
-                        ) = path;
-                    } else {
-                        free(path.cast::<c_void>());
-                    }
-                    i += 1u32;
+            let all: bool = each_dropped_path(hdrop, total, |name| {
+                let path: *mut u16 = name.as_ptr().cast_mut();
+                // Look at the name first. Most files need no visit to the disk.
+                if !is_archive_path(path) {
+                    return true;
                 }
+                // A folder can be named like an archive. The menu reads the same
+                // from two archives on, so the others can wait for the click.
+                if (*self_).arc_checked < 2u32 {
+                    if is_folder(path) {
+                        return true;
+                    }
+                    (*self_).arc_checked += 1u32;
+                }
+                let copy: *mut u16 = malloc(size_of_val(name)).cast::<u16>();
+                if copy.is_null() {
+                    hr = -2147024882;
+                    return false;
+                }
+                memcpy(
+                    copy.cast::<c_void>(),
+                    path.cast::<c_void>(),
+                    size_of_val(name),
+                );
+                *(*self_).archives.wrapping_add((*self_).arc_count as usize) = copy;
+                (*self_).arc_count += 1u32;
+                true
+            });
+            if !all && hr >= 0 {
+                hr = -2147467259;
             }
         }
     }
@@ -1668,12 +1677,10 @@ unsafe extern "C" fn DDMenu_InvokeCommand(
     };
     let mut added: u32 = 0;
     'cycle3: for i in 0u32..count {
-        if !dd_append_quoted_arg(
-            cmdline,
-            cap,
-            &raw mut pos,
-            *(*self_).archives.wrapping_add(i as usize),
-        ) {
+        let path: *mut u16 = *(*self_).archives.wrapping_add(i as usize);
+        // Leave out folders among the names the menu did not have to check.
+        let skip: bool = i >= (*self_).arc_checked && is_folder(path);
+        if !skip && !dd_append_quoted_arg(cmdline, cap, &raw mut pos, path) {
             break 'cycle3;
         }
         added += 1u32;

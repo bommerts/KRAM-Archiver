@@ -2216,28 +2216,25 @@ unsafe fn render_live_preview(st: *mut MainState, data: *mut KramBuf) {
 }
 
 // High-Level Actions (Add, Quick-Pack, Extract, Test, View, Convert, Info)
-unsafe fn collect_dropped_paths(hdrop: *mut HDROP__, cnt: u32) -> *mut *mut i8 {
+pub(crate) unsafe fn collect_dropped_paths(hdrop: *mut HDROP__, cnt: u32) -> *mut *mut i8 {
     let paths: *mut *mut i8 = if cnt != 0 {
         calloc(cnt as usize, size_of::<*mut i8>()).cast::<*mut i8>()
     } else {
         ptr::null_mut::<*mut i8>()
     };
+    if paths.is_null() {
+        return paths;
+    }
     let mut got: u32 = 0;
-    'cycle1: while !paths.is_null() && got < cnt {
-        let mut wf: [u16; 1024] = [0; 1024];
-        let need: u32 = DragQueryFileW(hdrop, got, ptr::null_mut::<u16>(), 0u32);
-        if need == 0
-            || need >= 1024u32
-            || DragQueryFileW(hdrop, got, wf.as_mut_ptr(), 1024u32) != need
-        {
-            break 'cycle1;
-        }
+    let all: bool = each_dropped_path(hdrop, cnt, |name| {
         let mut path: [i8; 4096] = [0; 4096];
-        gui_w2a(
-            wf.as_mut_ptr(),
-            path.as_mut_ptr(),
-            size_of::<[i8; 4096]>() as i32,
-        );
+        if name.len() <= 1024 {
+            gui_w2a(
+                name.as_ptr().cast_mut(),
+                path.as_mut_ptr(),
+                size_of::<[i8; 4096]>() as i32,
+            );
+        }
         if path[0] == 0
             || ({
                 let slot = paths.wrapping_add(got as usize);
@@ -2246,11 +2243,12 @@ unsafe fn collect_dropped_paths(hdrop: *mut HDROP__, cnt: u32) -> *mut *mut i8 {
             })
             .is_null()
         {
-            break 'cycle1;
+            return false;
         }
         got += 1u32;
-    }
-    if got != cnt {
+        true
+    });
+    if !all {
         {
             let mut i: u32 = 0;
             while i < got {

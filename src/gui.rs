@@ -3,6 +3,9 @@ mod gui_internal;
 #[path = "gui/update_manifest.rs"]
 mod update_manifest;
 use gui_internal::*;
+#[path = "gui/drop_list.rs"]
+mod drop_list;
+use drop_list::*;
 #[path = "gui/gui_theme.rs"]
 mod gui_theme;
 use gui_theme::*;

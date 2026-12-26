@@ -2212,6 +2212,8 @@ pub(crate) const GetFileExInfoStandard: i32 = 0;
 pub(crate) const HeapOptimizeResources: i32 = 3;
 pub(crate) const RO_INIT_MULTITHREADED: i32 = 1;
 pub(crate) const RemovalOptions_None: i32 = 0;
+pub(crate) const SFGAO_FOLDER: u32 = 0x2000_0000;
+pub(crate) const SFGAO_STREAM: u32 = 0x0040_0000;
 pub(crate) const SIGDN_FILESYSPATH: i32 = -2147123200;
 pub(crate) const Started: i32 = 0;
 pub(crate) const TYMED_HGLOBAL: i32 = 1;
@@ -2523,7 +2525,10 @@ extern "C" {
     pub(crate) fn GetWindowRect(arg0: *mut HWND__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn GetWindowTextLengthW(arg0: *mut HWND__) -> i32;
     pub(crate) fn GetWindowTextW(arg0: *mut HWND__, arg1: *mut u16, arg2: i32) -> i32;
+    pub(crate) fn GlobalLock(arg0: *mut c_void) -> *mut c_void;
     pub(crate) fn GlobalMemoryStatusEx(arg0: *mut _MEMORYSTATUSEX) -> i32;
+    pub(crate) fn GlobalSize(arg0: *mut c_void) -> usize;
+    pub(crate) fn GlobalUnlock(arg0: *mut c_void) -> i32;
     pub(crate) fn HeapSetInformation(
         arg0: *mut c_void,
         arg1: i32,
