@@ -2541,6 +2541,12 @@ extern "C" {
         arg2: *mut c_void,
         arg3: u32,
     ) -> i32;
+    pub(crate) fn GetFinalPathNameByHandleW(
+        file: *mut c_void,
+        path: *mut u16,
+        size: u32,
+        flags: u32,
+    ) -> u32;
     pub(crate) fn GetFocus() -> *mut HWND__;
     pub(crate) fn GetFullPathNameW(
         arg0: *mut u16,

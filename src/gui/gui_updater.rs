@@ -1683,6 +1683,21 @@ pub(crate) unsafe fn gui_updater_download(
     true
 }
 
+/// Where this open file really is: an ordinary path without links in it. While the file
+/// is open, Windows lets nobody rename it or a folder above it.
+unsafe fn real_path(file: *mut c_void, path: &mut [u16; 520]) -> bool {
+    let mut found = [0u16; 528];
+    let n = GetFinalPathNameByHandleW(file, found.as_mut_ptr(), found.len() as u32, 0);
+    if n == 0 || n as usize >= found.len() {
+        return false;
+    }
+    let found = plain_path(&mut found);
+    // Windows drops a dot at the end of an ordinary name. That would be another file.
+    let cap = path.len() as u32;
+    let n = GetFullPathNameW(found.as_mut_ptr(), cap, path.as_mut_ptr(), ptr::null_mut());
+    n != 0 && n < cap && path[..=n as usize] == found[..=n as usize]
+}
+
 pub(crate) unsafe fn gui_updater_launch_installer(
     installer: &PendingInstaller,
     err_buf: *mut i8,
@@ -1703,13 +1718,6 @@ pub(crate) unsafe fn gui_updater_launch_installer(
     let args: *mut u16 =
         wide!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /KRAMUPDATE=1");
     let mut cmdline: [u16; 780] = [0; 780];
-    let _ = swprintf!(
-        &raw mut cmdline as *mut u16,
-        (MAX_PATH * 3) as usize,
-        wide!("\"%s\" %s"),
-        installer_path,
-        args
-    );
     let mut si: _STARTUPINFOW = unsafe { core::mem::zeroed() };
     memset(&raw mut si as *mut c_void, 0, size_of::<_STARTUPINFOW>());
     si.cb = size_of::<_STARTUPINFOW>() as u32;
@@ -1730,18 +1738,30 @@ pub(crate) unsafe fn gui_updater_launch_installer(
         }
         return false;
     }
-    let launched: i32 = CreateProcessW(
-        installer_path,
-        cmdline.as_mut_ptr(),
-        ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
-        ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
-        0,
-        0u32,
-        ptr::null_mut::<c_void>(),
-        ptr::null_mut::<u16>(),
-        &raw mut si,
-        &raw mut pi,
-    );
+    // Start exactly the file that was checked. A link in the saved path can change.
+    let mut path = [0u16; 520];
+    let mut launched = 0;
+    if real_path(verified, &mut path) {
+        let _ = swprintf!(
+            &raw mut cmdline as *mut u16,
+            (MAX_PATH * 3) as usize,
+            wide!("\"%s\" %s"),
+            path.as_mut_ptr(),
+            args
+        );
+        launched = CreateProcessW(
+            path.as_mut_ptr(),
+            cmdline.as_mut_ptr(),
+            ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
+            ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
+            0,
+            0u32,
+            ptr::null_mut::<c_void>(),
+            ptr::null_mut::<u16>(),
+            &raw mut si,
+            &raw mut pi,
+        );
+    }
     let err: u32 = GetLastError();
     CloseHandle(verified);
     if launched != 0 {
@@ -1764,7 +1784,11 @@ pub(crate) unsafe fn gui_updater_launch_installer(
 mod updater_tests {
     use super::*;
     use std::fs;
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
     use std::path::PathBuf;
 
     // A folder of its own for each test. The real temporary folder stays out of it.
@@ -1899,6 +1923,82 @@ mod updater_tests {
         assert_eq!(second, INVALID_FILE);
         drop(file);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Makes this empty folder a junction. Starting "mklink" instead would pass on files that
+    // other tests have open.
+    fn link(folder: &PathBuf, target: &str) {
+        extern "system" {
+            fn DeviceIoControl(
+                file: *mut c_void,
+                code: u32,
+                data: *const u16,
+                size: u32,
+                out: *mut c_void,
+                cap: u32,
+                got: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+        }
+        let name: Vec<u16> = format!("\\??\\{target}").encode_utf16().collect();
+        let bytes = name.len() as u16 * 2;
+        // The tag 0xA0000003, the length, a gap, then where the real and the shown name are.
+        let mut data = vec![3, 0xA000, bytes + 12, 0, 0, bytes, bytes + 2, 0];
+        data.extend(name);
+        data.extend([0, 0]);
+        let folder = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x02200000) // a folder, and not where it leads
+            .open(folder)
+            .unwrap();
+        let (handle, size, mut got) = (folder.as_raw_handle(), data.len() as u32 * 2, 0);
+        let none = ptr::null_mut();
+        let set = 0x900A4; // FSCTL_SET_REPARSE_POINT
+        let done = unsafe {
+            DeviceIoControl(
+                handle.cast(),
+                set,
+                data.as_ptr(),
+                size,
+                none,
+                0,
+                &mut got,
+                none,
+            )
+        };
+        assert_ne!(done, 0);
+    }
+
+    #[test]
+    fn a_link_that_changes_does_not_change_the_installer() {
+        let (dir, _) = saved_in("link");
+        let real = fs::canonicalize(&dir).unwrap(); // starts with \\?\
+        let real = &real.to_str().unwrap()[4..];
+        let found = |file: &fs::File| {
+            let mut path = [0u16; 520];
+            let known = unsafe { real_path(file.as_raw_handle().cast(), &mut path) };
+            let len = path.iter().position(|&c| c == 0).unwrap();
+            known.then(|| String::from_utf16(&path[..len]).unwrap())
+        };
+        let way = dir.join("way");
+        for name in ["checked", "other"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("setup.exe"), name).unwrap();
+        }
+        fs::create_dir(&way).unwrap();
+        link(&way, &format!("{real}\\checked"));
+        let file = fs::File::open(way.join("setup.exe")).unwrap();
+        link(&way, &format!("{real}\\other"));
+        assert_eq!(fs::read(way.join("setup.exe")).unwrap(), b"other");
+        assert_eq!(found(&file), Some(format!("{real}\\checked\\setup.exe")));
+        // An ordinary path cannot name this folder.
+        let dot = PathBuf::from(format!("\\\\?\\{real}\\dot."));
+        fs::create_dir(&dot).unwrap();
+        fs::write(dot.join("setup.exe"), "dot").unwrap();
+        assert_eq!(found(&fs::File::open(dot.join("setup.exe")).unwrap()), None);
+        drop(file);
+        fs::remove_dir(way).unwrap();
+        fs::remove_dir_all(format!("\\\\?\\{real}")).unwrap();
     }
 
     #[test]
