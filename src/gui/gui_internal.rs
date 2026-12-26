@@ -174,6 +174,7 @@ pub(crate) const WM_NOTIFY: u32 = 0x004e;
 pub(crate) const WM_KEYDOWN: u32 = 0x0100;
 pub(crate) const WM_COMMAND: u32 = 0x0111;
 pub(crate) const WM_TIMER: u32 = 0x0113;
+pub(crate) const WM_QUERYUISTATE: u32 = 0x0129;
 pub(crate) const WM_CTLCOLOREDIT: u32 = 0x0133;
 pub(crate) const WM_CTLCOLORLISTBOX: u32 = 0x0134;
 pub(crate) const WM_CTLCOLORBTN: u32 = 0x0135;
