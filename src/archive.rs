@@ -4302,13 +4302,107 @@ unsafe fn block_recipes(r: *mut Reader) -> bool {
     true
 }
 
+// A copy points to the blocks of the first file with the same data, however
+// far apart their names are. Order files by the last block they need, so that
+// each block can serve all of its files while it is in memory. Files with the
+// same last block keep their order.
+fn sort_by_last_block(m: &mut KramManifest) {
+    let last = |f: &KramFileEntry| {
+        let ids = f.root.streams[0].chunk_ids.iter();
+        let blocks = ids.map(|&id| usize::from(m.chunks[id as usize].bucket_id));
+        blocks.max().map_or(0, |i| i + 1)
+    };
+    let mut start = alloc::vec![0; m.buckets.len() + 2];
+    for f in &m.files {
+        start[last(f) + 1] += 1;
+    }
+    for i in 1..start.len() {
+        start[i] += start[i - 1];
+    }
+    let mut place = Vec::with_capacity(m.files.len());
+    for f in &m.files {
+        let next = &mut start[last(f)];
+        place.push(*next);
+        *next += 1;
+    }
+    for i in 0..place.len() {
+        while place[i] != i {
+            let to = place[i];
+            m.files.swap(i, to);
+            place.swap(i, to);
+        }
+    }
+}
+
+// Files that share data can need blocks from anywhere in the archive. Fill
+// the read window with the blocks of the next files. Keep those already in
+// memory and drop all others before decoding the ones still missing.
+unsafe fn load_window(r: *mut Reader, first: usize, wanted: &mut [u32]) -> bool {
+    let m = &(*r).man;
+    // Each window starts at a later file, so that number can mark its blocks.
+    let window = first as u32 + 1;
+    let mut needed = 0;
+    'files: for file in &m.files[first..] {
+        for &id in &file.root.streams[0].chunk_ids {
+            let i = usize::from(m.chunks[id as usize].bucket_id);
+            if wanted[i] == window {
+                continue;
+            }
+            let b = &m.buckets[i];
+            let mut size = b.raw_size;
+            if b.codec != CODEC_STORE {
+                size += b.compressed_size;
+            }
+            // A single block may exceed the window, but only by itself.
+            if needed != 0 && needed + size > (*r).read_ahead {
+                break 'files;
+            }
+            needed += size;
+            wanted[i] = window;
+        }
+    }
+    let cache = (*r).cache;
+    for (i, &used) in wanted.iter().enumerate() {
+        if used != window {
+            let old = cache.add(i);
+            (*r).held -= (*old).cap as u64;
+            buf_free(old);
+        }
+    }
+    let missing = |i: usize| wanted.get(i) == Some(&window) && (*cache.add(i)).data.is_null();
+    let mut i = 0;
+    while i < wanted.len() {
+        let start = i;
+        while missing(i) {
+            i += 1;
+        }
+        if !load_buckets(r, start, i - start) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 // A streaming archive can have many files in one block. Only the caller
 // may refill the cache. Workers can share it until the next block is needed.
 unsafe fn unpack_blocks(r: *mut Reader, dir: *mut i8, count: *mut usize, workers: i32) -> bool {
     let m: *mut KramManifest = &raw mut (*r).man;
+    // The check after packing reads a whole batch at once, and files share
+    // data only within their batch. It never has to go back for a block.
+    let shared = (*m).total_dedup_saved != 0 && (*r).check.is_null();
+    let mut wanted = Vec::new();
+    if shared {
+        sort_by_last_block(&mut *m);
+        wanted.resize((*m).buckets.len(), 0);
+    }
     while *count < (*m).files.len() {
         let f: *mut KramFileEntry = (*m).files.as_ptr().cast_mut().add(*count);
-        if let Some(&id) = (&(*f).root.streams)[0].chunk_ids.first() {
+        if shared {
+            if !load_window(r, *count, &mut wanted) {
+                return false;
+            }
+        } else if let Some(&id) = (&(*f).root.streams)[0].chunk_ids.first() {
             if read_chunk(r, (*m).chunks.as_ptr().add(id as usize)).is_null() {
                 return false;
             }
@@ -5068,6 +5162,8 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
     let solid: bool = (*m).buckets.len() <= SCLASS_COUNT as usize
         && (*r).largest_transform <= (64u32 * 1024u32 * 1024u32) as u64;
     blocks = blocks && (*r).decode_workers > 1;
+    // Shared blocks need their own file order even with a single worker.
+    blocks |= n > 1 && (*m).total_dedup_saved != 0 && block_recipes(r);
     let independent: bool =
         dir.is_null() || n <= 1usize || (solid || blocks) && independent_targets(m);
     if solid {
@@ -5981,5 +6077,186 @@ mod tests {
             assert!(count <= 8);
         }
         assert!(visited.iter().all(|&item| item));
+    }
+
+    const BLOCK: usize = 1000;
+    type Parts = Vec<core::ops::Range<usize>>;
+
+    // Every third file is new. The others copy any earlier file, and half of
+    // those can get a new middle. Sizes range from nothing to several blocks.
+    fn scattered_copies(edited: bool) -> (Vec<u8>, Vec<Parts>) {
+        let mut seed = 0x51ed_270bu32;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        let mut data = Vec::new();
+        let mut files = vec![Parts::new()];
+        for i in 0..=120 {
+            let mut parts = Vec::new();
+            if i % 3 != 0 {
+                parts = files[random(files.len())].clone();
+            }
+            if i % 3 == 0 || edited && i % 3 == 1 {
+                let start = data.len();
+                for _ in 0..random(3 * BLOCK) {
+                    data.push(random(256) as u8);
+                }
+                if let [only] = &parts[..] {
+                    let cut = (only.start + only.end) / 2;
+                    parts = vec![only.start..cut, cut..only.end];
+                }
+                parts.insert(parts.len() / 2, start..data.len());
+            }
+            files.push(parts);
+        }
+        // Copies at the end also need the very first and the very last block.
+        files.extend([files[1].clone(), files[121].clone(), files[1].clone()]);
+        (data, files)
+    }
+
+    fn contents(data: &[u8], parts: &Parts) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for part in parts {
+            bytes.extend_from_slice(&data[part.clone()]);
+        }
+        bytes
+    }
+
+    // Describe the data as small stored blocks and limit the read window.
+    unsafe fn open_shared(path: &str, data: &[u8], files: &[Parts], window: usize) -> Reader {
+        let path = std::ffi::CString::new(path).unwrap();
+        let mut r = Reader {
+            fp: kram_open_read(path.as_ptr().cast_mut()),
+            cache: calloc(data.len().div_ceil(BLOCK), size_of::<KramBuf>()).cast(),
+            read_ahead: (window * BLOCK) as u64,
+            decode_workers: 4,
+            ..Default::default()
+        };
+        assert!(!r.fp.is_null() && !r.cache.is_null());
+        r.man.total_dedup_saved = 1;
+        for (i, block) in data.chunks(BLOCK).enumerate() {
+            r.man.buckets.push(KramBucketRec {
+                sclass: SCLASS_RAW_BINARY,
+                codec: CODEC_STORE,
+                raw_size: block.len() as u64,
+                compressed_size: block.len() as u64,
+                payload_offset: (i * BLOCK) as u64,
+                ..Default::default()
+            });
+        }
+        for (i, parts) in files.iter().enumerate() {
+            let mut bytes = contents(data, parts);
+            let mut file = KramFileEntry {
+                path: std::ffi::CString::new(format!("{}/{i}", i % 7)).unwrap(),
+                raw_size: bytes.len() as u64,
+                ..Default::default()
+            };
+            kram_blake3(bytes.as_mut_ptr(), bytes.len(), file.blake3.as_mut_ptr());
+            let mut stream = KramStreamRecipe {
+                sclass: SCLASS_RAW_BINARY,
+                raw_len: file.raw_size,
+                ..Default::default()
+            };
+            for part in parts {
+                let mut at = part.start;
+                while at < part.end {
+                    let len = (BLOCK - at % BLOCK).min(part.end - at);
+                    stream.chunk_ids.push(r.man.chunks.len() as u32);
+                    r.man.chunks.push(KramChunkRec {
+                        bucket_id: (at / BLOCK) as u16,
+                        offset_in_bucket: (at % BLOCK) as u64,
+                        len: len as u64,
+                    });
+                    at += len;
+                }
+            }
+            file.root.streams = Box::new([stream]);
+            r.man.files.push(file);
+        }
+        r
+    }
+
+    #[test]
+    fn far_copies_decode_each_block_once() {
+        let (data, files) = scattered_copies(false);
+        let path = std::env::temp_dir().join(format!("kram-copies-{}.tmp", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        for window in [4, 9, 1000] {
+            unsafe {
+                let mut r = open_shared(path.to_str().unwrap(), &data, &files, window);
+                let cache = r.cache;
+                let mut wanted = vec![0; r.man.buckets.len()];
+                let mut decoded = wanted.clone();
+                let mut done = 0;
+                sort_by_last_block(&mut r.man);
+                while done < files.len() {
+                    assert!(load_window(&mut r, done, &mut wanted));
+                    assert!(r.held <= r.read_ahead);
+                    for (i, n) in decoded.iter_mut().enumerate() {
+                        // Clear the length to tell kept blocks from new ones.
+                        *n += u32::from(core::mem::take(&mut (*cache.add(i)).len) != 0);
+                    }
+                    let ready = r.man.files[done..].iter().take_while(|f| {
+                        let mut ids = f.root.streams[0].chunk_ids.iter();
+                        ids.all(|&id| {
+                            let i = r.man.chunks[id as usize].bucket_id;
+                            !(*cache.add(i.into())).data.is_null()
+                        })
+                    });
+                    let ready = ready.count();
+                    assert_ne!(ready, 0);
+                    done += ready;
+                }
+                assert!(decoded.iter().all(|&n| n == 1), "window={window}");
+                reader_close(&mut r);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn far_copies_restore_exactly_and_reject_damage() {
+        let (data, files) = scattered_copies(true);
+        let root = std::env::temp_dir().join(format!("kram-copies-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let archive = root.join("blocks");
+        for damaged in [false, true] {
+            // The first block belongs to files from all over the archive.
+            let mut stored = data.clone();
+            stored[0] ^= u8::from(damaged);
+            std::fs::write(&archive, stored).unwrap();
+            for (window, workers) in [(1, 1), (3, 4), (1000, 4)] {
+                let out = root.join(format!("{damaged}-{window}"));
+                let dir = std::ffi::CString::new(out.to_str().unwrap()).unwrap();
+                for dest in [ptr::null_mut(), dir.as_ptr().cast_mut()] {
+                    unsafe {
+                        let mut r = open_shared(archive.to_str().unwrap(), &data, &files, window);
+                        r.decode_workers = workers;
+                        let mut count = 0;
+                        assert_eq!(unpack_blocks(&mut r, dest, &mut count, workers), !damaged);
+                        assert_eq!(count == files.len(), !damaged);
+                        reader_close(&mut r);
+                    }
+                }
+                let mut restored = 0;
+                for (i, parts) in files.iter().enumerate() {
+                    if let Ok(bytes) = std::fs::read(out.join(format!("{}/{i}", i % 7))) {
+                        assert_eq!(bytes, contents(&data, parts), "file={i} window={window}");
+                        restored += 1;
+                    }
+                }
+                assert_eq!(restored == files.len(), !damaged);
+                // A failure must not leave partial or temporary files either.
+                let left = (0..7).map(|i| {
+                    let folder = std::fs::read_dir(out.join(i.to_string()));
+                    folder.map_or(0, |items| items.count())
+                });
+                assert_eq!(left.sum::<usize>(), restored);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
