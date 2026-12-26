@@ -1157,6 +1157,10 @@ pub(crate) unsafe fn kram_safe_out_path(
     dst: *mut i8,
     dst_cap: usize,
 ) -> bool {
+    // Nothing can be written there anymore, so do not even decode it.
+    if output_lost() {
+        return false;
+    }
     if out_dir.is_null() || *out_dir == 0 || entry_name.is_null() {
         return false;
     }
@@ -1753,6 +1757,7 @@ pub(crate) unsafe fn kram_arc_pack(
     if fmt == ARC_FMT_AUTO {
         fmt = arc_fmt_from_ext(output_path);
     }
+    kram_output_begin(output_path);
     kram_progress_report(0.0f64, cstr!("Scanning files..."));
     match fmt {
         ARC_FMT_KRM => kram_pack(input_path, output_path, mode, nopts, stats, quiet),
@@ -1771,6 +1776,9 @@ pub(crate) unsafe fn kram_arc_unpack(
 ) -> bool {
     if !stats.is_null() {
         memset(stats.cast::<c_void>(), 0, size_of::<KramUnpackStats>());
+    }
+    if !output_dir_or_null.is_null() {
+        kram_output_begin(output_dir_or_null);
     }
     let start = kram_now_sec();
     let fp = kram_open_read(archive_path);
@@ -1895,6 +1903,7 @@ pub(crate) unsafe fn kram_arc_pack_multi(
     if fmt == ARC_FMT_AUTO {
         fmt = arc_fmt_from_ext(output_path);
     }
+    kram_output_begin(output_path);
     kram_progress_report(0.0f64, cstr!("Scanning files..."));
     let mut fl: KramInList = unsafe { core::mem::zeroed() };
     if !kram_collect_inputs_multi(input_paths, &raw mut fl) {
@@ -1914,6 +1923,7 @@ unsafe fn pack_inputs(
     stats: *mut KramPackStats,
     quiet: bool,
 ) -> bool {
+    kram_output_begin(output_path);
     match fmt {
         ARC_FMT_ZIP => zip_arc_pack_list(fl, output_path, mode, stats, quiet),
         ARC_FMT_RAR => rar_arc_pack_list(fl, output_path, mode, stats, quiet),
@@ -2042,13 +2052,10 @@ pub(crate) unsafe fn kram_arc_convert(
     mode: i32,
     nopts: *mut KramNeuralOpts,
 ) -> bool {
+    kram_output_begin(out_archive);
     // Say this now instead of after unpacking a large archive for nothing.
     if output_exists(out_archive) {
-        fprintf!(
-            error_stream(),
-            cstr!("Destination already exists, choose another path: %s\n"),
-            out_archive
-        );
+        tell_exists(out_archive);
         return false;
     }
     let mut tmp_dir: [i8; 4096] = [0; 4096];
@@ -2087,13 +2094,10 @@ pub(crate) unsafe fn kram_arc_convert(
             tmp_dir.as_mut_ptr(),
             dir.as_mut_ptr(),
             KRAM_PATH_CAP as usize,
-        ) || CreateDirectoryW(dir.as_mut_ptr(), ptr::null_mut::<_SECURITY_ATTRIBUTES>()) == 0
-        {
-            fprintf!(
-                error_stream(),
-                cstr!("Error: failed to create temp directory: %s\n"),
-                &raw mut tmp_dir as *mut i8
-            );
+        ) || !noted(
+            CreateDirectoryW(dir.as_mut_ptr(), ptr::null_mut::<_SECURITY_ATTRIBUTES>()) != 0,
+        ) {
+            tell_write_error(tmp_dir.as_mut_ptr());
             return false;
         }
     }
@@ -2114,12 +2118,8 @@ pub(crate) unsafe fn kram_arc_convert(
         if used < 0 || used as usize >= size_of::<[i8; 4096]>() {
             return false;
         }
-        if mkdir(tmp_dir.as_mut_ptr(), 448u32) != 0 {
-            fprintf!(
-                error_stream(),
-                cstr!("Error: failed to create temp directory: %s\n"),
-                &raw mut tmp_dir as *mut i8
-            );
+        if !noted(mkdir(tmp_dir.as_mut_ptr(), 448u32) == 0) {
+            tell_write_error(tmp_dir.as_mut_ptr());
             return false;
         }
     }

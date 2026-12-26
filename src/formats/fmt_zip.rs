@@ -24,6 +24,8 @@ pub(crate) struct ZipPackCtx {
     pub(crate) level: i32,
     pub(crate) span: *mut KramProgSpan,
     pub(crate) fp: *mut _iobuf,
+    // The name of that file until it is finished.
+    pub(crate) temp: *mut i8,
     pub(crate) lfh: KramBuf,
     pub(crate) cd: KramBuf,
     pub(crate) out_off: u64,
@@ -464,7 +466,6 @@ pub(crate) unsafe fn zip_arc_pack_list(
     if !kram_output_open(&raw mut out_file, output_path) {
         return false;
     }
-    setvbuf(out_file.fp, ptr::null_mut::<i8>(), 0, 262144usize);
     let mut plan = ZipPlan::default();
     let mut total_units: u64 = 0;
     for i in 0..fl.count {
@@ -498,6 +499,7 @@ pub(crate) unsafe fn zip_arc_pack_list(
     ctx.level = level;
     ctx.span = &raw mut span;
     ctx.fp = out_file.fp;
+    ctx.temp = out_file.temp.as_mut_ptr();
     ctx.need_zip64 = fl.count >= 65535usize;
     ctx.plan = &raw mut plan;
     buf_init_cap(&raw mut ctx.lfh, 256usize);
@@ -1086,6 +1088,10 @@ pub(crate) unsafe fn zip_stream(
         // Only a run. If something is wrong with it, the whole entry is
         // decoded as well, and that decides and tells the user.
         return ok && crc == (*e).crc32;
+    }
+    if !ok && write_failed(file) {
+        // Nothing may be wrong with the archive.
+        return false;
     }
     if !ok {
         fprintf!(

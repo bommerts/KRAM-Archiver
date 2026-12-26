@@ -1833,14 +1833,12 @@ unsafe fn stream_pack(
     let mut spool: KramOutput = unsafe { core::mem::zeroed() };
     let mut dest: KramOutput = unsafe { core::mem::zeroed() };
     let mut source = ptr::null_mut::<_iobuf>();
-    if !kram_output_open(
-        if direct {
-            &raw mut dest
-        } else {
-            &raw mut spool
-        },
-        path,
-    ) {
+    let opened = if direct {
+        kram_output_open(&raw mut dest, path)
+    } else {
+        kram_spool_open(&raw mut spool, path)
+    };
+    if !opened {
         return false;
     }
     let mut man = KramManifest::new(mode, total);
@@ -1945,7 +1943,7 @@ unsafe fn stream_pack(
                 break 'cleanup;
             }
         }
-        if !direct && (fflush(spool.fp) != 0 || _fseeki64(spool.fp, 0i64, 0) != 0) {
+        if !direct && !(noted(fflush(spool.fp) == 0) && _fseeki64(spool.fp, 0i64, 0) == 0) {
             break 'cleanup;
         }
         manifest_encode(&raw mut man, &raw mut header);
@@ -2106,7 +2104,7 @@ unsafe fn stage_completed(cpu: *mut BktCompCtx, n: usize, path: *mut i8) -> bool
     if total < (4u32 * 1024u32 * 1024u32) as usize {
         return true;
     }
-    if !kram_output_open(&raw mut (*cpu).spool, path) {
+    if !kram_spool_open(&raw mut (*cpu).spool, path) {
         return false;
     }
     let fp: *mut _iobuf = (*cpu).spool.fp;
@@ -2121,7 +2119,7 @@ unsafe fn stage_completed(cpu: *mut BktCompCtx, n: usize, path: *mut i8) -> bool
         *(&raw mut (*cpu).staged as *mut usize).wrapping_add(i) = (*data).len;
         buf_free(data);
     }
-    fflush(fp) == 0 && _fseeki64(fp, 0i64, 0) == 0
+    noted(fflush(fp) == 0) && _fseeki64(fp, 0i64, 0) == 0
 }
 
 unsafe fn copy_staged(src: *mut _iobuf, dest: *mut _iobuf, mut remaining: usize) -> bool {

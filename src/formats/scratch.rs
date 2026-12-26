@@ -161,6 +161,9 @@ impl Scratch {
             Some(log.add(self.file.load(Relaxed), name, path, bytes, crc32))
         };
         ReleaseSRWLockExclusive(self.lock.get());
+        if added == Some(false) {
+            tell_write_error(self.dir);
+        }
         added
     }
 
@@ -170,6 +173,9 @@ impl Scratch {
         self.stop();
         let log = &mut *self.log.get();
         let ok = log.flush(self.file.load(Relaxed));
+        if !ok {
+            tell_write_error(self.dir);
+        }
         buf_free(&mut log.gather);
         *files = core::mem::replace(&mut log.files, core::mem::zeroed());
         ok
@@ -228,10 +234,6 @@ impl Log {
         let bytes = self.gather.bytes();
         if !bytes.is_empty() && !write_at(scratch, self.written, bytes) {
             self.failed = true;
-            fprintf!(
-                error_stream(),
-                cstr!("Could not write temporary data. Is the disk full?\n")
-            );
             return false;
         }
         self.written += bytes.len() as u64;

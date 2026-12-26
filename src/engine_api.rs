@@ -9,6 +9,7 @@ engine_api! {
     fn kram_pack_paths(paths: *const *mut i8, count: usize, output: *mut i8,
         format: i32, mode: i32, options: *mut KramNeuralOpts, stats: *mut KramPackStats, quiet: bool) -> bool;
     fn kram_arc_unpack(path: *mut i8, dir: *mut i8, stats: *mut KramUnpackStats, quiet: bool) -> bool;
+    fn kram_write_error() -> *mut i8;
     fn kram_arc_info(path: *mut i8) -> bool;
     fn kram_arc_convert(input: *mut i8, output: *mut i8, format: i32, mode: i32, options: *mut KramNeuralOpts) -> bool;
     fn kram_arc_list(path: *mut i8, listing: *mut KramArcListing) -> bool;

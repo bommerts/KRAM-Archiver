@@ -1353,7 +1353,6 @@ pub(crate) unsafe fn arj_arc_pack_list(
     if !kram_output_open(&raw mut out_file, output_path) {
         return false;
     }
-    setvbuf(out_file.fp, ptr::null_mut::<i8>(), 0, 262144usize);
     let costs: *mut u64 =
         malloc((fl.count as u64 * size_of::<u64>() as u64) as usize).cast::<u64>();
     if costs.is_null() {
@@ -1841,12 +1840,15 @@ unsafe fn arj_read_entry(
         } else if let Some(crc) = arj_decode_ring(&mut bits, (*e).method, size, file.fp) {
             arj_crc_matches(e, crc)
         } else {
-            fprintf!(
-                error_stream(),
-                cstr!("Error: ARJ decompress failed (method %u) on %s\n"),
-                (*e).method as i32,
-                (*e).name
-            );
+            // If a write failed, nothing may be wrong with the archive.
+            if !write_failed(file.fp) {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Error: ARJ decompress failed (method %u) on %s\n"),
+                    (*e).method as i32,
+                    (*e).name
+                );
+            }
             false
         }
     } else {

@@ -234,6 +234,11 @@ try {
                     throw "Expected $bad to be refused. $message"
                 }
             }
+            # Files that go to a share are written in a different way too.
+            Invoke-KramTest @('pack', $mixed, "$share/back/mixed-balanced.$ext")
+            Assert-SameFile "$root/mixed-balanced.$ext" "$root/back/mixed-balanced.$ext"
+            Invoke-KramTest @('unpack', "$root/mixed-balanced.$ext", "$share/back/$ext")
+            foreach ($name in $paths) { Assert-SameFile "$mixed/$name" "$root/back/$ext/$name" }
         }
     }
 
@@ -386,6 +391,35 @@ try {
             }
         } finally { $held.ForEach({ $_.Dispose() }) }
         if (Get-ChildItem $root -File -Filter 'busy.*') { throw 'Unreadable files produced an archive' }
+
+        # If writing fails, one line says why and where. No other line may
+        # blame the archive or the input.
+        $denied = New-Item -ItemType Directory -Path "$root/denied"
+        $null = icacls $denied.FullName /deny '*S-1-1-0:(WD,AD)'
+        foreach ($ext in 'krm','zip','rar','arj') {
+            foreach ($run in @('pack', $busy, "$denied/a.$ext"),
+                             @('unpack', "$root/there.$ext", "$denied/new"),
+                             @('unpack', "$root/there.$ext", $denied.FullName),
+                             @('convert', "$root/sample.zip", "$denied/a.$ext")) {
+                $message = Invoke-KramTest $run 1
+                if ([regex]::Matches($message, '(?m)^Error: no permission to write: .*denied').Count -ne 1 -or
+                    [regex]::Matches($message, 'Error').Count -ne 1) {
+                    throw "Expected one reason from $run. $message"
+                }
+            }
+        }
+        if (Get-ChildItem $denied -Force) { throw 'Wrote to a folder without permission' }
+        # Windows only says "path not found" about most paths that are too long.
+        foreach ($length in 246, 255, 300) {
+            $long = $root
+            while ($long.Length -lt $length) { $long += '/' + 'x' * [Math]::Min(100, $length - $long.Length - 1) }
+            foreach ($run in @('pack', $busy, "$long/a.krm"), @('unpack', "$root/there.zip", $long)) {
+                $message = Invoke-KramTest $run 1
+                if ([regex]::Matches($message, '(?m)^Error: the path is too long: ').Count -ne 1) {
+                    throw "Expected a path that is too long from $run. $message"
+                }
+            }
+        }
     }
 
     # Stored v3 manifest with one bucket whose offset is past its payload.
@@ -421,6 +455,24 @@ try {
     if ([IO.File]::ReadAllText("$root/duplicate/FIRST.txt") -cne 'First') { throw 'Wrong entry won' }
     $null = Invoke-KramTest @('convert', "$root/duplicate.krm", "$root/duplicate.zip") 1
     if (Test-Path "$root/duplicate.zip") { throw 'Converted two files with one name' }
+    # Here the name is taken while the large one is still being written.
+    $zip = [IO.Compression.ZipFile]::Open("$root/same.zip", 'Create')
+    try {
+        foreach ($size in 24MB, 9) {
+            $stream = $zip.CreateEntry('same.bin', 'NoCompression').Open()
+            try { $stream.Write([byte[]]::new($size)) } finally { $stream.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+    # On a share the unfinished file is deleted in a different way.
+    $places = @("$root/same")
+    if ($IsWindows -and (Test-Path -LiteralPath $share)) { $places += "$share/same-far" }
+    foreach ($place in $places) {
+        $message = Invoke-KramTest @('unpack', "$root/same.zip", $place) 1
+        if ([regex]::Matches($message, 'Destination already exists.*same\.bin').Count -ne 1) {
+            throw "Expected the taken name. $message"
+        }
+        if (@(Get-ChildItem -LiteralPath $place -Force).Count -ne 1) { throw "Expected one file in $place" }
+    }
 
     # Exercise matching and early rejection of DEFLATE streams. A sync flush
     # changes the stream layout without changing any of its decompressed bytes.
@@ -1134,6 +1186,24 @@ public static extern bool GetProcessIoCounters(IntPtr process, [Out] ulong[] cou
             } finally { $blocked.Dispose() }
         }
         if (Test-Path "$root/busy.krm") { throw 'Unreadable files produced an archive' }
+        # Stop each packer once it writes. Windows then removes what it wrote.
+        $killed = New-Item -ItemType Directory -Path "$root/killed"
+        foreach ($ext in 'krm','zip','rar','arj') {
+            $archive = "$killed/many.$ext"
+            $process = Start-Process $exe 'pack', "`"$many`"", "`"$archive`"", '--mode', 'max' -NoNewWindow -PassThru -RedirectStandardOutput NUL
+            while (!$process.HasExited -and !$killed.GetFiles('.kram-*')) { }
+            $process.Kill()
+            $process.WaitForExit()
+            # A virus scanner can hold on to a deleted file for a moment.
+            foreach ($try in 1..50) {
+                $left = $killed.GetFiles('.kram-*')
+                if (!$left) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($left) { throw "A killed run left $left behind" }
+            # Only a run that was too fast to stop may have an archive.
+            if (Test-Path $archive) { Invoke-KramTest @('verify', $archive) }
+        }
     }
     Invoke-KramTest @('pack', $many, "$root/blocks.krm", '--mode', 'fast')
     Invoke-KramTest @('unpack', "$root/blocks.krm", "$root/blocks")

@@ -258,7 +258,7 @@ unsafe fn zip_deflate_piece(
 
 unsafe fn seek(ctx: *mut ZipPackCtx, to: u64) -> bool {
     (*ctx).out_off = to;
-    _fseeki64((*ctx).fp, to as i64, 0) == 0
+    noted(fflush((*ctx).fp) == 0) && _fseeki64((*ctx).fp, to as i64, 0) == 0
 }
 
 unsafe fn put(ctx: *mut ZipPackCtx, data: *mut u8, len: u64) -> bool {
@@ -435,14 +435,21 @@ unsafe fn zip_wrap_stored(ctx: *mut ZipPackCtx, pieces: u64) -> bool {
     let start = (*ctx).now.data;
     let n = PIECE as usize;
     let mut data = Vec::<u8>::with_capacity(n);
+    // An output can only be written, so a second stream reads it.
+    let file = kram_open_read((*ctx).temp);
+    let mut ok = !file.is_null() && noted(fflush((*ctx).fp) == 0);
     for i in (0..pieces).rev() {
-        if !seek(ctx, start + i * PIECE)
-            || fread(data.as_mut_ptr().cast(), 1, n, (*ctx).fp) != n
-            || !seek(ctx, start + i * wrapped(PIECE))
-            || !zip_put_wrapped(ctx, data.as_mut_ptr(), PIECE, false)
-        {
-            return false;
-        }
+        ok = ok
+            && _fseeki64(file, (start + i * PIECE) as i64, 0) == 0
+            && fread(data.as_mut_ptr().cast(), 1, n, file) == n
+            && seek(ctx, start + i * wrapped(PIECE))
+            && zip_put_wrapped(ctx, data.as_mut_ptr(), PIECE, false);
+    }
+    if !file.is_null() {
+        fclose(file);
+    }
+    if !ok {
+        return false;
     }
     let first_run = (*ctx).now.first_run;
     for (i, run) in (&mut (*(*ctx).plan).runs)[first_run..]

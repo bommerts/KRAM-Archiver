@@ -1809,6 +1809,21 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
             );
         }
     }
+    // Checking an archive writes nothing, so a reason would be an old one.
+    if !(*t).ok && (*t).kind != OP_VERIFY && *kram_write_error() != 0 {
+        let what = match (*t).kind {
+            OP_UNPACK => cstr!("Extraction failed"),
+            OP_CONVERT => cstr!("Archive conversion failed"),
+            _ => cstr!("Could not create the archive"),
+        };
+        snprintf!(
+            &raw mut (*t).summary as *mut i8,
+            size_of::<[i8; 512]>(),
+            cstr!("%s: %s"),
+            what,
+            kram_write_error()
+        );
+    }
     let mut trim: _HEAP_OPTIMIZE_RESOURCES_INFORMATION = _HEAP_OPTIMIZE_RESOURCES_INFORMATION {
         Version: 1u32,
         Flags: 0u32,
