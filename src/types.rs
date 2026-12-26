@@ -25,6 +25,9 @@ pub(crate) struct KramOutput {
     pub(crate) fp: *mut _iobuf,
     pub(crate) path: *mut i8,
     pub(crate) temp: [i8; 4096],
+    // Closing this handle deletes the file, until it is finished.
+    #[cfg(windows)]
+    pub(crate) guard: *mut c_void,
 }
 
 // A pending transform owns every stream and child until the archive
