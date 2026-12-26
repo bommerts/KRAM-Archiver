@@ -1877,13 +1877,9 @@ unsafe extern "C" fn prog_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 && (*(*st).task).kind == OP_UNPACK
                 && (*(*st).task).out_path[0] != 0
             {
-                ShellExecuteA(
-                    ptr::null_mut::<HWND__>(),
-                    cstr!("open"),
+                gui_shell_open(
+                    ptr::null_mut(),
                     &raw mut (*(*st).task).out_path as *mut i8,
-                    ptr::null_mut::<i8>(),
-                    ptr::null_mut::<i8>(),
-                    1,
                 );
             }
             if (*(*st).task).ok && (*(*st).task).auto_close_on_ok {
@@ -2219,30 +2215,12 @@ unsafe extern "C" fn prog_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 (*st).done = true;
             } else if id == ID_PROG_OPEN && (*st).finished {
                 if (*(*st).task).kind == OP_UNPACK {
-                    ShellExecuteA(
-                        ptr::null_mut::<HWND__>(),
-                        cstr!("open"),
+                    gui_shell_open(
+                        ptr::null_mut(),
                         &raw mut (*(*st).task).out_path as *mut i8,
-                        ptr::null_mut::<i8>(),
-                        ptr::null_mut::<i8>(),
-                        1,
                     );
                 } else {
-                    let mut param: [i8; 4112] = [0; 4112];
-                    snprintf!(
-                        &raw mut param as *mut i8,
-                        size_of::<[i8; 4112]>(),
-                        cstr!("/select,\"%s\""),
-                        &raw mut (*(*st).task).out_path as *mut i8
-                    );
-                    ShellExecuteA(
-                        ptr::null_mut::<HWND__>(),
-                        cstr!("open"),
-                        cstr!("explorer.exe"),
-                        param.as_mut_ptr(),
-                        ptr::null_mut::<i8>(),
-                        1,
-                    );
+                    gui_shell_show_in_folder(&raw mut (*(*st).task).out_path as *mut i8);
                 }
             }
             return 0isize;

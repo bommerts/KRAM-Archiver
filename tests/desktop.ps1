@@ -149,6 +149,10 @@ function Measure-List([string] $Build, [string] $Launch = 'Archive') {
         $null = [Bench.KramWindow]::Send($h, 5, 0, 1600 -bor (960 -shl 16))
         $timer.Stop()
         $p.Refresh()
+        if ($combinedApp) {
+            $own = $p.Modules.FileName | Where-Object { $_ -ne $exe[$Build] -and (Split-Path $_) -eq $beside }
+            if ($own) { throw "Loaded a Windows library from the program's own folder: $own" }
+        }
         $peak = $p.PeakWorkingSet64
         $rows = [Bench.KramWindow]::Send($list, 0x1004, 0, 0)
         if ($rows -ne $rowsWanted -or $peak -le 0) { throw "Invalid row count or peak memory for $Build ($Launch)." }
@@ -224,6 +228,14 @@ try {
     } finally { $zip.Dispose() }
     $file.Dispose()
     if ($Combined) {
+        # Windows' libraries must come from its system folder. Test a copy of the program that
+        # has some of them beside it: one it imports, one it opens, one that Windows opens later.
+        $beside = [IO.Directory]::CreateTempSubdirectory('kram-beside-').FullName
+        foreach ($name in 'msimg32', 'dwmapi', 'windowscodecs') {
+            Copy-Item -LiteralPath "$env:SystemRoot\System32\$name.dll" -Destination $beside
+        }
+        Copy-Item -LiteralPath $exe.Rust -Destination "$beside\kram.exe"
+        $exe.Rust = "$beside\kram.exe"
         # A new empty working directory has only the parent row. Do not
         # browse or preview any of the user's files on bare launches.
         $empty = [IO.Directory]::CreateTempSubdirectory('kram-empty-')
@@ -254,4 +266,5 @@ try {
 } finally {
     $file.Dispose()
     Remove-Item -LiteralPath $archive -Force
+    if ($Combined) { Remove-Item -LiteralPath $beside -Recurse -Force }
 }

@@ -672,6 +672,25 @@ pub(crate) struct _RTL_SRWLOCK {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct _SHELLEXECUTEINFOW {
+    pub(crate) cbSize: u32,
+    pub(crate) fMask: u32,
+    pub(crate) hwnd: *mut HWND__,
+    pub(crate) lpVerb: *mut u16,
+    pub(crate) lpFile: *mut u16,
+    pub(crate) lpParameters: *mut u16,
+    pub(crate) lpDirectory: *mut u16,
+    pub(crate) nShow: i32,
+    pub(crate) hInstApp: *mut HINSTANCE__,
+    pub(crate) lpIDList: *mut _ITEMIDLIST,
+    pub(crate) lpClass: *mut u16,
+    pub(crate) hkeyClass: *mut HKEY__,
+    pub(crate) dwHotKey: u32,
+    pub(crate) hIcon: *mut c_void,
+    pub(crate) hProcess: *mut c_void,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct _STARTUPINFOA {
     pub(crate) cb: u32,
     pub(crate) lpReserved: *mut i8,
@@ -2562,6 +2581,7 @@ extern "C" {
     pub(crate) fn GetSystemInfo(arg0: *mut _SYSTEM_INFO);
     pub(crate) fn GetSystemMetrics(arg0: i32) -> i32;
     pub(crate) fn GetSystemTimeAsFileTime(time: *mut _FILETIME);
+    pub(crate) fn GetSystemWindowsDirectoryA(arg0: *mut i8, arg1: u32) -> u32;
     pub(crate) fn GetTempPathW(arg0: u32, arg1: *mut u16) -> u32;
     pub(crate) fn GetTextExtentPoint32W(
         arg0: *mut HDC__,
@@ -2594,6 +2614,8 @@ extern "C" {
         arg2: *mut c_void,
         arg3: usize,
     ) -> i32;
+    pub(crate) fn ILCreateFromPathW(arg0: *mut u16) -> *mut _ITEMIDLIST;
+    pub(crate) fn ILFree(arg0: *mut _ITEMIDLIST);
     pub(crate) fn InitCommonControlsEx(arg0: *mut tagINITCOMMONCONTROLSEX) -> i32;
     pub(crate) fn InitializeConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
     pub(crate) fn InitializeCriticalSection(arg0: *mut _RTL_CRITICAL_SECTION);
@@ -2623,7 +2645,6 @@ extern "C" {
         arg5: u32,
     ) -> *mut c_void;
     pub(crate) fn LoadLibraryExW(arg0: *mut u16, arg1: *mut c_void, arg2: u32) -> *mut HINSTANCE__;
-    pub(crate) fn LoadLibraryW(arg0: *mut u16) -> *mut HINSTANCE__;
     pub(crate) fn LocalFree(arg0: *mut c_void) -> *mut c_void;
     pub(crate) fn MessageBoxW(arg0: *mut HWND__, arg1: *mut u16, arg2: *mut u16, arg3: u32) -> i32;
     pub(crate) fn MoveFileExW(arg0: *mut u16, arg1: *mut u16, arg2: u32) -> i32;
@@ -2758,6 +2779,7 @@ extern "C" {
     pub(crate) fn SendMessageW(arg0: *mut HWND__, arg1: u32, arg2: usize, arg3: isize) -> isize;
     pub(crate) fn SetBkColor(arg0: *mut HDC__, arg1: u32) -> u32;
     pub(crate) fn SetBkMode(arg0: *mut HDC__, arg1: i32) -> i32;
+    pub(crate) fn SetDefaultDllDirectories(arg0: u32) -> i32;
     pub(crate) fn SetEvent(arg0: *mut c_void) -> i32;
     pub(crate) fn SetEndOfFile(file: *mut c_void) -> i32;
     pub(crate) fn SetFilePointerEx(
@@ -2817,6 +2839,7 @@ extern "C" {
         arg4: *mut i8,
         arg5: i32,
     ) -> *mut HINSTANCE__;
+    pub(crate) fn ShellExecuteExW(arg0: *mut _SHELLEXECUTEINFOW) -> i32;
     pub(crate) fn ShellExecuteW(
         arg0: *mut HWND__,
         arg1: *mut u16,
@@ -3047,6 +3070,7 @@ native_layout!(_PROCESS_INFORMATION, 24, 8);
 native_layout!(_RTL_CONDITION_VARIABLE, 8, 8);
 native_layout!(_RTL_CRITICAL_SECTION, 40, 8);
 native_layout!(_RTL_SRWLOCK, 8, 8);
+native_layout!(_SHELLEXECUTEINFOW, 112, 8, lpIDList = 64);
 native_layout!(_STARTUPINFOA, 104, 8);
 native_layout!(_STARTUPINFOW, 104, 8);
 native_layout!(_SYSTEM_INFO, 48, 8);

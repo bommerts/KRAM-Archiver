@@ -482,16 +482,21 @@ unsafe fn free_theme_gdi() {
     }
 }
 
+/// Opens one of Windows' own libraries, from the Windows system folder only.
+pub(crate) unsafe fn gui_system_library(name: *mut u16) -> *mut HINSTANCE__ {
+    LoadLibraryExW(name, ptr::null_mut(), 0x800)
+}
+
 pub(crate) unsafe fn gui_theme_init() {
     memset(&raw mut g_theme as *mut c_void, 0, size_of::<GuiTheme>());
-    s_dwmapi = LoadLibraryW(wide!("dwmapi.dll"));
+    s_dwmapi = gui_system_library(wide!("dwmapi.dll"));
     if !s_dwmapi.is_null() {
         s_dwm_set_attr = core::mem::transmute::<
             Option<unsafe extern "C" fn() -> isize>,
             Option<unsafe extern "C" fn(*mut HWND__, u32, *mut c_void, u32) -> i32>,
         >(GetProcAddress(s_dwmapi, cstr!("DwmSetWindowAttribute")));
     }
-    s_uxtheme = LoadLibraryW(wide!("uxtheme.dll"));
+    s_uxtheme = gui_system_library(wide!("uxtheme.dll"));
     if !s_uxtheme.is_null() {
         s_set_win_theme = core::mem::transmute::<
             Option<unsafe extern "C" fn() -> isize>,

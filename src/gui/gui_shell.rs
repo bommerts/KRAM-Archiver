@@ -164,7 +164,7 @@ unsafe fn winrt_load(api: *mut WinrtApi) -> bool {
     memset(api.cast::<c_void>(), 0, size_of::<WinrtApi>());
     (*api).h_combase = GetModuleHandleW(wide!("combase.dll"));
     if (*api).h_combase.is_null() {
-        (*api).h_combase = LoadLibraryW(wide!("combase.dll"));
+        (*api).h_combase = gui_system_library(wide!("combase.dll"));
         (*api).loaded_combase = !(*api).h_combase.is_null();
     }
     if (*api).h_combase.is_null() {
@@ -498,7 +498,7 @@ unsafe fn is_ext_effective_kram(ext: *mut u16, expected_progid: *mut u16) -> boo
     if !s_resolved {
         let mut h_sh: *mut HINSTANCE__ = GetModuleHandleW(wide!("shlwapi.dll"));
         if h_sh.is_null() {
-            h_sh = LoadLibraryW(wide!("shlwapi.dll"));
+            h_sh = gui_system_library(wide!("shlwapi.dll"));
         }
         if !h_sh.is_null() {
             s_fn = core::mem::transmute::<
@@ -2612,6 +2612,99 @@ unsafe fn unregister_all_file_associations() -> bool {
         ok = false;
     }
     ok
+}
+
+/// The ordinary form of a path that starts with `\\?\`: `C:\x` or `\\server\share\x`.
+pub(crate) fn plain_path(path: &mut [u16]) -> &mut [u16] {
+    const SEP: u16 = b'\\' as u16;
+    if path.len() < 8 || path[..4] != [SEP, SEP, b'?' as u16, SEP] {
+        return path;
+    }
+    if path[5] == b':' as u16 {
+        return &mut path[4..];
+    }
+    if path[4..8] == [b'U' as u16, b'N' as u16, b'C' as u16, SEP] {
+        path[6] = SEP;
+        return &mut path[6..];
+    }
+    path
+}
+
+#[cfg(test)]
+#[test]
+fn complete_paths_get_their_ordinary_form() {
+    for (path, plain) in [
+        ("\\\\?\\C:\\new folder\\x", "C:\\new folder\\x"),
+        ("\\\\?\\UNC\\server\\share\\x", "\\\\server\\share\\x"),
+        ("\\\\?\\Volume{1}\\x", "\\\\?\\Volume{1}\\x"),
+        ("\\\\server\\share\\x", "\\\\server\\share\\x"),
+        ("C:\\x", "C:\\x"),
+        ("\\\\?\\", "\\\\?\\"),
+        ("", ""),
+    ] {
+        let mut wide: std::vec::Vec<u16> = path.encode_utf16().collect();
+        assert_eq!(
+            std::string::String::from_utf16_lossy(plain_path(&mut wide)),
+            plain
+        );
+    }
+}
+
+/// Opens exactly this file or folder. By its name alone Windows prefers a program
+/// beside it: `out.exe` for the folder `out`, `README.exe` for the file `README`.
+pub(crate) unsafe fn gui_shell_open(owner: *mut HWND__, path: *mut i8) {
+    let mut name = [0u16; 4096];
+    let mut full = [0u16; 4096];
+    let cap = full.len() as u32;
+    gui_a2w(path, name.as_mut_ptr(), cap as i32);
+    let n = GetFullPathNameW(name.as_mut_ptr(), cap, full.as_mut_ptr(), ptr::null_mut());
+    if n == 0 || n >= cap {
+        return;
+    }
+    let item = ILCreateFromPathW(plain_path(&mut full).as_mut_ptr());
+    if item.is_null() {
+        return;
+    }
+    let mut open: _SHELLEXECUTEINFOW = core::mem::zeroed();
+    open.cbSize = size_of::<_SHELLEXECUTEINFOW>() as u32;
+    open.fMask = 0x4 | 0x100 | 0x400; // use lpIDList, finish before returning, no error box
+    open.hwnd = owner;
+    open.lpVerb = wide!("open");
+    open.nShow = 1;
+    open.lpIDList = item;
+    ShellExecuteExW(&raw mut open);
+    ILFree(item);
+}
+
+/// Shows this file in its folder, with the Explorer that belongs to Windows.
+pub(crate) unsafe fn gui_shell_show_in_folder(path: *mut i8) {
+    let mut windows = [0i8; 260];
+    let mut explorer = [0i8; 280];
+    let mut select = [0i8; 4112];
+    let n = GetSystemWindowsDirectoryA(windows.as_mut_ptr(), windows.len() as u32);
+    if n == 0 || n >= windows.len() as u32 {
+        return;
+    }
+    snprintf!(
+        explorer.as_mut_ptr(),
+        explorer.len(),
+        cstr!("%s\\explorer.exe"),
+        windows.as_mut_ptr()
+    );
+    snprintf!(
+        select.as_mut_ptr(),
+        select.len(),
+        cstr!("/select,\"%s\""),
+        path
+    );
+    ShellExecuteA(
+        ptr::null_mut(),
+        cstr!("open"),
+        explorer.as_mut_ptr(),
+        select.as_mut_ptr(),
+        ptr::null_mut(),
+        1,
+    );
 }
 
 pub(crate) unsafe fn gui_shell_open_default_apps(owner: *mut HWND__) -> bool {
