@@ -19,13 +19,15 @@ Create an archive from a file or directory.
 Restoring or verifying neural data requires a compatible NVIDIA GPU and the matching model.
 Use \fB--mode max\fR for CPU-only recovery.
 .TP
-.B unpack \fIarchive output_dir\fR
+.B unpack \fIarchive\fR ... \fIoutput_dir\fR
 Extract and checksum-verify all entries from an archive (alias: \fBextract\fR).
+With several archives, each one goes into its own new subfolder of
+\fIoutput_dir\fR, named after the archive without its extension.
 .TP
-.B verify \fIarchive\fR
+.B verify \fIarchive\fR ...
 Verify archive integrity without writing files (alias: \fBtest\fR).
 .TP
-.B info \fIarchive\fR
+.B info \fIarchive\fR ...
 List archive contents, sizes, ratios, and semantic buckets (alias: \fBlist\fR).
 .TP
 .B convert \fIin_archive out_archive\fR [\fB--format\fR ...] [\fB--mode\fR ...]
@@ -33,10 +35,14 @@ Convert between supported archive formats (.kram, .krm, .zip, .rar, .arj).
 .TP
 .B --version
 Display the installed KRAM version.
+.PP
+With several archives, a failure does not stop the others. The exit status is 0
+only if all of them succeeded.
 .SH EXAMPLES
 .EX
 kram pack ./project backup.kram --mode max
 kram verify backup.kram
+kram verify backups/*.kram
 kram unpack backup.kram ./restored
 kram convert legacy.zip shrunk.kram --mode max
 .EE

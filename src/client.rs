@@ -10,8 +10,8 @@ mod detector;
 use detector::*;
 mod util;
 use util::{
-    buf_append, buf_free, buf_init, buf_init_cap, buf_push, buf_reserve, kram_now_sec,
-    kram_open_read, kram_read_file, kram_wpath, ReadHandle,
+    buf_append, buf_free, buf_init, buf_init_cap, buf_push, buf_reserve, kram_mkdir_new,
+    kram_now_sec, kram_open_read, kram_read_file, kram_rmdir_empty, kram_wpath, ReadHandle,
 };
 
 macro_rules! engine_api {
