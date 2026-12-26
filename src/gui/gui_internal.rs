@@ -167,6 +167,7 @@ pub(crate) const WM_ACTIVATE: u32 = 0x0006;
 pub(crate) const WM_ENABLE: u32 = 0x000a;
 pub(crate) const WM_PAINT: u32 = 0x000f;
 pub(crate) const WM_CLOSE: u32 = 0x0010;
+pub(crate) const WM_QUIT: u32 = 0x0012;
 pub(crate) const WM_ERASEBKGND: u32 = 0x0014;
 pub(crate) const WM_SETTINGCHANGE: u32 = 0x001a;
 pub(crate) const WM_DRAWITEM: u32 = 0x002b;
