@@ -18,10 +18,11 @@ impl Drop for PreviewSession {
 // The desktop only holds the pointer. A null pointer is an empty option.
 type Slot = Option<Box<PreviewSession>>;
 
-// How much a session can keep: a few decoded KRAM blocks, or the dictionary
-// of a solid RAR.
-pub(crate) fn kram_preview_limit() -> u64 {
-    12 << 20
+// How much a session can keep. 80 MiB hold the largest solid KRAM archive, or
+// a 64 MiB RAR dictionary with its headers. With little free memory, the limit
+// is an eighth of it, but at least 32 MiB.
+pub(crate) unsafe fn kram_preview_limit() -> u64 {
+    u64::from(kram_work_mib(80)) << 20
 }
 
 // Read one listed entry. As long as the archive is the listed file, go
@@ -80,6 +81,14 @@ pub(crate) unsafe fn kram_preview_read(
     };
     kram_input_close(&raw mut input);
     ok
+}
+
+// Called after some time without a preview. A few decoded blocks can stay.
+pub(crate) unsafe fn kram_preview_trim(session: *mut *mut c_void) {
+    if let Some(s) = &mut *session.cast::<Slot>() {
+        s.solid = None;
+        reader_trim(&raw mut s.krm, 12 << 20);
+    }
 }
 
 pub(crate) unsafe fn kram_preview_close(session: *mut *mut c_void) {
@@ -392,6 +401,41 @@ mod tests {
                 desktop.list();
                 assert!(desktop.read(i).is_none(), "format {fmt}");
             }
+        }
+    }
+
+    // A solid block takes long to decode, so the next preview uses it again.
+    #[test]
+    fn decoded_blocks_stay_until_the_session_is_idle() {
+        // Random letters pack well enough and are never stored as a table.
+        let text = |mut seed: u32| -> Vec<u8> {
+            core::iter::repeat_with(|| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                b'a' + (seed >> 28) as u8
+            })
+            .take(7 << 20)
+            .collect()
+        };
+        let files = [text(1), text(2), text(3)];
+        unsafe {
+            let mut desktop = Desktop::new(
+                ARC_FMT_KRM,
+                &[("1.txt", &files[0]), ("2.txt", &files[1]), ("3.txt", &files[2])],
+            );
+            let rows = ["1.txt", "2.txt", "3.txt"].map(|name| desktop.find(name));
+            for (i, data) in rows.into_iter().zip(&files) {
+                assert!(desktop.read(i).as_ref() == Some(data));
+            }
+            let held = desktop.session().krm.held;
+            assert!(held > 20 << 20 && held <= kram_preview_limit(), "{held}");
+            // A stopped preview loads nothing. It can only use what is there.
+            desktop.stop = 1;
+            assert!(desktop.read(rows[1]).as_ref() == Some(&files[1]));
+            kram_preview_trim(&raw mut desktop.session);
+            assert_eq!(desktop.session().krm.held, 0);
+            assert!(desktop.read(rows[1]).is_none());
+            desktop.stop = 0;
+            assert!(desktop.read(rows[1]).as_ref() == Some(&files[1]));
         }
     }
 

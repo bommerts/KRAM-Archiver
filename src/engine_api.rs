@@ -15,6 +15,7 @@ engine_api! {
     fn kram_arc_listing_free(listing: *mut KramArcListing);
     fn kram_preview_read(session: *mut *mut c_void, path: *mut i8, at: *const KramPreviewAt,
         held: bool, stop: *const i32, output: *mut KramBuf) -> bool;
+    fn kram_preview_trim(session: *mut *mut c_void);
     fn kram_preview_close(session: *mut *mut c_void);
     fn kram_neural_available() -> bool;
     fn kram_neural_shutdown();

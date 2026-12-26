@@ -20,6 +20,7 @@ const LVN_KEYDOWN: u32 = (-155i32) as u32;
 const KRAM_PATH_CAP: i32 = 4096;
 const MAX_PATH: i32 = 260;
 const PREVIEW_TIMER: usize = 1;
+const PREVIEW_IDLE_TIMER: usize = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2001,6 +2002,7 @@ unsafe fn service_preview(st: *mut MainState) {
                 return;
             }
             (*st).preview_busy = false;
+            SetTimer((*st).hwnd, PREVIEW_IDLE_TIMER, 30000u32, None);
             if (*st).discard_preview {
                 clear_preview_file(p);
                 kram_preview_close(&raw mut (*p).session);
@@ -5893,6 +5895,12 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
         WM_TIMER => {
             if wp == PREVIEW_TIMER {
                 service_preview(st);
+            } else if wp == PREVIEW_IDLE_TIMER {
+                // Nobody looked at another file for 30 seconds.
+                KillTimer(hwnd, PREVIEW_IDLE_TIMER);
+                if !(*st).preview_busy {
+                    kram_preview_trim(&raw mut (*st).preview.session);
+                }
             }
         }
         WM_SIZE => {
