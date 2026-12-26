@@ -409,6 +409,17 @@ try {
             }
         }
         if (Get-ChildItem $denied -Force) { throw 'Wrote to a folder without permission' }
+        # Windows only says "path not found" about most paths that are too long.
+        foreach ($length in 246, 255, 300) {
+            $long = $root
+            while ($long.Length -lt $length) { $long += '/' + 'x' * [Math]::Min(100, $length - $long.Length - 1) }
+            foreach ($run in @('pack', $busy, "$long/a.krm"), @('unpack', "$root/there.zip", $long)) {
+                $message = Invoke-KramTest $run 1
+                if ([regex]::Matches($message, '(?m)^Error: the path is too long: ').Count -ne 1) {
+                    throw "Expected a path that is too long from $run. $message"
+                }
+            }
+        }
     }
 
     # Stored v3 manifest with one bucket whose offset is past its payload.

@@ -749,6 +749,25 @@ pub(crate) unsafe fn noted(ok: bool) -> bool {
     ok
 }
 
+// The same for a call that needs a path. Windows mostly says "path not found"
+// about one that is too long.
+#[cfg(windows)]
+unsafe fn noted_path(ok: bool, path: *mut u16) -> bool {
+    const PATH_NOT_FOUND: u32 = 3;
+    const FILENAME_EXCED_RANGE: u32 = 206;
+    const MAX_PATH: u32 = 260; // with the zero at the end
+    if !ok {
+        let error = GetLastError();
+        let full = GetFullPathNameW(path, 0, ptr::null_mut(), ptr::null_mut());
+        SetLastError(if error == PATH_NOT_FOUND && full > MAX_PATH {
+            FILENAME_EXCED_RANGE
+        } else {
+            error
+        });
+    }
+    noted(ok)
+}
+
 // Plain words for the errors that people can do something about.
 fn write_error_reason(error: u32) -> *mut i8 {
     #[cfg(windows)]
@@ -759,6 +778,8 @@ fn write_error_reason(error: u32) -> *mut i8 {
         19 => cstr!("the disk is write protected"),
         // ERROR_ACCESS_DENIED
         5 => cstr!("no permission to write"),
+        // ERROR_FILENAME_EXCED_RANGE
+        206 => cstr!("the path is too long"),
         _ if connection_lost(error) => cstr!("the connection to the server was lost"),
         _ => cstr!("cannot write (Windows error %u)"),
     };
@@ -767,6 +788,7 @@ fn write_error_reason(error: u32) -> *mut i8 {
         libc::ENOSPC | libc::EDQUOT => cstr!("the disk is full"),
         libc::EROFS => cstr!("the disk is write protected"),
         libc::EACCES | libc::EPERM => cstr!("no permission to write"),
+        libc::ENAMETOOLONG => cstr!("the path is too long"),
         _ => cstr!("cannot write (system error %u)"),
     }
 }
@@ -923,7 +945,7 @@ unsafe fn mkdir_wide(path: *mut u16) -> bool {
             return true;
         }
         if GetLastError() != 183u32 {
-            return noted(false);
+            return noted_path(false, path);
         }
         attr = GetFileAttributesW(path);
     }
@@ -1029,7 +1051,7 @@ pub(crate) unsafe fn kram_mkdir_new(path: *mut i8) -> bool {
             if CreateDirectoryW(wide.as_mut_ptr(), ptr::null_mut()) != 0 {
                 return true;
             }
-            GetLastError() == 183u32 || noted(false)
+            GetLastError() == 183u32 || noted_path(false, wide.as_mut_ptr())
         }
     };
     #[cfg(target_os = "linux")]
@@ -1427,7 +1449,7 @@ unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool 
                 guarded = false;
             }
         }
-        noted(false);
+        noted_path(false, wide.as_mut_ptr());
         tell_write_error(path);
         return false;
     }
@@ -1556,27 +1578,27 @@ pub(crate) unsafe fn kram_output_finish_checked(
         ok = verify((*out).temp.as_mut_ptr(), ctx);
     }
     if ok {
-        ok = if !(*out).guard.is_null() {
-            keep_guarded(&mut (*out).guard, (*out).path)
+        let mut temp: [u16; 4096] = [0; 4096];
+        let mut dest: [u16; 4096] = [0; 4096];
+        ok = kram_wpath(
+            &raw mut (*out).temp as *mut i8,
+            &raw mut temp as *mut u16,
+            KRAM_PATH_CAP as usize,
+        ) && kram_wpath(
+            (*out).path,
+            &raw mut dest as *mut u16,
+            KRAM_PATH_CAP as usize,
+        ) && if (*out).guard.is_null() {
+            MoveFileExW(temp.as_mut_ptr(), dest.as_mut_ptr(), 8u32) != 0
         } else {
-            let mut temp: [u16; 4096] = [0; 4096];
-            let mut dest: [u16; 4096] = [0; 4096];
-            kram_wpath(
-                &raw mut (*out).temp as *mut i8,
-                &raw mut temp as *mut u16,
-                KRAM_PATH_CAP as usize,
-            ) && kram_wpath(
-                (*out).path,
-                &raw mut dest as *mut u16,
-                KRAM_PATH_CAP as usize,
-            ) && MoveFileExW(temp.as_mut_ptr(), dest.as_mut_ptr(), 8u32) != 0
+            keep_guarded(&mut (*out).guard, (*out).path)
         };
         // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS: the name was still free when
         // this file was opened.
         if !ok && matches!(GetLastError(), 80 | 183) {
             tell_exists((*out).path);
         } else {
-            noted(ok);
+            noted_path(ok, dest.as_mut_ptr());
         }
     }
     if !ok {
@@ -2062,6 +2084,7 @@ fn a_failed_write_has_a_plain_reason() {
         (&[39, 112][..], "the disk is full"),
         (&[19], "the disk is write protected"),
         (&[5], "no permission to write"),
+        (&[206], "the path is too long"),
         (&[59, 64, 121, 1231], "the connection to the server was lost"),
         (&[3, 32, 1117], "cannot write (Windows error %u)"),
     ] {
