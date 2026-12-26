@@ -179,6 +179,12 @@ pub(crate) struct KramInList {
     pub(crate) items: *mut KramInFile,
     pub(crate) count: usize,
     pub(crate) cap: usize,
+    // At least one input is on a network drive.
+    pub(crate) remote: bool,
+    // Used only while several threads look for files on a share: where to leave
+    // folders for later, and the number of entries that all of them have found.
+    pub(crate) folders: *mut KramInList,
+    pub(crate) total: *const core::sync::atomic::AtomicUsize,
 }
 
 #[repr(C)]

@@ -72,25 +72,31 @@ unsafe fn zip_write_bytes(
     true
 }
 
+// The bytes stay in the slot until they are compressed.
+unsafe extern "C" fn pipe_zip_read(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
+    let file = &*(*(*arg.cast::<ZipPackCtx>()).list).items.add(i);
+    let raw = &mut (*slot.cast::<ZipPackWork>()).comp;
+    if !read_input(file, raw) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error compressing file for ZIP: %s\n"),
+            file.full_path
+        );
+        return false;
+    }
+    true
+}
+
 unsafe extern "C" fn pipe_zip_compress(
-    i: usize,
+    _i: usize,
     slot: *mut c_void,
     held_bytes: *mut u64,
     arg: *mut c_void,
 ) -> bool {
     let ctx: *mut ZipPackCtx = arg.cast::<ZipPackCtx>();
     let w: *mut ZipPackWork = slot.cast::<ZipPackWork>();
+    let mut raw = (*w).comp;
     buf_init(&raw mut (*w).comp);
-    let mut raw = KramBuf::EMPTY;
-    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error compressing file for ZIP: %s\n"),
-            (*(*(*ctx).list).items.wrapping_add(i)).full_path
-        );
-        buf_free(&raw mut raw);
-        return false;
-    }
     (*w).raw_size = raw.len as u64;
     (*w).crc = kram_crc32(raw.data, raw.len);
     (*w).method = 0u16;
@@ -418,6 +424,8 @@ pub(crate) unsafe fn zip_arc_pack_list(
         costs,
         kram_format_budget(192u32),
         SlotOps {
+            remote: fl.remote,
+            read: pipe_zip_read,
             produce: pipe_zip_compress,
             emit: pipe_zip_emit,
             cleanup: pipe_zip_free,

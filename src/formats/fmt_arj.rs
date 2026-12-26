@@ -1239,25 +1239,31 @@ unsafe fn arj_write_header(
     *out = KramBuf::from_vec(header);
 }
 
+// The bytes stay in the slot until they are compressed.
+unsafe extern "C" fn pipe_arj_read(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
+    let file = &*(*(*arg.cast::<ArjPackCtx>()).list).items.add(i);
+    let raw = &mut (*slot.cast::<ArjPackWork>()).comp;
+    if !read_input(file, raw) || raw.len > u32::MAX as usize {
+        fprintf!(
+            error_stream(),
+            cstr!("Error compressing file for ARJ: %s\n"),
+            file.full_path
+        );
+        return false;
+    }
+    true
+}
+
 unsafe extern "C" fn pipe_arj_compress(
-    i: usize,
+    _i: usize,
     slot: *mut c_void,
     held_bytes: *mut u64,
     arg: *mut c_void,
 ) -> bool {
     let ctx: *mut ArjPackCtx = arg.cast::<ArjPackCtx>();
     let w: *mut ArjPackWork = slot.cast::<ArjPackWork>();
+    let mut raw = (*w).comp;
     buf_init(&raw mut (*w).comp);
-    let mut raw = KramBuf::EMPTY;
-    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) || raw.len > u32::MAX as usize {
-        fprintf!(
-            error_stream(),
-            cstr!("Error compressing file for ARJ: %s\n"),
-            (*(*(*ctx).list).items.wrapping_add(i)).full_path
-        );
-        buf_free(&raw mut raw);
-        return false;
-    }
     (*w).raw_size = raw.len as u32;
     (*w).crc = kram_crc32(raw.data, raw.len);
     (*w).method = 0u8;
@@ -1401,6 +1407,8 @@ pub(crate) unsafe fn arj_arc_pack_list(
             costs,
             kram_format_budget(192u32),
             SlotOps {
+                remote: fl.remote,
+                read: pipe_arj_read,
                 produce: pipe_arj_compress,
                 emit: pipe_arj_emit,
                 cleanup: pipe_arj_free,

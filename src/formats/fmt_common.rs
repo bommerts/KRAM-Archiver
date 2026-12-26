@@ -1,6 +1,10 @@
 use crate::*;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 const KRAM_MAX_FILES: u32 = 500000;
 const KRAM_PATH_CAP: i32 = 4096;
+// A thread that finds more folders than this on a share walks through them at
+// once. The list of folders to look into later cannot grow without limit.
+const MAX_WAITING_FOLDERS: usize = if cfg!(test) { 12 } else { 1 << 16 };
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -258,6 +262,67 @@ pub(crate) unsafe fn kram_crc32_update(crc: u32, data: *mut u8, len: usize) -> u
 }
 
 #[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use std::{ffi::CString, fs, string::String, vec::Vec};
+
+    // Everything the walk found, in the order of the finished list.
+    unsafe fn walk(inputs: &[CString], remote: bool) -> Option<Vec<(String, String, u64, u32)>> {
+        let paths: Vec<_> = inputs.iter().map(|p| p.as_ptr().cast_mut()).collect();
+        let mut list: KramInList = core::mem::zeroed();
+        let ok = if remote {
+            collect_remote(&paths, &mut list)
+        } else {
+            kram_collect_inputs_multi(&paths, &mut list)
+        };
+        assert!(!list.remote && list.folders.is_null());
+        let text = |p| String::from(core::ffi::CStr::from_ptr(p).to_str().unwrap());
+        let files = (0..list.count).map(|i| {
+            let file = &*list.items.add(i);
+            let full = text(file.full_path);
+            (text(file.rel_path), full, file.size, file.mtime_unix)
+        });
+        let mut files: Vec<_> = files.collect();
+        kram_in_list_free(&mut list);
+        files.sort();
+        ok.then_some(files)
+    }
+
+    #[test]
+    fn a_share_lists_the_same_files_as_a_local_folder() {
+        let root = std::env::temp_dir().join(std::format!("kram-walk-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for i in 0..40 {
+            let dir = root.join(std::format!("a{}/b{}/c", i % 7, i % 3));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(std::format!("{i}.txt")), &[7u8; 50][..i]).unwrap();
+        }
+        fs::create_dir(root.join("empty")).unwrap();
+        fs::write(root.join("top.txt"), "top").unwrap();
+        let input = |name: &str| CString::new(root.join(name).to_str().unwrap()).unwrap();
+        unsafe {
+            for inputs in [
+                &[input("")][..],
+                &[input("top.txt")],
+                &[input("a1"), input("top.txt"), input("a2/b1"), input("a3")],
+            ] {
+                let local = walk(inputs, false).unwrap();
+                assert!(!local.is_empty());
+                assert_eq!(walk(inputs, true).unwrap(), local);
+            }
+            // A missing or an empty input fails as a whole on both ways.
+            for bad in ["empty", "missing", "top.txt/x"] {
+                for inputs in [&[input(bad)][..], &[input("a1"), input(bad), input("a2")]] {
+                    assert!(walk(inputs, false).is_none());
+                    assert!(walk(inputs, true).is_none());
+                }
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod checksum_tests {
     use super::*;
     #[test]
@@ -311,7 +376,12 @@ unsafe fn in_list_push_ts(
     mtime_unix: u32,
     dos_time: u32,
 ) -> bool {
-    if (*fl).count >= KRAM_MAX_FILES as usize {
+    let total = if (*fl).total.is_null() {
+        (*fl).count
+    } else {
+        (*(*fl).total).fetch_add(1, Relaxed)
+    };
+    if total >= KRAM_MAX_FILES as usize {
         return false;
     }
     if (*fl).count == (*fl).cap {
@@ -387,6 +457,11 @@ unsafe fn collect_child(
                 (*info).mtime_unix,
                 (*info).dos_time,
             )) as i32
+    } else if !(*fl).folders.is_null()
+        && (*(*(*fl).folders).total).load(Relaxed) < MAX_WAITING_FOLDERS
+    {
+        let depth = u64::from(depth + 1);
+        in_list_push_ts((*fl).folders, path.wrapping_add(a), path, depth, 0, 0) as i32
     } else {
         collect_item(path, path.wrapping_add(a), fl, depth + 1u32) as i32
     }) != 0;
@@ -569,6 +644,130 @@ unsafe extern "C" fn cmp_in_file(a: *mut c_void, b: *mut c_void) -> i32 {
     strcmp(left, right)
 }
 
+// One level of the walk below. A place is an input or a folder. It has its
+// depth instead of a size, and the number of its input instead of a time.
+struct Walk {
+    places: *const KramInFile,
+    found: *mut [KramInList; 2],
+    files: AtomicUsize,
+    folders: AtomicUsize,
+    failed: AtomicUsize,
+}
+
+unsafe extern "C" fn walk_place(i: usize, arg: *mut c_void) {
+    let walk = &*arg.cast::<Walk>();
+    // Do not ask a lost server about all the other folders as well.
+    if walk.failed.load(Relaxed) != usize::MAX {
+        return;
+    }
+    let place = &*walk.places.add(i);
+    let [files, folders] = &mut *walk.found.add(i);
+    files.total = &raw const walk.files;
+    folders.total = &raw const walk.folders;
+    files.folders = folders;
+    if !collect_item(place.full_path, place.rel_path, files, place.size as u32) {
+        walk.failed.fetch_min(i, Relaxed);
+    }
+}
+
+unsafe fn in_list_append(to: &mut KramInList, from: &mut KramInList) -> bool {
+    if from.count == 0 {
+        return true;
+    }
+    let count = to.count + from.count;
+    if count > to.cap {
+        let cap = count.max(to.cap * 2);
+        let items = realloc(to.items.cast(), cap * size_of::<KramInFile>());
+        if items.is_null() {
+            return false;
+        }
+        to.items = items.cast();
+        to.cap = cap;
+    }
+    ptr::copy_nonoverlapping(from.items, to.items.add(to.count), from.count);
+    to.count = count;
+    from.count = 0;
+    true
+}
+
+// A share takes a while for each answer but can work on many at once. Look at
+// all inputs side by side, then at all of their folders, and so on downwards.
+// The finished list is sorted, so the order in which files turn up is free.
+unsafe fn collect_remote(inputs: &[*mut i8], out: &mut KramInList) -> bool {
+    let mut places: KramInList = core::mem::zeroed();
+    let mut failed = None;
+    for (i, &path) in inputs.iter().enumerate() {
+        if path.is_null() || *path == 0 {
+            kram_in_list_free(&raw mut places);
+            return false;
+        }
+        let prefix = if inputs.len() == 1 {
+            cstr!("")
+        } else {
+            kram_get_basename(path)
+        };
+        if !in_list_push_ts(&mut places, prefix, path, 0, i as u32, 0) {
+            failed = Some(i);
+            break;
+        }
+    }
+    let mut files_in = alloc::vec![0; inputs.len()];
+    while places.count != 0 && failed.is_none() {
+        let mut found = alloc::vec![[core::mem::zeroed::<KramInList>(); 2]; places.count];
+        let walk = Walk {
+            places: places.items,
+            found: found.as_mut_ptr(),
+            files: AtomicUsize::new(out.count),
+            folders: AtomicUsize::new(0),
+            failed: AtomicUsize::new(usize::MAX),
+        };
+        kram_parallel_read(
+            true,
+            places.count,
+            0,
+            walk_place,
+            (&raw const walk).cast_mut().cast(),
+        );
+        let mut bad = walk.failed.load(Relaxed);
+        let mut next: KramInList = core::mem::zeroed();
+        for (i, [files, folders]) in found.iter_mut().enumerate() {
+            let input = (*places.items.add(i)).mtime_unix;
+            files_in[input as usize] += files.count;
+            for j in 0..folders.count {
+                (*folders.items.add(j)).mtime_unix = input;
+            }
+            if !in_list_append(out, files) || !in_list_append(&mut next, folders) {
+                bad = bad.min(i);
+            }
+            kram_in_list_free(files);
+            kram_in_list_free(folders);
+        }
+        if bad != usize::MAX {
+            let place = &*places.items.add(bad);
+            if place.size != 0 {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Cannot include input: %s\n"),
+                    place.full_path
+                );
+            }
+            failed = Some(place.mtime_unix as usize);
+        }
+        kram_in_list_free(&raw mut places);
+        places = next;
+    }
+    kram_in_list_free(&raw mut places);
+    let Some(i) = failed.or_else(|| files_in.iter().position(|&n| n == 0)) else {
+        return true;
+    };
+    fprintf!(
+        error_stream(),
+        cstr!("Cannot include input or no files found: %s\n"),
+        inputs[i]
+    );
+    false
+}
+
 pub(crate) unsafe fn kram_collect_inputs(input_path: *mut i8, out: *mut KramInList) -> bool {
     kram_collect_inputs_multi(&[input_path], out)
 }
@@ -579,6 +778,15 @@ pub(crate) unsafe fn kram_collect_inputs_multi(
 ) -> bool {
     memset(out.cast::<c_void>(), 0, size_of::<KramInList>());
     'fail: {
+        let remote = input_paths
+            .iter()
+            .any(|&path| !path.is_null() && on_network_drive(path));
+        (*out).remote = remote;
+        if remote && !collect_remote(input_paths, &mut *out) {
+            break 'fail;
+        }
+        // Nothing is left to look for if that was a share.
+        let input_paths: &[*mut i8] = if remote { &[] } else { input_paths };
         for &path in input_paths {
             if path.is_null() || *path == 0 {
                 break 'fail;

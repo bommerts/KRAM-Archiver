@@ -2462,6 +2462,7 @@ extern "C" {
     ) -> i32;
     pub(crate) fn GetDlgCtrlID(arg0: *mut HWND__) -> i32;
     pub(crate) fn GetDlgItem(arg0: *mut HWND__, arg1: i32) -> *mut HWND__;
+    pub(crate) fn GetDriveTypeW(arg0: *mut u16) -> u32;
     pub(crate) fn GetEnvironmentVariableA(arg0: *mut i8, arg1: *mut i8, arg2: u32) -> u32;
     pub(crate) fn GetEnvironmentVariableW(arg0: *mut u16, arg1: *mut u16, arg2: u32) -> u32;
     pub(crate) fn GetFileAttributesA(arg0: *mut i8) -> u32;
@@ -2479,6 +2480,12 @@ extern "C" {
         arg3: u32,
     ) -> i32;
     pub(crate) fn GetFocus() -> *mut HWND__;
+    pub(crate) fn GetFullPathNameW(
+        arg0: *mut u16,
+        arg1: u32,
+        arg2: *mut u16,
+        arg3: *mut *mut u16,
+    ) -> u32;
     pub(crate) fn GetIconInfo(arg0: *mut HICON__, arg1: *mut _ICONINFO) -> i32;
     pub(crate) fn GetKeyState(arg0: i32) -> i16;
     pub(crate) fn GetLastError() -> u32;
@@ -2760,6 +2767,7 @@ extern "C" {
     ) -> u32;
     pub(crate) fn WaitForSingleObject(arg0: *mut c_void, arg1: u32) -> u32;
     pub(crate) fn WakeAllConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
+    pub(crate) fn WakeConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
     pub(crate) fn WideCharToMultiByte(
         arg0: u32,
         arg1: u32,

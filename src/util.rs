@@ -552,6 +552,121 @@ pub(crate) unsafe fn kram_wpath(path: *mut i8, wide: *mut u16, cap: usize) -> bo
     MultiByteToWideChar(65001u32, 8u32, path, -1, wide, cap as i32) > 0
 }
 
+// A file server answers many requests at once as fast as one, so work on a
+// share is planned differently. This looks only at the path and at the list of
+// drives on this PC. It sends nothing and cannot hang on a lost server.
+#[cfg(windows)]
+pub(crate) unsafe fn on_network_drive(path: *mut i8) -> bool {
+    const SEP: u16 = b'\\' as u16;
+    const DRIVE_REMOTE: u32 = 4;
+    let mut name = [0; KRAM_PATH_CAP as usize];
+    let mut full = [0; KRAM_PATH_CAP as usize];
+    if !kram_wpath(path, name.as_mut_ptr(), name.len()) {
+        return false;
+    }
+    let cap = full.len() as u32;
+    let n = GetFullPathNameW(name.as_mut_ptr(), cap, full.as_mut_ptr(), ptr::null_mut());
+    if n < 3 || n >= cap {
+        return false;
+    }
+    if full[..2] == [SEP, SEP] {
+        // Names such as \\?\C:\ and \\.\C:\ keep the ordinary plan.
+        return full[2] != b'?' as u16 && full[2] != b'.' as u16;
+    }
+    full[3] = 0; // only the root, such as C:\
+    GetDriveTypeW(full.as_mut_ptr()) == DRIVE_REMOTE
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn on_network_drive(_path: *mut i8) -> bool {
+    false
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn network_drives_are_recognized_by_name() {
+    let remote = |path: &core::ffi::CStr| unsafe { on_network_drive(path.as_ptr().cast_mut()) };
+    assert!(remote(c"\\\\server\\share\\folder\\file.txt"));
+    assert!(remote(c"//server/share"));
+    let system = std::format!("{}\\folder\0", std::env::var("SystemDrive").unwrap());
+    for path in [
+        core::ffi::CStr::from_bytes_with_nul(system.as_bytes()).unwrap(),
+        c"\\\\?\\C:\\folder",
+        c"\\\\.\\C:",
+        c"",
+    ] {
+        assert!(!remote(path), "{path:?}");
+    }
+}
+
+// Windows keeps a file on a share open for about 10 seconds after it was
+// closed, and a server may limit how many files are open at once. Reading many
+// small files can reach that limit. Give Windows time to let some of them go.
+// If that did not help one file, the many others do not wait as well.
+#[cfg(windows)]
+unsafe fn wait_for_full_server(waited: &mut u32) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const TOO_MANY_OPEN_FILES: u32 = 4;
+    const STEP: u32 = 250;
+    const LONGEST: u32 = 80 * STEP;
+    static NO_WAIT_UNTIL: AtomicU64 = AtomicU64::new(0);
+    if GetLastError() != TOO_MANY_OPEN_FILES {
+        return false;
+    }
+    let now = GetTickCount64();
+    if *waited >= LONGEST {
+        NO_WAIT_UNTIL.store(now + u64::from(LONGEST), Relaxed);
+    }
+    if now < NO_WAIT_UNTIL.load(Relaxed) {
+        return false;
+    }
+    Sleep(STEP);
+    *waited += STEP;
+    true
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn wait_for_full_server(_waited: &mut u32) -> bool {
+    false
+}
+
+// For the files that are packed. All others are opened without waiting for a
+// full server, because the window also opens some and must not freeze.
+pub(crate) unsafe fn kram_open_input(path: *mut i8) -> *mut _iobuf {
+    let mut waited = 0;
+    loop {
+        let file = kram_open_read(path);
+        if !file.is_null() || !wait_for_full_server(&mut waited) {
+            return file;
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_a_full_server_is_asked_again() {
+    extern "system" {
+        fn SetLastError(error: u32);
+    }
+    unsafe {
+        let mut waited = 0;
+        // Not found, access denied, in use, no such server, connection lost.
+        for other in [2, 5, 32, 53, 64] {
+            SetLastError(other);
+            assert!(!wait_for_full_server(&mut waited));
+        }
+        assert_eq!(waited, 0);
+        SetLastError(4);
+        assert!(wait_for_full_server(&mut waited));
+        // It gives up in the end, also for the next file, and the reason stays.
+        waited *= 80;
+        SetLastError(4);
+        assert!(!wait_for_full_server(&mut waited));
+        assert!(!wait_for_full_server(&mut 0));
+        assert_eq!(GetLastError(), 4);
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
     let mut wide: [u16; 4096] = [0; 4096];
@@ -580,15 +695,21 @@ pub(crate) unsafe fn read_input(file: &KramInFile, out: &mut KramBuf) -> bool {
         if !kram_wpath(file.full_path, path.as_mut_ptr(), path.len()) {
             return false;
         }
-        let handle = CreateFileW(
-            path.as_mut_ptr(),
-            READ,
-            SHARE_READ_WRITE,
-            ptr::null_mut(),
-            OPEN_EXISTING,
-            0,
-            ptr::null_mut(),
-        );
+        let mut waited = 0;
+        let handle = loop {
+            let handle = CreateFileW(
+                path.as_mut_ptr(),
+                READ,
+                SHARE_READ_WRITE,
+                ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            );
+            if handle != -1isize as *mut c_void || !wait_for_full_server(&mut waited) {
+                break handle;
+            }
+        };
         if handle == -1isize as *mut c_void {
             return false;
         }
