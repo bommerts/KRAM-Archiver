@@ -2769,6 +2769,7 @@ extern "C" {
         arg7: *mut *mut HKEY__,
         arg8: *mut u32,
     ) -> i32;
+    pub(crate) fn RegDeleteKeyW(arg0: *mut HKEY__, arg1: *mut u16) -> i32;
     pub(crate) fn RegDeleteTreeW(arg0: *mut HKEY__, arg1: *mut u16) -> i32;
     pub(crate) fn RegDeleteValueW(arg0: *mut HKEY__, arg1: *mut u16) -> i32;
     pub(crate) fn RegEnumKeyExW(
@@ -2787,6 +2788,20 @@ extern "C" {
         arg2: u32,
         arg3: u32,
         arg4: *mut *mut HKEY__,
+    ) -> i32;
+    pub(crate) fn RegQueryInfoKeyW(
+        arg0: *mut HKEY__,
+        arg1: *mut u16,
+        arg2: *mut u32,
+        arg3: *mut u32,
+        arg4: *mut u32,
+        arg5: *mut u32,
+        arg6: *mut u32,
+        arg7: *mut u32,
+        arg8: *mut u32,
+        arg9: *mut u32,
+        arg10: *mut u32,
+        arg11: *mut _FILETIME,
     ) -> i32;
     pub(crate) fn RegQueryValueExW(
         arg0: *mut HKEY__,

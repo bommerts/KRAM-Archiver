@@ -438,6 +438,67 @@ unsafe fn reg_delete_tree_ok(root: *mut HKEY__, subkey: *mut u16) -> bool {
     rc == 0 || rc == 2 || rc == 3
 }
 
+// Remove a registry key only when it has no values and no subkeys left.
+unsafe fn reg_delete_empty_key(root: *mut HKEY__, subkey: *mut u16) {
+    let mut hk: *mut HKEY__ = ptr::null_mut::<HKEY__>();
+    if RegOpenKeyExW(root, subkey, 0u32, 1u32, &raw mut hk) != 0 {
+        return;
+    }
+    let mut subkeys: u32 = 0u32;
+    let mut values: u32 = 0u32;
+    let rc: i32 = RegQueryInfoKeyW(
+        hk,
+        ptr::null_mut::<u16>(),
+        ptr::null_mut::<u32>(),
+        ptr::null_mut::<u32>(),
+        &raw mut subkeys,
+        ptr::null_mut::<u32>(),
+        ptr::null_mut::<u32>(),
+        &raw mut values,
+        ptr::null_mut::<u32>(),
+        ptr::null_mut::<u32>(),
+        ptr::null_mut::<u32>(),
+        ptr::null_mut::<_FILETIME>(),
+    );
+    RegCloseKey(hk);
+    if rc == 0 && subkeys == 0 && values == 0 {
+        RegDeleteKeyW(root, subkey);
+    }
+}
+
+// Remove empty SystemFileAssociations parent keys left after removing KRAM_Extract.
+unsafe fn prune_empty_archive_menu_parents(root: *mut HKEY__, classes_key: *mut u16) {
+    let mut sfa: [u16; 256] = [0; 256];
+    let _ = swprintf!(
+        &raw mut sfa as *mut u16,
+        256usize,
+        wide!("%s\\SystemFileAssociations"),
+        classes_key
+    );
+    for i in 0..5 {
+        let d: *mut KramAssocDef =
+            (&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize);
+        let mut sfa_ext: [u16; 256] = [0; 256];
+        let mut sfa_shell: [u16; 256] = [0; 256];
+        let _ = swprintf!(
+            &raw mut sfa_ext as *mut u16,
+            256usize,
+            wide!("%s\\%s"),
+            &raw mut sfa as *mut u16,
+            (*d).ext
+        );
+        let _ = swprintf!(
+            &raw mut sfa_shell as *mut u16,
+            256usize,
+            wide!("%s\\shell"),
+            &raw mut sfa_ext as *mut u16
+        );
+        reg_delete_empty_key(root, sfa_shell.as_mut_ptr());
+        reg_delete_empty_key(root, sfa_ext.as_mut_ptr());
+    }
+    reg_delete_empty_key(root, sfa.as_mut_ptr());
+}
+
 unsafe fn reg_set_none(root: *mut HKEY__, subkey: *mut u16, name: *mut u16) -> bool {
     let mut hk: *mut HKEY__ = ptr::null_mut::<HKEY__>();
     if RegCreateKeyExW(
@@ -2580,6 +2641,14 @@ unsafe fn unregister_all_file_associations() -> bool {
                 }
             }
         }
+        reg_delete_empty_key(
+            18446744071562067969usize as *mut HKEY__,
+            ek_owp.as_mut_ptr(),
+        );
+        reg_delete_empty_key(
+            18446744071562067969usize as *mut HKEY__,
+            ek.as_mut_ptr(),
+        );
     }
     let mut progids: [*mut u16; 4] = [
         wide!("Software\\Classes\\KRAM.Archive"),
@@ -2647,6 +2716,105 @@ fn complete_paths_get_their_ordinary_form() {
             std::string::String::from_utf16_lossy(plain_path(&mut wide)),
             plain
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_archive_menu_parents_are_pruned_safely() {
+    let hkcu = 18446744071562067969usize as *mut HKEY__;
+    let root = format!(
+        "Software\\KRAM_UnitTest_{}",
+        std::process::id()
+    );
+    let to_wide = |s: &str| -> std::vec::Vec<u16> {
+        s.encode_utf16().chain(core::iter::once(0u16)).collect()
+    };
+    let mut root_w = to_wide(&root);
+    let mut classes_w = to_wide(&format!("{root}\\Classes"));
+    let mut kram_extract_w = to_wide(&format!(
+        "{root}\\Classes\\SystemFileAssociations\\.kram\\shell\\KRAM_Extract"
+    ));
+    let mut kram_sfa_w = to_wide(&format!(
+        "{root}\\Classes\\SystemFileAssociations\\.kram"
+    ));
+    let mut krm_extract_w = to_wide(&format!(
+        "{root}\\Classes\\SystemFileAssociations\\.krm\\shell\\KRAM_Extract"
+    ));
+    let mut krm_sfa_w = to_wide(&format!(
+        "{root}\\Classes\\SystemFileAssociations\\.krm"
+    ));
+    let mut sfa_w = to_wide(&format!("{root}\\Classes\\SystemFileAssociations"));
+    let mut zip_other_w = to_wide(&format!(
+        "{root}\\Classes\\SystemFileAssociations\\.zip\\shell\\OtherApp"
+    ));
+    let mut zip_sfa_w = to_wide(&format!(
+        "{root}\\Classes\\SystemFileAssociations\\.zip"
+    ));
+    let mut valued_w = to_wide(&format!("{root}\\ValuedKey"));
+
+    unsafe {
+        let _ = reg_delete_tree_ok(hkcu, root_w.as_mut_ptr());
+
+        // Case 1: only KRAM_Extract existed under .kram and .krm -> empty parents and SFA are removed.
+        assert!(reg_set_str(
+            hkcu,
+            kram_extract_w.as_mut_ptr(),
+            wide!("MUIVerb"),
+            wide!("KRAM Archive")
+        ));
+        assert!(reg_set_str(
+            hkcu,
+            krm_extract_w.as_mut_ptr(),
+            wide!("MUIVerb"),
+            wide!("KRAM Archive")
+        ));
+        assert!(reg_delete_tree_ok(hkcu, kram_extract_w.as_mut_ptr()));
+        assert!(reg_delete_tree_ok(hkcu, krm_extract_w.as_mut_ptr()));
+        assert!(reg_key_exists(hkcu, kram_sfa_w.as_mut_ptr()));
+        prune_empty_archive_menu_parents(hkcu, classes_w.as_mut_ptr());
+        assert!(!reg_key_exists(hkcu, kram_sfa_w.as_mut_ptr()));
+        assert!(!reg_key_exists(hkcu, krm_sfa_w.as_mut_ptr()));
+        assert!(!reg_key_exists(hkcu, sfa_w.as_mut_ptr()));
+
+        // Case 2: another app has a sibling key under .zip -> .kram is removed, .zip and SFA stay.
+        assert!(reg_set_str(
+            hkcu,
+            kram_extract_w.as_mut_ptr(),
+            wide!("MUIVerb"),
+            wide!("KRAM Archive")
+        ));
+        assert!(reg_set_str(
+            hkcu,
+            zip_other_w.as_mut_ptr(),
+            wide!("MUIVerb"),
+            wide!("Other")
+        ));
+        assert!(reg_delete_tree_ok(hkcu, kram_extract_w.as_mut_ptr()));
+        prune_empty_archive_menu_parents(hkcu, classes_w.as_mut_ptr());
+        assert!(!reg_key_exists(hkcu, kram_sfa_w.as_mut_ptr()));
+        assert!(reg_key_exists(hkcu, zip_sfa_w.as_mut_ptr()));
+        assert!(reg_key_exists(hkcu, zip_other_w.as_mut_ptr()));
+        assert!(reg_key_exists(hkcu, sfa_w.as_mut_ptr()));
+
+        // Case 3: a key that still has a value is never deleted by reg_delete_empty_key.
+        assert!(reg_set_str(
+            hkcu,
+            valued_w.as_mut_ptr(),
+            ptr::null_mut::<u16>(),
+            wide!("KeepMe")
+        ));
+        reg_delete_empty_key(hkcu, valued_w.as_mut_ptr());
+        assert!(reg_key_exists(hkcu, valued_w.as_mut_ptr()));
+        assert!(reg_delete_value_ok(
+            hkcu,
+            valued_w.as_mut_ptr(),
+            ptr::null_mut::<u16>()
+        ));
+        reg_delete_empty_key(hkcu, valued_w.as_mut_ptr());
+        assert!(!reg_key_exists(hkcu, valued_w.as_mut_ptr()));
+
+        assert!(reg_delete_tree_ok(hkcu, root_w.as_mut_ptr()));
     }
 }
 
@@ -3154,6 +3322,10 @@ pub(crate) unsafe fn gui_shell_unregister_ex(
             classic_ok = false;
         }
     }
+    prune_empty_archive_menu_parents(
+        18446744071562067969usize as *mut HKEY__,
+        wide!("Software\\Classes"),
+    );
     if !unregister_dragdrop_handler() {
         classic_ok = false;
     }

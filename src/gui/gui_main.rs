@@ -5492,8 +5492,7 @@ unsafe fn main_launch_pending_update(st: *mut MainState) {
         err.as_mut_ptr(),
         size_of::<[i8; 256]>(),
     ) {
-        (*st).pending_upd_installer = PendingInstaller::EMPTY;
-        PostMessageW((*st).hwnd, 16u32, 0usize, 0isize);
+        gui_main_begin_update_exit((*st).hwnd);
     } else {
         clear_pending_update(st);
         main_relayout_and_paint(st);
@@ -5508,6 +5507,20 @@ unsafe fn main_launch_pending_update(st: *mut MainState) {
             320,
         );
         gui_msgbox((*st).hwnd, we.as_mut_ptr(), wide!("KRAM Updater"), 16u32);
+    }
+}
+
+// Mark this window as exiting for an update so re-enabling it or destroying it
+// never re-opens the update prompt or deletes the installer that was just started.
+pub(crate) unsafe fn gui_main_begin_update_exit(owner: *mut HWND__) {
+    if !g_main.is_null() && (*g_main).hwnd == owner {
+        (*g_main).upd_state = 3;
+        (*g_main).upd_prompt_pending = false;
+        (*g_main).upd_prompt_shown = true;
+        (*g_main).pending_upd_installer = PendingInstaller::EMPTY;
+    }
+    if !owner.is_null() {
+        PostMessageW(owner, WM_CLOSE, 0usize, 0isize);
     }
 }
 
@@ -6429,6 +6442,15 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 handle_command(st, IDM_SETTINGS_SHELL);
             } else if wp == 116usize {
                 handle_command(st, IDM_REFRESH);
+            }
+            return 0isize;
+        }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 {
+                DestroyWindow(hwnd);
             }
             return 0isize;
         }

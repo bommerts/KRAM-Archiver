@@ -44,12 +44,14 @@ function Invoke-Setup([string] $File, [string[]] $More = @()) {
     }
 }
 
-# Everything Explorer reads that mentions KRAM, except for two things that do no harm: Windows keeps
-# its own notes in Local Settings, and an empty entry for the file type .kram stays after removal.
+# Everything Explorer reads that mentions KRAM, except for Windows' own notes in Local Settings
+# (and the empty .kram entry that 1.4.0 and earlier leave behind on removal).
 function Get-ExplorerEntries {
+    $allowLegacyKram = $new -and ([version] $new -le [version] '1.4.0')
     foreach ($key in 'Classes', 'RegisteredApplications', 'KRAM\Capabilities') {
         reg.exe query "HKCU\Software\$key" /s /f KRAM 2>$null | Where-Object {
-            $_ -like 'HKEY_*' -and $_ -notlike '*\Classes\Local Settings\*' -and $_ -notlike '*\.kram'
+            $_ -like 'HKEY_*' -and $_ -notlike '*\Classes\Local Settings\*' -and
+                (!$allowLegacyKram -or $_ -notlike '*\.kram')
         }
     }
 }
@@ -87,8 +89,16 @@ function Assert-Installed([string] $Version) {
     $found = Get-PathCount
     Assert-That ($found -eq 1) 'PATH has the program folder once' $found
     $entries = Get-ExplorerEntries
-    foreach ($name in '*\shell\KRAM', 'Directory\shell\KRAM', 'Folder\shellex\DragDropHandlers\KRAM',
-        'SystemFileAssociations\.krm\shell\KRAM_Extract', '.krm', '.zip', '.rar', '.arj') {
+    $expected = @(
+        '*\shell\KRAM', 'Directory\shell\KRAM', 'Folder\shellex\DragDropHandlers\KRAM',
+        'SystemFileAssociations\.kram\shell\KRAM_Extract',
+        'SystemFileAssociations\.krm\shell\KRAM_Extract',
+        '.krm', '.zip', '.rar', '.arj'
+    )
+    if ([version] $Version -gt [version] '1.4.0') {
+        $expected += '.kram'
+    }
+    foreach ($name in $expected) {
         Assert-That ($entries -contains "HKEY_CURRENT_USER\Software\Classes\$name") "Explorer has $name" $entries
     }
     $found = Get-MenuVersion
@@ -144,7 +154,7 @@ $window = Start-Process -FilePath "$app\kramgui.exe" -PassThru
 $done = Wait-Until { $window.Refresh(); $window.HasExited -or $window.MainWindowHandle -ne 0 } 30
 Assert-That ($done -and !$window.HasExited) 'the old window is open' "exited: $($window.HasExited)"
 # These are the switches of KRAM's own updater.
-Invoke-Setup $setup[0].FullName '/SP-', '/CLOSEAPPLICATIONS', '/KRAMUPDATE=1'
+Invoke-Setup $setup[0].FullName '/SP-', '/CLOSEAPPLICATIONS', '/FORCECLOSEAPPLICATIONS', '/KRAMUPDATE=1'
 Assert-That (Wait-Until { $window.HasExited } 60) 'the old window is closed'
 $next = @()
 $done = Wait-Until {

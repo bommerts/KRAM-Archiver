@@ -1717,7 +1717,7 @@ pub(crate) unsafe fn gui_updater_launch_installer(
     // Pure per-user silent update (asInvoker, zero UAC prompt).
     // Inno Setup handles closing kramgui.exe and relaunching it via /KRAMUPDATE=1.
     let args: *mut u16 =
-        wide!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /KRAMUPDATE=1");
+        wide!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /KRAMUPDATE=1");
     let mut cmdline: [u16; 780] = [0; 780];
     let mut si: _STARTUPINFOW = unsafe { core::mem::zeroed() };
     memset(&raw mut si as *mut c_void, 0, size_of::<_STARTUPINFOW>());

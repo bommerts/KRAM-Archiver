@@ -191,12 +191,15 @@ const MWMO_INPUTAVAILABLE: u32 = 4;
 unsafe fn next_message(msg: &mut tagMSG, done: *const bool) -> bool {
     while !*done {
         if PeekMessageW(msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            if msg.message != WM_QUIT {
-                return true;
+            if msg.message == WM_QUIT {
+                // The main window is gone. Pass this on, or its own loop waits forever.
+                PostQuitMessage(msg.wParam as i32);
+                return false;
             }
-            // The main window is gone. Pass this on, or its own loop waits forever.
-            PostQuitMessage(msg.wParam as i32);
-            return false;
+            if *done {
+                return false;
+            }
+            return true;
         }
         // Windows and installers hand their close request straight to the window.
         // GetMessageW would answer it and wait on, so look at the flag in between.
@@ -1008,6 +1011,16 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             }
             return 0isize;
         }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
+                (*(*st).cfg).confirmed = false;
+                (*st).done = true;
+            }
+            return 0isize;
+        }
         WM_CLOSE => {
             (*(*st).cfg).confirmed = false;
             (*st).done = true;
@@ -1251,6 +1264,16 @@ unsafe extern "C" fn ext_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: is
                 (*(*st).cfg).confirmed = (*(*st).cfg).out_dir[0] != 0;
                 (*st).done = true;
             } else if id == ID_EXT_CANCEL {
+                (*(*st).cfg).confirmed = false;
+                (*st).done = true;
+            }
+            return 0isize;
+        }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
                 (*(*st).cfg).confirmed = false;
                 (*st).done = true;
             }
@@ -1547,6 +1570,16 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 (*(*st).cfg).confirmed = (*(*st).cfg).out_path[0] != 0;
                 (*st).done = true;
             } else if id == ID_CONV_CANCEL {
+                (*(*st).cfg).confirmed = false;
+                (*st).done = true;
+            }
+            return 0isize;
+        }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
                 (*(*st).cfg).confirmed = false;
                 (*st).done = true;
             }
@@ -2240,6 +2273,15 @@ unsafe extern "C" fn prog_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             }
             return 0isize;
         }
+        WM_QUERYENDSESSION => {
+            return if !st.is_null() && (*st).finished { 1 } else { 0 };
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() && (*st).finished {
+                (*st).done = true;
+            }
+            return 0isize;
+        }
         WM_CLOSE => {
             if (*st).finished {
                 (*st).done = true;
@@ -2554,6 +2596,15 @@ unsafe extern "C" fn pv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: isi
                 pv_populate(st);
                 InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
             } else if id == ID_PV_CLOSE {
+                (*st).done = true;
+            }
+            return 0isize;
+        }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
                 (*st).done = true;
             }
             return 0isize;
@@ -2956,6 +3007,15 @@ unsafe extern "C" fn info_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
         }
         WM_COMMAND => {
             if (wp & 65535usize) as u16 as i32 == ID_INFO_CLOSE {
+                (*st).done = true;
+            }
+            return 0isize;
+        }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
                 (*st).done = true;
             }
             return 0isize;
@@ -4006,9 +4066,7 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
                         size_of::<[i8; 256]>(),
                     ) {
                         (*st).done = true;
-                        if !(*st).owner.is_null() {
-                            PostMessageW((*st).owner, 16u32, 0usize, 0isize);
-                        }
+                        gui_main_begin_update_exit((*st).owner);
                         return 0isize;
                     } else {
                         installer.discard();
@@ -4257,6 +4315,15 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
             }
             return 0isize;
         }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
+                (*st).done = true;
+            }
+            return 0isize;
+        }
         WM_CLOSE => {
             (*st).done = true;
             return 0isize;
@@ -4419,6 +4486,15 @@ unsafe extern "C" fn abt_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: is
         }
         WM_COMMAND => {
             if (wp & 65535usize) as u16 as i32 == ID_ABT_CLOSE {
+                (*st).done = true;
+            }
+            return 0isize;
+        }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
                 (*st).done = true;
             }
             return 0isize;
@@ -4649,6 +4725,16 @@ unsafe extern "C" fn upd_prompt_dlg_proc(
                 (*st).install_now = true;
                 (*st).done = true;
             } else if id == ID_UPD_LATER || id == 2 {
+                (*st).install_now = false;
+                (*st).done = true;
+            }
+            return 0isize;
+        }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
                 (*st).install_now = false;
                 (*st).done = true;
             }
@@ -4956,6 +5042,23 @@ unsafe extern "C" fn msgbox_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp:
             }
             return 0isize;
         }
+        WM_QUERYENDSESSION => {
+            return 1isize;
+        }
+        WM_ENDSESSION => {
+            if wp != 0 && !st.is_null() {
+                let btn_type: u32 = (*st).flags & 15u32;
+                (*st).result = if btn_type == 4u32 {
+                    7
+                } else if btn_type == 1u32 {
+                    2
+                } else {
+                    1
+                };
+                (*st).done = true;
+            }
+            return 0isize;
+        }
         WM_CLOSE => {
             let btn_type: u32 = (*st).flags & 15u32;
             (*st).result = if btn_type == 4u32 {
@@ -5128,8 +5231,9 @@ mod tests {
         }
     }
 
-    // Send the close request like Windows does, from another thread. True if the dialog left.
-    fn ask_to_close(class: &'static str) -> std::thread::JoinHandle<bool> {
+    // Send a close or Restart Manager end-session request from another thread.
+    // True if the dialog closed on its own.
+    fn ask_to_close_with(class: &'static str, end_session: bool) -> std::thread::JoinHandle<bool> {
         let owner = unsafe { GetCurrentThreadId() };
         std::thread::spawn(move || unsafe {
             let class: Vec<u16> = class.encode_utf16().chain([0]).collect();
@@ -5140,7 +5244,15 @@ mod tests {
                 dialog = FindWindowExW(UNSEEN, dialog, class, ptr::null_mut());
             }
             Sleep(100);
-            SendMessageW(dialog, WM_CLOSE, 0, 0);
+            if end_session {
+                if SendMessageW(dialog, WM_QUERYENDSESSION, 0, 1) == 0 {
+                    PostMessageW(dialog, WM_CLOSE, 0, 0);
+                    return false;
+                }
+                SendMessageW(dialog, WM_ENDSESSION, 1, 1);
+            } else {
+                SendMessageW(dialog, WM_CLOSE, 0, 0);
+            }
             for _ in 0..200 {
                 if IsWindow(dialog) == 0 {
                     return true;
@@ -5156,15 +5268,17 @@ mod tests {
     #[test]
     fn dialogs_notice_a_close_request_from_windows() {
         unsafe {
-            let left = ask_to_close("KramAboutDlg");
-            gui_show_about_dialog(UNSEEN);
-            assert!(left.join().unwrap());
-            let left = ask_to_close("KramUpdatePromptDlg");
-            assert!(!gui_show_update_prompt_dialog(UNSEEN, wide!("9.9.9")));
-            assert!(left.join().unwrap());
-            let left = ask_to_close("KramMsgBoxDlg");
-            gui_msgbox(UNSEEN, wide!("Text"), wide!("KRAM"), 64);
-            assert!(left.join().unwrap());
+            for end_session in [false, true] {
+                let left = ask_to_close_with("KramAboutDlg", end_session);
+                gui_show_about_dialog(UNSEEN);
+                assert!(left.join().unwrap());
+                let left = ask_to_close_with("KramUpdatePromptDlg", end_session);
+                assert!(!gui_show_update_prompt_dialog(UNSEEN, wide!("9.9.9")));
+                assert!(left.join().unwrap());
+                let left = ask_to_close_with("KramMsgBoxDlg", end_session);
+                gui_msgbox(UNSEEN, wide!("Text"), wide!("KRAM"), 64);
+                assert!(left.join().unwrap());
+            }
         }
     }
 }
