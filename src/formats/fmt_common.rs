@@ -1340,8 +1340,16 @@ pub(crate) unsafe fn kram_arc_unpack(
 }
 
 pub(crate) unsafe fn kram_arc_info(archive_path: *mut i8) -> bool {
+    // The C runtime buffers files and pipes, but sends a console one write
+    // per line. A listing can have 500,000 lines. The stream keeps this
+    // buffer until the program exits, so it has to be static.
+    static mut SCREEN: [i8; 65536] = [0; 65536];
+    let out = output_stream();
+    if _isatty(_fileno(out)) != 0 {
+        setvbuf(out, (&raw mut SCREEN).cast(), 0, 65536);
+    }
     let fmt: i32 = arc_fmt_from_file(archive_path);
-    match fmt {
+    let ok = match fmt {
         ARC_FMT_KRM => kram_info(archive_path),
         ARC_FMT_ZIP => zip_arc_info(archive_path),
         ARC_FMT_RAR => rar_arc_info(archive_path),
@@ -1354,7 +1362,10 @@ pub(crate) unsafe fn kram_arc_info(archive_path: *mut i8) -> bool {
             );
             false
         }
-    }
+    };
+    // Show every line, after a failure too, before anything else is printed.
+    fflush(out);
+    ok
 }
 
 pub(crate) unsafe fn kram_arc_listing_free(lst: *mut KramArcListing) {
