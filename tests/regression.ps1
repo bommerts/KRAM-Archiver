@@ -326,14 +326,17 @@ try {
     # single file, so one ZIP that holds all nine has to stay as it is.
     $zips = "$root/zips"
     [void][IO.Directory]::CreateDirectory($zips)
-    $zeros = [byte[]]::new(60MB)
+    [void][IO.Directory]::CreateDirectory("$root/zeros")
+    $zeros = [byte[]]::new(3MB)
     foreach ($i in 1..9) {
-        # Deduplication must not find any equal parts.
-        for ($at = 0; $at -lt $zeros.Length; $at += 32KB) {
-            [BitConverter]::GetBytes([int]($at + $i)).CopyTo($zeros, $at)
+        foreach ($part in 1..20) {
+            # Deduplication must not find any equal parts.
+            for ($at = 0; $at -lt $zeros.Length; $at += 32KB) {
+                [BitConverter]::GetBytes([int]($at + 20 * $i + $part)).CopyTo($zeros, $at)
+            }
+            [IO.File]::WriteAllBytes("$root/zeros/$part.bin", $zeros)
         }
-        [IO.File]::WriteAllBytes("$root/zeros.bin", $zeros)
-        Invoke-KramTest @('pack', "$root/zeros.bin", "$zips/$i.zip", '--mode', 'fast')
+        Invoke-KramTest @('pack', "$root/zeros", "$zips/$i.zip", '--mode', 'fast')
     }
     Invoke-KramTest @('pack', $zips, "$root/nested.zip", '--mode', 'fast')
     Invoke-KramTest @('pack', $zips, "$root/zips.krm", '--mode', 'fast')
