@@ -2539,6 +2539,7 @@ extern "C" {
         arg2: i32,
         arg3: *mut tagMENUITEMINFOW,
     ) -> i32;
+    pub(crate) fn IntersectRect(arg0: *mut tagRECT, arg1: *mut tagRECT, arg2: *mut tagRECT) -> i32;
     pub(crate) fn InvalidateRect(arg0: *mut HWND__, arg1: *mut tagRECT, arg2: i32) -> i32;
     pub(crate) fn IsDialogMessageW(arg0: *mut HWND__, arg1: *mut tagMSG) -> i32;
     pub(crate) fn IsRectEmpty(arg0: *mut tagRECT) -> i32;
@@ -2603,6 +2604,7 @@ extern "C" {
         arg3: *mut u32,
         arg4: *mut _OVERLAPPED,
     ) -> i32;
+    pub(crate) fn RectVisible(arg0: *mut HDC__, arg1: *mut tagRECT) -> i32;
     pub(crate) fn RedrawWindow(
         arg0: *mut HWND__,
         arg1: *mut tagRECT,
@@ -2698,6 +2700,12 @@ extern "C" {
         arg2: u32,
         arg3: Option<unsafe extern "C" fn(*mut HWND__, u32, usize, u32)>,
     ) -> usize;
+    pub(crate) fn SetViewportOrgEx(
+        arg0: *mut HDC__,
+        arg1: i32,
+        arg2: i32,
+        arg3: *mut tagPOINT,
+    ) -> i32;
     pub(crate) fn SetWindowLongPtrW(arg0: *mut HWND__, arg1: i32, arg2: isize) -> isize;
     pub(crate) fn SetWindowPos(
         arg0: *mut HWND__,
