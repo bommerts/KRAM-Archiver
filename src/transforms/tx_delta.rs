@@ -469,6 +469,7 @@ pub(crate) unsafe fn tx_delta_inverse(
     count: usize,
     base: *const u8,
     blen: usize,
+    size: usize,
     out: *mut KramBuf,
 ) -> bool {
     if count != 2 || len < 4 || blen > MAX_BYTES {
@@ -478,7 +479,7 @@ pub(crate) unsafe fn tx_delta_inverse(
     let Some(n) = args.varint() else {
         return false;
     };
-    if n > MAX_BYTES as u64 {
+    if n > size.min(MAX_BYTES) as u64 {
         return false;
     }
     let base = if blen == 0 {

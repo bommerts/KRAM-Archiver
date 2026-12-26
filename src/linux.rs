@@ -68,6 +68,7 @@ extern "C" {
     pub(crate) fn stat(arg0: *mut i8, arg1: *mut stat) -> i32;
     pub(crate) fn sysconf(arg0: i32) -> i64;
     pub(crate) fn unlink(arg0: *mut i8) -> i32;
+    pub(crate) fn usleep(arg0: u32) -> i32;
     #[link_name = "strcasecmp"]
     pub(crate) fn _stricmp(arg0: *mut i8, arg1: *mut i8) -> i32;
     #[link_name = "strncasecmp"]

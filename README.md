@@ -63,6 +63,8 @@ Kram limits how much work it queues based on available memory. Large jobs switch
 
 For smaller .krm jobs, checking and extracting keep the largest block in memory, plus up to a quarter of free memory (64 to 512 MiB) for the other blocks. This avoids unpacking the same data again for every file.
 
+Packing a smaller .krm job also opens the ZIP, gzip, PNG and PDF data inside your files, because the contents pack better. They stay in memory until the archive is ready. One file can take 64 MiB plus 64 times its size for this. All files together can take 512 MiB plus 64 times their size, but at most half of the free memory. Whatever does not fit is packed as it is. A folder with many large pictures can therefore give a bigger archive on a PC that is short of memory.
+
 A large single file that fits in one batch is written directly. For multi-batch jobs, leave room beside the output for up to twice the compressed size. Conversion also needs temporary room for the extracted files. The verification and comparison scripts use unique temporary directories and remove them when finished.
 
 Big files in RAR archives are checked and written while they are decoded, so each needs one and a half dictionaries plus up to 16 MiB of memory instead of room for the whole file. Files in solid RAR archives are still held whole.

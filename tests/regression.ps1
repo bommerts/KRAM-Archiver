@@ -553,14 +553,15 @@ try {
         Assert-SameFile "$root/$name.zip" "$root/$name-out/$name.zip"
     }
 
-    # Nine small ZIP files that unpack to 540 MiB. Readers refuse a block
-    # above 512 MiB, so the packer must divide the data. It cannot divide a
-    # single file, so one ZIP that holds all nine has to stay as it is.
+    # Thirteen small ZIP files that unpack to 780 MiB. This is a little more
+    # than KRAM holds in memory for files of their size, so the last one stays
+    # partly packed. Readers refuse a block above 512 MiB, so the packer must
+    # divide the others. One ZIP that holds them all has a lower limit.
     $zips = "$root/zips"
     [void][IO.Directory]::CreateDirectory($zips)
     [void][IO.Directory]::CreateDirectory("$root/zeros")
     $zeros = [byte[]]::new(3MB)
-    foreach ($i in 1..9) {
+    foreach ($i in 1..13) {
         foreach ($part in 1..20) {
             # Deduplication must not find any equal parts.
             for ($at = 0; $at -lt $zeros.Length; $at += 32KB) {
@@ -576,10 +577,20 @@ try {
         throw 'Skipped the embedded ZIP transform in zips'
     }
     Invoke-KramTest @('unpack', "$root/zips.krm", "$root/zips-out")
-    foreach ($i in 1..9) { Assert-SameFile "$zips/$i.zip" "$root/zips-out/$i.zip" }
-    Invoke-KramTest @('pack', "$root/nested.zip", "$root/nested.krm", '--mode', 'fast')
-    Invoke-KramTest @('unpack', "$root/nested.krm", "$root/nested-out")
-    Assert-SameFile "$root/nested.zip" "$root/nested-out/nested.zip"
+    foreach ($i in 1..13) { Assert-SameFile "$zips/$i.zip" "$root/zips-out/$i.zip" }
+    # What stays packed must not depend on which worker came first.
+    Invoke-KramTest @('pack', $zips, "$root/zips-again.krm", '--mode', 'fast')
+    Assert-SameFile "$root/zips.krm" "$root/zips-again.krm"
+    # A single one in another ZIP takes a few KiB, but still unpacks to 60 MiB.
+    Invoke-KramTest @('pack', "$zips/1.zip", "$root/deep.zip", '--mode', 'fast')
+    foreach ($name in 'nested','deep') {
+        Invoke-KramTest @('pack', "$root/$name.zip", "$root/$name.krm", '--mode', 'fast')
+        if ((Invoke-KramTest @('info', "$root/$name.krm")) -notmatch 'PreflateCorr') {
+            throw "Skipped the embedded ZIP transform in $name"
+        }
+        Invoke-KramTest @('unpack', "$root/$name.krm", "$root/$name-out")
+        Assert-SameFile "$root/$name.zip" "$root/$name-out/$name.zip"
+    }
 
     # The streams of a large PDF go through the same team. One of them has
     # damage and must stay as it is.
