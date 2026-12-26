@@ -2300,6 +2300,9 @@ pub(crate) unsafe fn kram_pack_list(
             } else if data.starts_with(b"PK\x03\x04") || data.starts_with(&[31, 139]) {
                 workers = workers.min(nested_workers);
                 compressed += 1;
+            } else if data.starts_with(b"\x89PNG") {
+                // One Deflate stream like the others, but it expands only once.
+                compressed += 1;
             }
         }
         // Byte counts alone understate the cost of many small Deflate jobs.
