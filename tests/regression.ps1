@@ -149,6 +149,15 @@ try {
         Assert-SameFile "$src/pixels.png" "$set/out/pixels.png"
     }
 
+    # Refuse what has no meaning, before doing any work.
+    foreach ($extra in @('pack', $src, "$root/extra.krm", "$root/second.krm"),
+                       @('convert', "$root/sample.zip", "$root/extra.krm", "$root/second.krm"),
+                       @('pack', $src, "$root/extra.krm", '--unknown'), @('verify', "$root/sample.zip", '-short.zip')) {
+        if ((Invoke-KramTest $extra 1) -notmatch 'unexpected argument: ' -or (Test-Path "$root/extra.krm")) {
+            throw "Ignored an extra argument: $extra"
+        }
+    }
+
     # A partial final group exercises the interleaved directory writers.
     # Include both stored and compressed entries near block boundaries.
     $mixed = Join-Path $root 'mixed-entries'

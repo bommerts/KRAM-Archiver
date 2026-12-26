@@ -114,6 +114,7 @@ struct Options<'a> {
     format: i32,
     neural: KramNeuralOpts,
     paths: Vec<&'a CStr>,
+    unknown: Option<&'a CStr>,
     modes: Option<&'a CStr>,
 }
 
@@ -135,6 +136,7 @@ impl<'a> Options<'a> {
             mode: MODE_BALANCED,
             format: ARC_FMT_AUTO,
             paths: Vec::new(),
+            unknown: None,
             modes: None,
             neural: KramNeuralOpts {
                 model_spec: cstr!("Qwen/Qwen2.5-0.5B"),
@@ -161,7 +163,7 @@ impl<'a> Options<'a> {
                         _ => opt.neural.batch_size = unsafe { atoi(p) },
                     }
                 }
-                [b'-', ..] => {}
+                [b'-', ..] => opt.unknown = opt.unknown.or(Some(arg)),
                 _ => opt.paths.push(arg),
             }
         }
@@ -481,8 +483,24 @@ fn run<'a>(mut args: impl Iterator<Item = &'a CStr>) -> i32 {
     let mut opt = Options::parse(args);
     let paths = core::mem::take(&mut opt.paths);
     let path = |s: &CStr| s.as_ptr().cast_mut();
+    // Skipping an argument could hide a mistake, so refuse what has no meaning.
+    let extra = match (command.to_bytes(), paths.as_slice()) {
+        (_, []) => None,
+        (b"pack" | b"convert", [_, _, extra, ..]) | (b"gui" | b"bench", [_, extra, ..]) => {
+            opt.unknown.or(Some(*extra))
+        }
+        _ => opt.unknown,
+    };
     // The codec calls borrow argument bytes only for this invocation.
     unsafe {
+        if let Some(extra) = extra {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: unexpected argument: %s\n"),
+                path(extra)
+            );
+            return 1;
+        }
         let ok = match (command.to_bytes(), paths.as_slice()) {
             (b"--version" | b"-v" | b"version", _) => {
                 printf!(cstr!("kram %s\n"), VERSION);
