@@ -1078,54 +1078,63 @@ pub(crate) unsafe fn kram_cpu_count() -> i32 {
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
-    // Sample at the start of each phase. Leave room for other programs,
-    // the filesystem cache, and any one entry larger than the target.
-    let mut available: u64 = 0;
+unsafe fn available_memory() -> u64 {
     let mut mem: _MEMORYSTATUSEX = _MEMORYSTATUSEX {
         dwLength: size_of::<_MEMORYSTATUSEX>() as u32,
         ..unsafe { core::mem::zeroed() }
     };
     if GlobalMemoryStatusEx(&raw mut mem) != 0 {
-        available = mem.ullAvailPhys;
-        if mem.ullAvailPageFile < available {
-            available = mem.ullAvailPageFile;
-        }
-    }
-    // Use one eighth of available RAM, with a small fallback if the
-    // estimate is unavailable. A phase can request a lower limit.
-    let mut share: u64 = available / (8u32 * 1024u32 * 1024u32) as u64;
-    if share < 32u64 {
-        share = 32u64;
-    }
-    if share > cap_mib as u64 {
-        cap_mib
+        mem.ullAvailPhys.min(mem.ullAvailPageFile)
     } else {
-        share as u32
+        0
     }
 }
 
+// Linux counts recently read files as used memory, although it can take
+// most of that back at once. The page count from sysconf leaves the file
+// cache out, so a PC that had been busy for a while looked nearly full.
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
-    // Sample at the start of each phase. Leave room for other programs,
-    // the filesystem cache, and any one entry larger than the target.
-    let mut available: u64 = 0;
+unsafe fn available_memory() -> u64 {
+    let fp = kram_open_read(cstr!("/proc/meminfo"));
+    if !fp.is_null() {
+        // The value is in one of the first lines. Kernels before 3.14 lack it.
+        let mut text = [0u8; 512];
+        let n = fread(text.as_mut_ptr().cast(), 1, text.len(), fp);
+        fclose(fp);
+        if let Some(bytes) = mem_available(&text[..n]) {
+            return bytes;
+        }
+    }
     let pages: i64 = sysconf(_SC_AVPHYS_PAGES);
     let size: i64 = sysconf(_SC_PAGESIZE);
     if pages > 0i64 && size > 0i64 {
-        available = pages as u64 * size as u64;
-    }
-    // Use one eighth of available RAM, with a small fallback if the
-    // estimate is unavailable. A phase can request a lower limit.
-    let mut share: u64 = available / (8u32 * 1024u32 * 1024u32) as u64;
-    if share < 32u64 {
-        share = 32u64;
-    }
-    return if share > cap_mib as u64 {
-        cap_mib
+        pages as u64 * size as u64
     } else {
-        share as u32
-    };
+        0
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn mem_available(meminfo: &[u8]) -> Option<u64> {
+    let name = b"MemAvailable:";
+    let start = meminfo.windows(name.len()).position(|w| w == name)? + name.len();
+    let mut kib = None;
+    for &c in meminfo[start..].iter().skip_while(|&&c| c == b' ') {
+        if !c.is_ascii_digit() {
+            return kib.map(|n: u64| n * 1024);
+        }
+        kib = Some(kib.unwrap_or(0) * 10 + u64::from(c - b'0'));
+    }
+    None
+}
+
+// Sample at the start of each phase. Leave room for other programs,
+// the filesystem cache, and any one entry larger than the target.
+// Use one eighth of available RAM, with a small fallback if the
+// estimate is unavailable. A phase can request a lower limit.
+pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
+    let share = (available_memory() / (8 << 20)).max(32);
+    share.min(u64::from(cap_mib)) as u32
 }
 
 // Thread-Safe Real-Time Progress Reporting
@@ -1936,6 +1945,17 @@ mod bit_tests {
                 sparse.iter().filter(|&&b| b == b'\n').count()
             );
         }
+    }
+
+    #[test]
+    fn linux_file_cache_counts_as_available_memory() {
+        let text = b"MemTotal:       16259840 kB\nMemFree:          412340 kB\n\
+            MemAvailable:   11873216 kB\nBuffers:          310404 kB\n";
+        assert_eq!(mem_available(text), Some(11_873_216 * 1024));
+        // Never trust a missing or incomplete value.
+        assert_eq!(mem_available(&text[..56]), None);
+        assert_eq!(mem_available(&text[..76]), None);
+        assert_eq!(mem_available(b"MemAvailable:   kB\n"), None);
     }
 
     #[test]
