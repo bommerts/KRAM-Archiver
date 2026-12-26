@@ -1422,3 +1422,272 @@ pub(crate) unsafe fn zip_arc_extract_one(
     kram_input_close(&raw mut z.r#in);
     ok
 }
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    // Offset, packed size and raw size, with 60 bytes per record. Each record
+    // must land in one span, in order, and each window inside the data area.
+    fn plan(entries: &[(u64, u64, u64)], data_end: usize, max_entries: usize) -> Vec<ZipSpan> {
+        let mut plan = ZipReadPlan {
+            spans: Vec::new(),
+            max_entries,
+            claimed: 0,
+        };
+        for (i, &(lfh_offset, comp_size, uncomp_size)) in entries.iter().enumerate() {
+            let e = ZipEntry {
+                lfh_offset,
+                comp_size,
+                uncomp_size,
+                ..unsafe { core::mem::zeroed() }
+            };
+            assert!(plan.add(i * 60, i * 60 + 60, data_end, &e));
+        }
+        let mut record = 0;
+        for s in &plan.spans {
+            assert_eq!(s.record, record);
+            assert!((1..=max_entries).contains(&(s.count as usize)));
+            assert!(s.size as usize <= ZIP_WINDOW && s.start + s.size as usize <= data_end);
+            record += s.count as usize * 60;
+        }
+        assert_eq!(record, entries.len() * 60);
+        // Whatever the directory claims, the windows never add up to more
+        // than the archive itself and one small gap per entry.
+        let bytes: usize = plan.spans.iter().map(|s| s.size as usize).sum();
+        assert!(bytes <= data_end + entries.len() * 4300);
+        plan.spans
+    }
+
+    #[test]
+    fn neighbours_share_reads_and_other_layouts_stay_bounded() {
+        let near: Vec<_> = (0..100_000).map(|i| (i * 350, 300, 900)).collect();
+        assert!(plan(&near, 35_000_000, 4096).len() < 64);
+        assert_eq!(plan(&near, 35_000_000, 8).len(), 12_500);
+        // Highly compressed data must still spread over all workers.
+        let dense: Vec<_> = (0..1000).map(|i| (i * 350, 300, 300_000)).collect();
+        assert!(plan(&dense, 9_000_000, 4096).len() > 200);
+
+        // A directory in another order than the data.
+        let mixed: Vec<_> = (0..near.len()).map(|i| near[i * 7919 % near.len()]).collect();
+        let spans = plan(&mixed, 35_000_000, 4096);
+        assert!(spans.iter().all(|s| s.size < 5000));
+        let apart: Vec<_> = (0..64).map(|i| (i << 20, 300, 300)).collect();
+        assert_eq!(plan(&apart, 64 << 20, 4096).len(), 64);
+        let large: Vec<_> = (0..9).map(|i| (i * 5_000_000, 4_999_000, 9_999_999)).collect();
+        assert_eq!(plan(&large, 45_000_000, 4096).len(), 9);
+
+        let claims: Vec<_> = (0..20_000).map(|i| (i * 7919 % (18 << 20), 1_000_000, 1)).collect();
+        plan(&claims, 20 << 20, 4096);
+        const MAX: u64 = u64::MAX;
+        let wild = [(MAX, 5, 5), (0, MAX, MAX), (MAX, MAX, MAX), (7, 0, 0), (0, 1, MAX)];
+        plan(&wild, 1000, 4096);
+        plan(&wild, 0, 1);
+    }
+
+    #[test]
+    fn writers_take_each_span_once_without_leaving_the_area() {
+        for n in [1, 31, 127, 128, 129, 300, 1000] {
+            let spans: Vec<_> = (0..n)
+                .map(|record| ZipSpan {
+                    record,
+                    start: 0,
+                    size: 0,
+                    count: 1,
+                    raw: 0,
+                })
+                .collect();
+            let job = ZipReadJob {
+                reader: ptr::null_mut(),
+                dir: cstr!("out"),
+                spans: &spans,
+                next: AtomicUsize::new(0),
+                records_ok: AtomicUsize::new(0),
+                files_ok: AtomicUsize::new(0),
+                unread: AtomicBool::new(false),
+            };
+            let mut order: Vec<_> = core::iter::from_fn(|| job.claim().map(|s| s.record)).collect();
+            assert!(order.iter().enumerate().all(|(i, &s)| i / 128 == s / 128));
+            order.sort_unstable();
+            assert!(order.into_iter().eq(0..n));
+        }
+    }
+
+    const FILES: usize = 1500;
+    const TARGET: usize = 777;
+
+    #[derive(Clone, Copy, Default)]
+    struct Shape {
+        gap: usize,
+        local_extra: usize,
+        descriptor: bool,
+        zip64: bool,
+        shuffle: usize,
+        shared: usize,
+    }
+
+    // More than 8 MiB of stored entries, so that the archive is not read
+    // whole. Also return where the data of one entry starts.
+    fn archive(shape: Shape) -> (Vec<u8>, usize) {
+        fn put16(out: &mut Vec<u8>, values: &[usize]) {
+            for &v in values {
+                out.extend_from_slice(&(v as u16).to_le_bytes());
+            }
+        }
+        fn put32(out: &mut Vec<u8>, values: &[u32]) {
+            for v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut out = Vec::new();
+        let mut records = Vec::new();
+        let mut target = 0;
+        for i in 0..FILES {
+            let mut raw: Vec<u8> = (0..6000 + i % 97).map(|k| ((k * (i + 3)) >> 4) as u8).collect();
+            let crc = unsafe { kram_crc32(raw.as_mut_ptr(), raw.len()) };
+            let name = std::format!("dir{}/file{i}", i / 40);
+            let size = raw.len() as u32;
+            let flags = if shape.descriptor { 8 } else { 0 };
+            out.resize(out.len() + i % 3 * shape.gap, 0xee);
+            let offset = out.len();
+            let mut extra = Vec::new();
+            let mut fields = [crc, size, size];
+            if shape.descriptor {
+                fields = [0; 3];
+            } else if shape.zip64 {
+                fields = [crc, u32::MAX, u32::MAX];
+                put16(&mut extra, &[1, 16]);
+                put32(&mut extra, &[size, 0, size, 0]);
+            }
+            if shape.local_extra != 0 {
+                put16(&mut extra, &[0x7777, shape.local_extra]);
+                extra.resize(extra.len() + shape.local_extra, 0);
+            }
+            out.extend_from_slice(b"PK\x03\x04");
+            put16(&mut out, &[45, flags, 0, 0, 0]);
+            put32(&mut out, &fields);
+            put16(&mut out, &[name.len(), extra.len()]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&extra);
+            if i == TARGET {
+                target = out.len();
+            }
+            out.extend_from_slice(&raw);
+            if shape.descriptor {
+                out.extend_from_slice(b"PK\x07\x08");
+                put32(&mut out, &[crc, size, size]);
+            }
+
+            extra.clear();
+            let mut fields = [size, size, offset as u32];
+            if shape.zip64 {
+                fields = [u32::MAX; 3];
+                put16(&mut extra, &[1, 24]);
+                put32(&mut extra, &[size, 0, size, 0, offset as u32, 0]);
+            }
+            let mut record = b"PK\x01\x02".to_vec();
+            put16(&mut record, &[45, 45, flags, 0, 0, 0]);
+            put32(&mut record, &[crc, fields[0], fields[1]]);
+            put16(&mut record, &[name.len(), extra.len(), 0, 0, 0]);
+            put32(&mut record, &[0, fields[2]]);
+            record.extend_from_slice(name.as_bytes());
+            record.extend_from_slice(&extra);
+            records.push(record);
+        }
+        assert!(out.len() > 8 << 20);
+        let start = out.len();
+        let step = shape.shuffle.max(1);
+        for i in 0..FILES {
+            for _ in 0..shape.shared + 1 {
+                out.extend_from_slice(&records[i * step % FILES]);
+            }
+        }
+        let size = out.len() - start;
+        let count = FILES * (shape.shared + 1);
+        out.extend_from_slice(b"PK\x05\x06");
+        put16(&mut out, &[0, 0, count, count]);
+        put32(&mut out, &[size as u32, start as u32]);
+        put16(&mut out, &[0]);
+        (out, target)
+    }
+
+    // Verify an archive after optionally dropping the directory from memory,
+    // or cutting the file short behind the reader's back.
+    fn verify(bytes: &[u8], held: bool, cut: Option<usize>) -> (usize, bool, bool) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Relaxed);
+        let name = std::format!("kram-zip-{}-{id}.tmp", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let text = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut plan = ZipReadPlan {
+            spans: Vec::new(),
+            max_entries: 4096,
+            claimed: 0,
+        };
+        let result = unsafe {
+            let mut z: ZipReader = core::mem::zeroed();
+            assert!(zip_open(
+                &mut z,
+                text.as_ptr().cast_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                Some(&mut plan),
+            ));
+            assert!(z.r#in.first <= z.start && z.r#in.end >= z.end);
+            if !held {
+                assert!(!kram_input_view(&mut z.r#in, 0, 1).is_null());
+                assert!(z.r#in.end < z.start);
+            }
+            if let Some(len) = cut {
+                let file = std::fs::OpenOptions::new().write(true).open(&path);
+                file.unwrap().set_len(len as u64).unwrap();
+            }
+            let job = zip_unpack_spans(&mut z, ptr::null_mut(), &plan.spans);
+            let all_ok = job.records_ok.into_inner() == z.end - z.start;
+            kram_input_close(&mut z.r#in);
+            (job.files_ok.into_inner(), all_ok, job.unread.into_inner())
+        };
+        std::fs::remove_file(&path).unwrap();
+        result
+    }
+
+    #[test]
+    fn every_layout_checks_each_entry_and_blames_only_the_damaged_one() {
+        let plain = Shape::default();
+        for shape in [
+            plain,
+            Shape { gap: 9000, ..plain },
+            Shape { local_extra: 7000, ..plain },
+            Shape { descriptor: true, ..plain },
+            Shape { zip64: true, ..plain },
+            Shape { shuffle: 7, ..plain },
+            Shape { shuffle: FILES - 1, ..plain },
+            Shape { shared: 1, ..plain },
+        ] {
+            let (mut bytes, target) = archive(shape);
+            let copies = shape.shared + 1;
+            let count = FILES * copies;
+            for held in [true, false] {
+                assert_eq!(verify(&bytes, held, None), (count, true, false));
+            }
+            bytes[target + 3000] ^= 1;
+            for held in [true, false] {
+                assert_eq!(verify(&bytes, held, None), (count - copies, false, false));
+            }
+        }
+    }
+
+    // A window that cannot be read must cost only the entries behind the
+    // fault, exactly as when every entry was read by itself.
+    #[test]
+    fn failed_window_still_checks_the_readable_entries() {
+        let (bytes, target) = archive(Shape::default());
+        let cut = Some(target + 10);
+        assert_eq!(verify(&bytes, true, cut), (TARGET, false, true));
+        // Without the directory in memory there is nothing left to check.
+        assert_eq!(verify(&bytes, false, cut), (0, false, true));
+        assert_eq!(verify(&bytes, true, Some(0)), (0, false, true));
+    }
+}

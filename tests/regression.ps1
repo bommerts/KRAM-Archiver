@@ -452,6 +452,46 @@ try {
         }
     }
 
+    # Workers read neighbouring ZIP entries together. The large file keeps
+    # this archive from being read whole. Damage to one entry must leave out
+    # that file alone, not the others that came with the same read.
+    $crowd = "$root/crowd"
+    foreach ($i in 0..29) { New-Item -ItemType Directory -Path "$crowd/d$i" | Out-Null }
+    foreach ($i in 0..1499) {
+        [IO.File]::WriteAllText("$crowd/d$($i % 30)/f$i.txt", "entry $i " * ($i % 200))
+    }
+    $noise = [byte[]]::new(9MB)
+    [Random]::new(1188).NextBytes($noise)
+    [IO.File]::WriteAllBytes("$crowd/noise.bin", $noise)
+    $archive = "$root/crowd.zip"
+    Invoke-KramTest @('pack', $crowd, $archive, '--mode', 'fast')
+    Invoke-KramTest @('unpack', $archive, "$root/crowd-out")
+    $packed = [IO.File]::ReadAllBytes($archive)
+    $name = 'd17/f767.txt'
+    # Its data follows the name in the local header, the first match.
+    $change = [Text.Encoding]::Latin1.GetString($packed).IndexOf($name) + $name.Length + 4
+    $packed[$change] = $packed[$change] -bxor 1
+    [IO.File]::WriteAllBytes("$root/crowd-bad.zip", $packed)
+    $report = Invoke-KramTest @('verify', "$root/crowd-bad.zip") 1
+    if ($report -notmatch '1500/1501 files' -or $report -notmatch "on $name") {
+        throw "Expected damage in $name alone. $report"
+    }
+    $null = Invoke-KramTest @('unpack', "$root/crowd-bad.zip", "$root/crowd-bad") 1
+    foreach ($dir in 'crowd-out','crowd-bad') {
+        Assert-SameFile "$crowd/noise.bin" "$root/$dir/noise.bin"
+        foreach ($i in 0..1499) {
+            $file = "d$($i % 30)/f$i.txt"
+            if ($dir -eq 'crowd-bad' -and $file -eq $name) { continue }
+            if ([IO.File]::ReadAllText("$root/$dir/$file") -ne "entry $i " * ($i % 200)) {
+                throw "Wrong content in $dir/$file"
+            }
+        }
+        $count = @(Get-ChildItem -LiteralPath "$root/$dir" -Recurse -File -Force).Count
+        if ($count -ne $(if ($dir -eq 'crowd-bad') { 1500 } else { 1501 })) {
+            throw "Expected only the damaged file to be missing in $dir, found $count"
+        }
+    }
+
     # Every region looks random in isolation. The last 512 KiB repeat
     # earlier bytes at an unaligned offset and must still compress.
     $noise = [byte[]]::new(2MB)
