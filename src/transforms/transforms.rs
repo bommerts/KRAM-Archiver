@@ -141,6 +141,7 @@ pub(crate) unsafe fn tx_forward(
     input: *mut KramBuf,
     depth: i32,
     keep_input: bool,
+    room: &mut Allowance,
     out: *mut KramTxOut,
 ) {
     let (data, len) = ((*input).data, (*input).len);
@@ -151,10 +152,11 @@ pub(crate) unsafe fn tx_forward(
         detect(ext, (*input).bytes())
     };
     let ok = match kind {
-        DTYPE_ZIP if depth < 2 => tx_zip_forward(data, len, depth, out),
-        DTYPE_GZIP if depth < 2 => tx_gzip_forward(path, data, len, depth, out),
-        DTYPE_PDF => tx_pdf_forward(data, len, out),
-        DTYPE_PNG => tx_png_forward(data, len, out),
+        DTYPE_ZIP | DTYPE_GZIP | DTYPE_PDF | DTYPE_PNG if room.is_spent() => false,
+        DTYPE_ZIP if depth < 2 => tx_zip_forward(data, len, depth, room, out),
+        DTYPE_GZIP if depth < 2 => tx_gzip_forward(path, data, len, depth, room, out),
+        DTYPE_PDF => tx_pdf_forward(data, len, room, out),
+        DTYPE_PNG => tx_png_forward(data, len, room, out),
         DTYPE_JPEG => tx_jpeg_forward(data, len, out),
         DTYPE_WAV => tx_wav_forward(data, len, out),
         DTYPE_BMP => tx_bmp_forward(data, len, out),

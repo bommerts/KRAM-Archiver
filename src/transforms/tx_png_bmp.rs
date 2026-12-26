@@ -629,7 +629,7 @@ fn refilter(image: Image, scan: &mut [u8], filters: &[u8]) {
     }
 }
 
-fn encode_png(data: &[u8]) -> Option<(Vec<u8>, [Vec<u8>; 4])> {
+fn encode_png(data: &[u8], room: &mut Allowance) -> Option<(Vec<u8>, [Vec<u8>; 4])> {
     if !data.starts_with(SIGNATURE) {
         return None;
     }
@@ -702,7 +702,7 @@ fn encode_png(data: &[u8]) -> Option<(Vec<u8>, [Vec<u8>; 4])> {
     drop(chunks);
     let (mut scan, recipe) = unwrap_stream(&idat[2..idat.len() - 4])?;
     drop(combined);
-    if scan.len() != expected {
+    if scan.len() != expected || !room.take(expected) {
         return None;
     }
     let filters = unfilter(image, &mut scan)?;
@@ -765,11 +765,16 @@ fn decode_png(
     (chunks.remaining() == 0 && skeleton.remaining() == 0 && payload.remaining() == 0).then_some(())
 }
 
-pub(crate) unsafe fn tx_png_forward(data: *const u8, len: usize, out: *mut KramTxOut) -> bool {
+pub(crate) unsafe fn tx_png_forward(
+    data: *const u8,
+    len: usize,
+    room: &mut Allowance,
+    out: *mut KramTxOut,
+) -> bool {
     if len < 33 {
         return false;
     }
-    let Some((meta, streams)) = encode_png(core::slice::from_raw_parts(data, len)) else {
+    let Some((meta, streams)) = encode_png(core::slice::from_raw_parts(data, len), room) else {
         return false;
     };
     *out = KramTxOut::new(TX_PNG_PIXELS);

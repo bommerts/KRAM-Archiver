@@ -1,6 +1,6 @@
 use crate::*;
 use alloc::{boxed::Box, vec::Vec};
-use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 const KRAM_MAX_FILES: u32 = 500000;
 
 // The solid path handles at most 4096 files. A batch can contain up to
@@ -31,6 +31,7 @@ struct NameIndex {
 
 struct ReadCtx<'a> {
     lost: &'a LostInput,
+    room: &'a AtomicI64,
     files: *const KramInFile,
     work: *mut PackFileWork,
     multi_file: bool,
@@ -315,11 +316,13 @@ unsafe extern "C" fn par_transform(index: usize, arg: *mut c_void) {
         }
     }
     if !delta {
+        let mut room = Allowance::new((*w).raw.len, ctx.room);
         tx_forward(
             file.rel_path,
             &raw mut (*w).raw,
             0,
             (*w).last_use != 0,
+            &mut room,
             &raw mut (*w).tx,
         );
     }
@@ -329,6 +332,27 @@ unsafe extern "C" fn par_transform(index: usize, arg: *mut c_void) {
     }
     scan_transform(&mut (*w).tx, ctx.multi_file, true);
     kram_prog_span_add(ctx.span, file.size + 4096);
+}
+
+// Count the next files that can run side by side because their limits fit in
+// what is left. A single file may ask for more. It then takes all of it, and
+// everything after that stays packed.
+unsafe fn sure_to_fit(jobs: &[u16], work: &[PackFileWork], left: i64) -> usize {
+    let starts: [&[u8]; 4] = [b"PK\x03\x04", &[31, 139], b"%PDF", b"\x89PNG"];
+    let mut left = usize::try_from(left).unwrap_or(usize::MAX);
+    let mut count = 0;
+    for &id in jobs {
+        let data = work[usize::from(id)].raw.bytes();
+        if starts.iter().any(|&start| data.starts_with(start)) {
+            let most = Allowance::most(data.len());
+            if most > left && count != 0 {
+                break;
+            }
+            left = left.saturating_sub(most);
+        }
+        count += 1;
+    }
+    count
 }
 
 unsafe fn same_transform(files: &[KramInFile], work: &[PackFileWork], i: usize, j: usize) -> bool {
@@ -2347,18 +2371,9 @@ pub(crate) unsafe fn kram_pack_list(
         size_of::<KramInFile>(),
         Some(cmp_file_item),
     );
-    work.resize_with(file_count, PackFileWork::default);
-    find_delta_bases(&files, &mut work);
     let mut pool = ChunkPool::new(file_count);
     let mut prep: KramProgSpan = core::mem::zeroed();
     let units = bytes + file_count as u64 * 4096;
-    kram_prog_span_init(
-        &mut prep,
-        0.02,
-        0.32,
-        3 * units,
-        cstr!("Reading and transforming files..."),
-    );
     // Every file stays in memory until it is compressed.
     let mut work_mib = kram_half_mib(bytes, 1024);
     let prep_bytes = u64::from(work_mib / 8) << 20;
@@ -2366,8 +2381,28 @@ pub(crate) unsafe fn kram_pack_list(
     let prep_workers = worker_limit(work_mib, 16, 8 + (bytes >> 22).min(extra) as i32);
     let nested_workers = worker_limit(work_mib, 64, 16);
     let image_workers = worker_limit(work_mib, 32, 16);
+    // So does what is unwrapped out of them. All files together may take one
+    // full block and then the same multiple of their size as a single file.
+    let room_mib = 512 + ((bytes * Allowance::GROWTH as u64) >> 20) as u32;
+    let room_mib = kram_half_mib(bytes, room_mib);
+    let mut room = AtomicI64::new(0);
+    let mut in_order = false;
     while man.files.len() < files.len() {
         let first = man.files.len();
+        if first == 0 {
+            work.clear();
+            work.resize_with(file_count, PackFileWork::default);
+            find_delta_bases(&files, &mut work);
+            pool = ChunkPool::new(file_count);
+            room = AtomicI64::new(i64::from(room_mib) << 20);
+            kram_prog_span_init(
+                &mut prep,
+                0.02,
+                0.32,
+                3 * units,
+                cstr!("Reading and transforming files..."),
+            );
+        }
         let mut end = first + 1;
         let mut bytes_in_batch = files[first].size;
         while end < files.len()
@@ -2386,6 +2421,7 @@ pub(crate) unsafe fn kram_pack_list(
         let lost = LostInput::default();
         let mut ctx = ReadCtx {
             lost: &lost,
+            room: &room,
             files: files.as_ptr(),
             work: work.as_mut_ptr(),
             multi_file: file_count > 1,
@@ -2442,15 +2478,30 @@ pub(crate) unsafe fn kram_pack_list(
                 bytes.len()
             }
         });
-        ctx.work = work.as_mut_ptr();
-        ctx.span = &mut prep;
-        ctx.jobs = jobs.as_ptr();
-        kram_parallel_for(
-            jobs.len(),
-            workers,
-            Some(par_transform),
-            (&raw mut ctx).cast(),
-        );
+        if in_order {
+            jobs.sort_unstable();
+        }
+        let mut jobs = jobs.as_slice();
+        while !jobs.is_empty() {
+            let count = if in_order {
+                sure_to_fit(jobs, &work, room.load(Relaxed))
+            } else {
+                jobs.len()
+            };
+            ctx.work = work.as_mut_ptr();
+            ctx.span = &mut prep;
+            ctx.jobs = jobs.as_ptr();
+            kram_parallel_for(count, workers, Some(par_transform), (&raw mut ctx).cast());
+            jobs = &jobs[count..];
+        }
+        if !in_order && room.load(Relaxed) < 0 {
+            // The files unpack to more than KRAM should hold in memory. Which
+            // of them came first was up to the workers. Start again and go
+            // by their order, so that the same files give the same archive.
+            in_order = true;
+            man.files.clear();
+            continue;
+        }
 
         pool.plan_batch(work[first..end].iter().map(|w| &w.tx));
         // Commit in sorted order, even when the transforms completed out of order.
@@ -5868,6 +5919,21 @@ pub(crate) unsafe fn kram_preview_krm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_run_side_by_side_only_while_their_limits_fit() {
+        let starts = [&b"PK\x03\x04"[..], b"text", b"\x89PNG", b"\x1f\x8b\x08\0", b"text"];
+        let mut work = Vec::new();
+        for start in starts {
+            work.push(PackFileWork::default());
+            work.last_mut().unwrap().raw = KramBuf::from_vec(start.to_vec());
+        }
+        let one = Allowance::most(4) as i64;
+        let count = |left| unsafe { sure_to_fit(&[0, 1, 2, 3, 4], &work, left) };
+        assert_eq!([3 * one, 3 * one - 1, 2 * one, one].map(count), [5, 3, 3, 2]);
+        // The first file always runs, and once nothing is left all of them do.
+        assert_eq!([one - 1, 0, -1].map(count), [2, 2, 5]);
+    }
 
     #[test]
     fn shared_block_edits_keep_exact_boundaries_and_limit_storage() {

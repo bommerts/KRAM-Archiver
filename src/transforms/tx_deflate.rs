@@ -218,6 +218,48 @@ unsafe fn match_positions(input: &[u8]) -> Option<[u16; PROBE_COUNT]> {
 
 type Recipe = [u8; 3];
 
+/// How much may still be unwrapped. Unwrapped parts stay in memory until the
+/// archive is complete, and every level can expand a thousand times. So the
+/// limits follow the size of the input, whatever is inside it.
+pub(crate) struct Allowance<'a> {
+    // Bytes left for one input file, on all levels together.
+    file: usize,
+    // Bytes left for all files. Below zero as soon as one part did not fit.
+    archive: &'a AtomicI64,
+}
+
+impl<'a> Allowance<'a> {
+    // Real files stay below 30 times their size.
+    pub(crate) const GROWTH: usize = 64;
+
+    /// Every file may use 64 MiB, like a single container. A file that unpacks
+    /// to more than a block stays as it is, so nothing needs more than that
+    /// and some room for the packed containers inside, which count as well.
+    pub(crate) fn most(file_size: usize) -> usize {
+        (MAX_PLAIN + Self::GROWTH * file_size).min(MAX_BLOCK as usize + 2 * MAX_PLAIN)
+    }
+
+    pub(crate) fn new(file_size: usize, archive: &'a AtomicI64) -> Self {
+        Self {
+            file: Self::most(file_size),
+            archive,
+        }
+    }
+
+    pub(crate) fn is_spent(&self) -> bool {
+        self.file == 0 || self.archive.load(Ordering::Relaxed) < 0
+    }
+
+    // The first part that does not fit ends the unwrapping. What follows it
+    // stays packed.
+    pub(crate) fn take(&mut self, bytes: usize) -> bool {
+        let fits = bytes <= self.file
+            && self.archive.fetch_sub(bytes as i64, Ordering::Relaxed) >= bytes as i64;
+        self.file = if fits { self.file - bytes } else { 0 };
+        fits
+    }
+}
+
 // Reads a Deflate stream bit by bit, lowest bit first.
 struct Bits<'a> {
     data: &'a [u8],
@@ -712,8 +754,9 @@ impl Parts {
         recipe: Recipe,
         plain_len: usize,
         pdf: bool,
+        room: &mut Allowance,
     ) -> bool {
-        if plain_len > MAX_PLAIN - self.total {
+        if plain_len > MAX_PLAIN - self.total || !room.take(plain_len) {
             return false;
         }
         self.total += plain_len;
@@ -743,7 +786,13 @@ impl Parts {
     }
 }
 
-unsafe fn add_child(out: *mut KramTxOut, name: &mut Vec<u8>, mut plain: Vec<u8>, depth: i32) {
+unsafe fn add_child(
+    out: *mut KramTxOut,
+    name: &mut Vec<u8>,
+    mut plain: Vec<u8>,
+    depth: i32,
+    room: &mut Allowance,
+) {
     name.push(0);
     // An untouched entry may keep its input until the parent is ingested.
     // Avoid retaining a 4 KiB inflate buffer for every tiny ZIP member.
@@ -756,6 +805,7 @@ unsafe fn add_child(out: *mut KramTxOut, name: &mut Vec<u8>, mut plain: Vec<u8>,
         &mut KramBuf::from_vec(plain),
         depth + 1,
         false,
+        room,
         &mut child,
     );
     (*out).children.push(child);
@@ -763,7 +813,7 @@ unsafe fn add_child(out: *mut KramTxOut, name: &mut Vec<u8>, mut plain: Vec<u8>,
 
 // A single top-level document can make use of spare cores. Never wait
 // for the slot, since the caller may itself be an archive worker.
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 static ZIP_BUSY: AtomicBool = AtomicBool::new(false);
 const ZIP_WINDOW: usize = 8 << 20;
 
@@ -809,6 +859,7 @@ pub(crate) unsafe fn tx_zip_forward(
     data: *const u8,
     len: usize,
     depth: i32,
+    room: &mut Allowance,
     out: *mut KramTxOut,
 ) -> bool {
     if len < 30 {
@@ -870,7 +921,7 @@ pub(crate) unsafe fn tx_zip_forward(
                 declined = Some(span);
                 continue;
             };
-            if !parts.push(data, span, recipe, plain.len(), false) {
+            if !parts.push(data, span, recipe, plain.len(), false, room) {
                 break 'batches;
             }
             if parts.count == 1 {
@@ -878,7 +929,7 @@ pub(crate) unsafe fn tx_zip_forward(
             }
             name.clear();
             name.extend_from_slice(item.name);
-            add_child(out, &mut name, plain, depth);
+            add_child(out, &mut name, plain, depth, room);
         }
         prepared.clear();
     }
@@ -930,6 +981,7 @@ pub(crate) unsafe fn tx_gzip_forward(
     data: *const u8,
     len: usize,
     depth: i32,
+    room: &mut Allowance,
     out: *mut KramTxOut,
 ) -> bool {
     if len < 18 {
@@ -947,6 +999,9 @@ pub(crate) unsafe fn tx_gzip_forward(
     let Some((plain, recipe)) = unwrap_stream(&data[pos..len - 8]) else {
         return false;
     };
+    if !room.take(plain.len()) {
+        return false;
+    }
     *out = KramTxOut::new(TX_GZIP_DEFLATE);
     (*out).meta.put_size(pos);
     let mut skeleton = Vec::with_capacity(pos + 8);
@@ -954,7 +1009,7 @@ pub(crate) unsafe fn tx_gzip_forward(
     skeleton.extend_from_slice(&data[len - 8..]);
     (*out).push(SCLASS_SKELETON, skeleton);
     (*out).push(SCLASS_PREFLATE_CORR, recipe.to_vec());
-    add_child(out, &mut name.to_vec(), plain, depth);
+    add_child(out, &mut name.to_vec(), plain, depth, room);
     true
 }
 
@@ -963,7 +1018,7 @@ fn find_byte(bytes: &[u8], target: u8) -> Option<usize> {
     (!ptr.is_null()).then(|| ptr as usize - bytes.as_ptr() as usize)
 }
 
-fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
+fn pdf_parts(data: &[u8], room: &mut Allowance) -> Option<(Parts, Vec<u8>)> {
     if data.len() < 32 || !data.starts_with(b"%PDF-") {
         return None;
     }
@@ -1027,7 +1082,7 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
     }
     // A PDF does not say how much a stream expands. The team stops at eight
     // times its size. The few that need more are read again one by one.
-    let room = |span: &core::ops::Range<usize>| 8 * span.len() + 4096;
+    let guess = |span: &core::ops::Range<usize>| 8 * span.len() + 4096;
     let team = if spans.len() >= 4 {
         ZipWorkers::acquire(data.len())
     } else {
@@ -1039,7 +1094,7 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
     let mut prepared = Vec::new();
     'batches: while !next.is_empty() {
         let width = if team.is_some() {
-            window_len(next, room)
+            window_len(next, guess)
         } else {
             1
         };
@@ -1048,7 +1103,7 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
         if let (Some(workers), 2..) = (&team, width) {
             prepared.resize_with(width, || Trial::Retry);
             parallel_items(&mut prepared, workers.0, |i, result| {
-                *result = try_stream(&data[batch[i].clone()], room(&batch[i]));
+                *result = try_stream(&data[batch[i].clone()], guess(&batch[i]));
             });
         }
         let mut trials = prepared.drain(..);
@@ -1061,7 +1116,7 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
             let Some((plain, recipe)) = found else {
                 continue;
             };
-            if !parts.push(data, span.clone(), recipe, plain.len(), true) {
+            if !parts.push(data, span.clone(), recipe, plain.len(), true, room) {
                 break 'batches;
             }
             if text.is_empty() {
@@ -1074,12 +1129,17 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
     (parts.count != 0).then_some((parts, text))
 }
 
-pub(crate) unsafe fn tx_pdf_forward(data: *const u8, len: usize, out: *mut KramTxOut) -> bool {
+pub(crate) unsafe fn tx_pdf_forward(
+    data: *const u8,
+    len: usize,
+    room: &mut Allowance,
+    out: *mut KramTxOut,
+) -> bool {
     if len < 32 {
         return false;
     }
     let data = core::slice::from_raw_parts(data, len);
-    let Some((parts, text)) = pdf_parts(data) else {
+    let Some((parts, text)) = pdf_parts(data, room) else {
         return false;
     };
     *out = KramTxOut::new(TX_PDF_FLATE);
@@ -1526,7 +1586,9 @@ mod tests {
         };
         let round_trip = || {
             let mut out = KramTxOut::default();
-            assert!(unsafe { tx_pdf_forward(pdf.as_ptr(), pdf.len(), &mut out) });
+            let archive = AtomicI64::new(1 << 30);
+            let mut room = Allowance::new(pdf.len(), &archive);
+            assert!(unsafe { tx_pdf_forward(pdf.as_ptr(), pdf.len(), &mut room, &mut out) });
             let mut streams: Vec<_> = out.streams.into_iter().map(|s| s.data).collect();
             assert!(restore(&out.meta, &streams) == (true, pdf.clone()));
             // A recipe that zlib refuses.
@@ -1541,6 +1603,171 @@ mod tests {
         let alone = round_trip();
         drop(slot);
         assert!(round_trip() == alone);
+    }
+
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut body, mut directory) = (Vec::new(), Vec::new());
+        for (name, plain) in files {
+            let data = packed(plain, &RECIPES[0]);
+            let mut head = [0; 26];
+            head[..5].copy_from_slice(&[20, 0, 0, 0, 8]);
+            head[14..18].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            head[18..22].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+            head[22] = name.len() as u8;
+            directory.extend_from_slice(b"PK\x01\x02\x14\0");
+            directory.extend_from_slice(&head);
+            directory.extend_from_slice(&[0; 10]);
+            directory.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            directory.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(b"PK\x03\x04");
+            body.extend_from_slice(&head);
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&data);
+        }
+        let start = body.len() as u32;
+        body.extend_from_slice(&directory);
+        body.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        body.extend_from_slice(&[files.len() as u8, 0, files.len() as u8, 0]);
+        body.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        body.extend_from_slice(&start.to_le_bytes());
+        body.extend_from_slice(&[0; 2]);
+        body
+    }
+
+    fn gzip(plain: &[u8]) -> Vec<u8> {
+        let head = b"\x1f\x8b\x08\0\0\0\0\0\0\0";
+        [&head[..], &packed(plain, &RECIPES[0]), b"checksum"].concat()
+    }
+
+    fn png(side: usize, noise: &mut Noise) -> Vec<u8> {
+        let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&(side as u32).to_be_bytes());
+        header.extend_from_slice(&(side as u32).to_be_bytes());
+        header.extend_from_slice(&[8, 0, 0, 0, 0]);
+        let mut scan = noise.rows((side + 1) * side);
+        scan.iter_mut().step_by(side + 1).for_each(|b| *b = 0);
+        let pixels = [b"\x78\x9c", &packed(&scan, &RECIPES[0])[..], b"sum."].concat();
+        for (tag, body) in [(b"IHDR", &header), (b"IDAT", &pixels), (b"IEND", &Vec::new())] {
+            file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            file.extend_from_slice(tag);
+            file.extend_from_slice(body);
+            file.extend_from_slice(b"crc.");
+        }
+        file
+    }
+
+    fn unwrap(name: &core::ffi::CStr, file: &[u8], room: &mut Allowance) -> KramTxOut {
+        let mut out = KramTxOut::default();
+        let mut input = KramBuf::from_vec(file.to_vec());
+        unsafe { tx_forward(name.as_ptr().cast_mut(), &mut input, 0, false, room, &mut out) };
+        out
+    }
+
+    fn rebuild(tx: &KramTxOut) -> Vec<u8> {
+        let node = KramTxNode {
+            kind: tx.kind,
+            meta: tx.meta.clone().into_boxed_slice(),
+            ..Default::default()
+        };
+        let streams = tx.streams.iter().map(|s| s.data.clone());
+        let mut streams: Vec<_> = streams.map(KramBuf::from_vec).collect();
+        let children = tx.children.iter().map(rebuild);
+        let mut children: Vec<_> = children.map(KramBuf::from_vec).collect();
+        let mut out = KramBuf::EMPTY;
+        unsafe {
+            assert!(tx_inverse(&node, &mut streams, &mut children, &mut out));
+            streams.iter_mut().chain(&mut children).for_each(|b| buf_free(b));
+            out.take_vec()
+        }
+    }
+
+    // How many containers were opened, on all levels.
+    fn opened(tx: &KramTxOut) -> usize {
+        let kinds = [TX_ZIP_DEFLATE, TX_GZIP_DEFLATE, TX_PDF_FLATE, TX_PNG_PIXELS];
+        usize::from(kinds.contains(&tx.kind)) + tx.children.iter().map(opened).sum::<usize>()
+    }
+
+    #[test]
+    fn all_levels_of_a_file_share_one_allowance() {
+        let mut noise = Noise(2024);
+        let pdf = packed(&noise.words(50000), &RECIPES[0]);
+        let pdf = [b"%PDF-1.7\nstream\n\x78\x9c", &pdf[..], b"sum.\nendstream\n%%EOF\n"].concat();
+        let texts = [noise.words(40000), noise.words(30000), noise.words(90)];
+        let image = png(150, &mut noise);
+        let inner = zip(&[("a.txt", &texts[0]), ("b.png", &image), ("c.txt", &texts[2])]);
+        let file = zip(&[
+            ("first.zip", &inner),
+            ("log.gz", &gzip(&texts[1])),
+            ("page.pdf", &pdf),
+            ("photo.png", &png(130, &mut noise)),
+        ]);
+        let archive = AtomicI64::new(1 << 30);
+        let with = |file_bytes| {
+            let mut room = Allowance {
+                file: file_bytes,
+                archive: &archive,
+            };
+            let out = unwrap(c"all.zip", &file, &mut room);
+            assert!(rebuild(&out) == file);
+            (out, room.file)
+        };
+        let (all, left) = with(1 << 30);
+        assert_eq!(opened(&all), 6);
+        let need = (1 << 30) - left;
+        assert_eq!(archive.load(Ordering::Relaxed), (1 << 30) - need as i64);
+        // Every level counts, from the packed inner files to the last pixel.
+        assert!(need > 40000 + 30000 + 90 + 50000 + 151 * 150 + 131 * 130 + inner.len());
+        let (exact, left) = with(need);
+        assert!((opened(&exact), left) == (6, 0) && exact.stream_bytes() == all.stream_bytes());
+        // One byte less, and only the last part stays packed.
+        let (short, left) = with(need - 1);
+        assert_eq!((opened(&short), left), (5, 0));
+        // Fewer and fewer parts fit. Every result still gives the same file.
+        let mut last = 6;
+        for part in (0..need).rev().step_by(need / 40) {
+            let count = opened(&with(part).0);
+            assert!(count <= last);
+            last = count;
+        }
+        assert_eq!((last, with(0).0.kind), (0, TX_RAW));
+    }
+
+    #[test]
+    fn a_file_may_unpack_to_64_mib_and_a_multiple_of_its_size() {
+        assert_eq!(Allowance::most(0), 64 << 20);
+        assert_eq!(Allowance::most(1 << 20), 128 << 20);
+        assert_eq!(Allowance::most(64 << 20), 640 << 20);
+        // Inside a ZIP, 33 MiB of zeros take 200 bytes. Two of them are one
+        // too many for a small file, although each is below the limit for a
+        // single container.
+        let archive = AtomicI64::new(1 << 40);
+        for (mib, count) in [(31, 3), (33, 2)] {
+            let inner = zip(&[("zeros", &alloc::vec![0; mib << 20])]);
+            let file = zip(&[("1.zip", &inner), ("2.zip", &inner)]);
+            let out = unwrap(c"two.zip", &file, &mut Allowance::new(file.len(), &archive));
+            assert_eq!(opened(&out), count);
+            assert!(out.stream_bytes() < 65 << 20 && rebuild(&out) == file);
+        }
+    }
+
+    #[test]
+    fn all_files_of_an_archive_share_what_is_left() {
+        let mut noise = Noise(64);
+        let archive = AtomicI64::new(100000);
+        for (len, count, left) in [
+            (60000, 1, 40000),
+            (40000, 1, 0),
+            // From the first part that does not fit on, nothing is unwrapped.
+            (1, 0, -1),
+            (1, 0, -1),
+        ] {
+            let file = gzip(&noise.words(len));
+            let out = unwrap(c"a.gz", &file, &mut Allowance::new(file.len(), &archive));
+            assert_eq!(opened(&out), count);
+            assert_eq!(archive.load(Ordering::Relaxed), left);
+            assert!(rebuild(&out) == file);
+        }
     }
 
     #[test]
