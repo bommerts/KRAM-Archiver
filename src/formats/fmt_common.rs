@@ -95,6 +95,30 @@ pub(crate) unsafe fn kram_input_view(input: *mut KramInput, offset: usize, n: us
     (*input).cache.add(offset - (*input).first)
 }
 
+// Keep one range in memory with a single read. Views inside it then need
+// no more I/O. The caller bounds the size. On failure nothing changes, and
+// the smaller header window still works.
+pub(crate) unsafe fn kram_input_hold(input: *mut KramInput, start: usize, end: usize) -> bool {
+    if start >= (*input).first && end <= (*input).end {
+        return true;
+    }
+    // A later view elsewhere refills this buffer with a header window.
+    let size = end - start;
+    let data = malloc(size.max(KRAM_HEADER_WINDOW as usize));
+    if data.is_null() {
+        return false;
+    }
+    if !kram_input_read(input, start, data, size) {
+        free(data);
+        return false;
+    }
+    free((*input).cache.cast());
+    (*input).cache = data.cast();
+    (*input).first = start;
+    (*input).end = end;
+    true
+}
+
 pub(crate) unsafe fn kram_input_prefetch(input: *mut KramInput, entries: usize) {
     let len = (*input).len;
     if (*input).first == 0 && (*input).end == len {
@@ -105,18 +129,9 @@ pub(crate) unsafe fn kram_input_prefetch(input: *mut KramInput, entries: usize) 
         && len <= 8192 * entries
         && len <= 8 * 1024 * 1024
         && len <= (kram_format_budget(128) / 16) as usize
+        && kram_input_hold(input, 0, len)
     {
-        let data = malloc(len);
-        if !data.is_null() {
-            if kram_input_read(input, 0, data, len) {
-                free((*input).cache.cast());
-                (*input).cache = data.cast();
-                (*input).first = 0;
-                (*input).end = len;
-                return;
-            }
-            free(data);
-        }
+        return;
     }
     #[cfg(windows)]
     if entries > 1 && (*input).offsets.is_null() {
