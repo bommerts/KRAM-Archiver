@@ -1367,25 +1367,31 @@ unsafe fn rar_write_bytes(
     true
 }
 
+// The bytes stay in the slot until they are compressed.
+unsafe extern "C" fn pipe_rar5_read(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
+    let file = &*(*(*arg.cast::<RarPackCtx>()).list).items.add(i);
+    let raw = &mut (*slot.cast::<RarPackWork>()).comp;
+    if !read_input(file, raw) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error compressing file for RAR5: %s\n"),
+            file.full_path
+        );
+        return false;
+    }
+    true
+}
+
 unsafe extern "C" fn pipe_rar5_compress(
-    i: usize,
+    _i: usize,
     slot: *mut c_void,
     held_bytes: *mut u64,
     arg: *mut c_void,
 ) -> bool {
     let ctx: *mut RarPackCtx = arg.cast::<RarPackCtx>();
     let w: *mut RarPackWork = slot.cast::<RarPackWork>();
+    let mut raw = (*w).comp;
     buf_init(&raw mut (*w).comp);
-    let mut raw = KramBuf::EMPTY;
-    if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error compressing file for RAR5: %s\n"),
-            (*(*(*ctx).list).items.wrapping_add(i)).full_path
-        );
-        buf_free(&raw mut raw);
-        return false;
-    }
     (*w).raw_size = raw.len as u64;
     (*w).crc = kram_crc32(raw.data, raw.len);
     (*w).method = 0u8;
@@ -1598,6 +1604,8 @@ pub(crate) unsafe fn rar_arc_pack_list(
             costs,
             budget,
             SlotOps {
+                remote: fl.remote,
+                read: pipe_rar5_read,
                 produce: pipe_rar5_compress,
                 emit: pipe_rar5_emit,
                 cleanup: pipe_rar5_free,

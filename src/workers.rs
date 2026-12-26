@@ -234,6 +234,7 @@ struct Gate<T = Queue> {
     mutex: UnsafeCell<Mutex>,
     space: UnsafeCell<Condition>,
     ready: UnsafeCell<Condition>,
+    turn: UnsafeCell<Condition>,
     state: UnsafeCell<T>,
 }
 
@@ -241,6 +242,7 @@ struct Gate<T = Queue> {
 enum Event {
     Space,
     Ready,
+    Turn,
 }
 
 impl<T> Gate<T> {
@@ -250,6 +252,7 @@ impl<T> Gate<T> {
                 mutex: UnsafeCell::new(core::mem::zeroed()),
                 space: UnsafeCell::new(core::mem::zeroed()),
                 ready: UnsafeCell::new(core::mem::zeroed()),
+                turn: UnsafeCell::new(core::mem::zeroed()),
                 state: UnsafeCell::new(state),
             }
         }
@@ -262,6 +265,7 @@ impl<T> Gate<T> {
             InitializeCriticalSection(self.mutex.get());
             InitializeConditionVariable(self.space.get());
             InitializeConditionVariable(self.ready.get());
+            InitializeConditionVariable(self.turn.get());
         }
         #[cfg(target_os = "linux")]
         {
@@ -277,6 +281,12 @@ impl<T> Gate<T> {
                 pthread_mutex_destroy(self.mutex.get());
                 return false;
             }
+            if pthread_cond_init(self.turn.get(), null_mut()) != 0 {
+                pthread_cond_destroy(self.ready.get());
+                pthread_cond_destroy(self.space.get());
+                pthread_mutex_destroy(self.mutex.get());
+                return false;
+            }
         }
         true
     }
@@ -286,6 +296,7 @@ impl<T> Gate<T> {
         DeleteCriticalSection(self.mutex.get());
         #[cfg(target_os = "linux")]
         {
+            pthread_cond_destroy(self.turn.get());
             pthread_cond_destroy(self.ready.get());
             pthread_cond_destroy(self.space.get());
             pthread_mutex_destroy(self.mutex.get());
@@ -308,6 +319,7 @@ impl<T> Gate<T> {
         match event {
             Event::Space => self.space.get(),
             Event::Ready => self.ready.get(),
+            Event::Turn => self.turn.get(),
         }
     }
 }
@@ -342,6 +354,17 @@ impl<T> Locked<'_, T> {
             WakeAllConditionVariable(condition);
             #[cfg(target_os = "linux")]
             pthread_cond_broadcast(condition);
+        }
+    }
+
+    // For something that only one of the waiting threads can use.
+    fn wake_one(&self, event: Event) {
+        let condition = self.0.condition(event);
+        unsafe {
+            #[cfg(windows)]
+            WakeConditionVariable(condition);
+            #[cfg(target_os = "linux")]
+            pthread_cond_signal(condition);
         }
     }
 }
@@ -410,6 +433,7 @@ impl OrderedWriter {
     }
 }
 
+type Read = unsafe extern "C" fn(usize, *mut c_void, *mut c_void) -> bool;
 type Produce = unsafe extern "C" fn(usize, *mut c_void, *mut u64, *mut c_void) -> bool;
 type Emit = unsafe extern "C" fn(usize, *mut c_void, *mut c_void) -> bool;
 type Cleanup = unsafe extern "C" fn(*mut c_void);
@@ -418,6 +442,7 @@ struct Queue {
     next: usize,
     emitted: usize,
     bytes: u64,
+    producing: usize,
     failed: bool,
     ready: Vec<bool>,
     retained: Vec<u64>,
@@ -431,6 +456,9 @@ struct Pipeline<'a> {
     slots: *mut u8,
     stride: usize,
     capacity: usize,
+    producers: usize,
+    remote: bool,
+    read: Read,
     produce: Produce,
     cleanup: Cleanup,
     context: *mut c_void,
@@ -490,6 +518,23 @@ impl Pipeline<'_> {
         }
     }
 
+    // On a share more threads read than may compress. What they have read
+    // stays charged to the budget while they wait here for their turn.
+    fn wait_turn(&self) -> bool {
+        let mut guard = self.gate.lock();
+        loop {
+            let q = guard.queue();
+            if q.failed {
+                return false;
+            }
+            if q.producing < self.producers {
+                q.producing += 1;
+                return true;
+            }
+            guard.wait(Event::Turn);
+        }
+    }
+
     unsafe fn slot(&self, id: usize) -> *mut c_void {
         self.slots.add(id * self.stride).cast()
     }
@@ -504,12 +549,16 @@ impl Pipeline<'_> {
             let slot = self.slot(id);
             ptr::write_bytes(slot.cast::<u8>(), 0, self.stride);
             let mut held = 0;
-            let ok = (self.produce)(index, slot, &mut held, self.context);
+            let turn = (self.read)(index, slot, self.context) && (!self.remote || self.wait_turn());
+            let ok = turn && (self.produce)(index, slot, &mut held, self.context);
             if !ok {
                 self.clear(id);
             }
             let mut guard = self.gate.lock();
             let q = guard.queue();
+            if turn && self.remote {
+                q.producing -= 1;
+            }
             q.bytes -= self.costs[index];
             q.ready[id] = ok;
             if ok {
@@ -524,7 +573,11 @@ impl Pipeline<'_> {
                 guard.wake(Event::Ready);
             }
             if !ok {
+                guard.wake(Event::Turn);
                 break;
+            }
+            if self.remote {
+                guard.wake_one(Event::Turn);
             }
         }
     }
@@ -557,6 +610,7 @@ impl Pipeline<'_> {
             }
             guard.wake(Event::Space);
             if !ok {
+                guard.wake(Event::Turn);
                 return false;
             }
         }
@@ -569,9 +623,12 @@ unsafe extern "C" fn run_pipeline(arg: *mut c_void) -> ThreadResult {
     core::mem::zeroed()
 }
 
-// Each format supplies the three operations for one output slot. Both the
+// Each format supplies the four operations for one output slot. Both the
 // normal path and the early-error path must release any retained buffers.
+// Only reading may wait for a file server. All the rest needs a CPU.
 pub(crate) struct SlotOps {
+    pub(crate) remote: bool,
+    pub(crate) read: Read,
     pub(crate) produce: Produce,
     pub(crate) emit: Emit,
     pub(crate) cleanup: Cleanup,
@@ -590,6 +647,8 @@ pub(crate) unsafe fn kram_ordered_pipeline(
         return true;
     }
     let SlotOps {
+        remote,
+        read,
         produce,
         emit,
         cleanup,
@@ -601,7 +660,12 @@ pub(crate) unsafe fn kram_ordered_pipeline(
     // concurrent dictionaries on smaller archives avoids holding a full
     // set of workers while the writer waits on a few early entries.
     let target = (total_units / (3 << 20)).clamp(12, MAX_THREADS as u64) as usize;
-    let workers = count.min(target).min(kram_cpu_count().max(1) as usize);
+    let producers = count.min(target).min(kram_cpu_count().max(1) as usize);
+    let workers = if remote {
+        count.min(MAX_READERS)
+    } else {
+        producers
+    };
     let capacity = if workers == 1 {
         1
     } else {
@@ -622,6 +686,7 @@ pub(crate) unsafe fn kram_ordered_pipeline(
         next: 0,
         emitted: 0,
         bytes: 0,
+        producing: 0,
         failed: false,
         ready,
         retained,
@@ -635,6 +700,9 @@ pub(crate) unsafe fn kram_ordered_pipeline(
         slots,
         stride,
         capacity,
+        producers,
+        remote,
+        read,
         produce,
         cleanup,
         context,
@@ -661,7 +729,8 @@ pub(crate) unsafe fn kram_ordered_pipeline(
         for index in 0..count {
             ptr::write_bytes(slots, 0, stride);
             let mut held = 0;
-            ok = produce(index, slots.cast(), &mut held, context)
+            ok = read(index, slots.cast(), context)
+                && produce(index, slots.cast(), &mut held, context)
                 && emit(index, slots.cast(), context);
             pipeline.clear(0);
             if !ok {
@@ -706,7 +775,123 @@ pub(crate) fn parallel_items<T: Send, F: Fn(usize, &mut T) + Sync>(
 
 #[cfg(test)]
 mod tests {
-    use super::{first_jobs, heavy_first, spread_index};
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    const JOBS: usize = 300;
+    #[derive(Default)]
+    struct Seen {
+        want_reading: usize,
+        reading: AtomicUsize,
+        most_reading: AtomicUsize,
+        producing: AtomicUsize,
+        most_producing: AtomicUsize,
+        kept: AtomicUsize,
+        emitted: AtomicUsize,
+        fail_at: Option<usize>,
+        failed: AtomicBool,
+        reads_after_failure: AtomicUsize,
+    }
+
+    unsafe extern "C" fn read(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
+        let seen = &*arg.cast::<Seen>();
+        if seen.failed.load(SeqCst) {
+            seen.reads_after_failure.fetch_add(1, SeqCst);
+        }
+        let now = seen.reading.fetch_add(1, SeqCst) + 1;
+        seen.most_reading.fetch_max(now, SeqCst);
+        // Like a server that answers only once enough requests are waiting.
+        let start = std::time::Instant::now();
+        while seen.most_reading.load(SeqCst) < seen.want_reading && start.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        seen.reading.fetch_sub(1, SeqCst);
+        if seen.fail_at == Some(i) {
+            seen.failed.store(true, SeqCst);
+            return false;
+        }
+        seen.kept.fetch_add(1, SeqCst);
+        *slot.cast::<usize>() = i + 1;
+        true
+    }
+
+    unsafe extern "C" fn produce(
+        i: usize,
+        slot: *mut c_void,
+        held: *mut u64,
+        arg: *mut c_void,
+    ) -> bool {
+        let seen = &*arg.cast::<Seen>();
+        assert_eq!(*slot.cast::<usize>(), i + 1);
+        let now = seen.producing.fetch_add(1, SeqCst) + 1;
+        seen.most_producing.fetch_max(now, SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        seen.producing.fetch_sub(1, SeqCst);
+        *held = 1;
+        true
+    }
+
+    unsafe extern "C" fn emit(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
+        let seen = &*arg.cast::<Seen>();
+        assert_eq!(*slot.cast::<usize>(), i + 1);
+        seen.emitted.fetch_add(1, SeqCst) == i
+    }
+
+    // The pipeline has no context here, so a slot keeps a count of its own.
+    static CLEARED: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn cleanup(slot: *mut c_void) {
+        CLEARED.fetch_add(usize::from(*slot.cast::<usize>() != 0), SeqCst);
+        *slot.cast::<usize>() = 0;
+    }
+
+    fn run(remote: bool, want_reading: usize, fail_at: Option<usize>, budget: u64) -> (bool, Seen) {
+        let mut seen = Seen {
+            want_reading,
+            fail_at,
+            ..Seen::default()
+        };
+        let mut costs = [10u64; JOBS];
+        CLEARED.store(0, SeqCst);
+        let ok = unsafe {
+            kram_ordered_pipeline(
+                JOBS,
+                0,
+                size_of::<usize>(),
+                costs.as_mut_ptr(),
+                budget,
+                SlotOps {
+                    remote,
+                    read,
+                    produce,
+                    emit,
+                    cleanup,
+                },
+                (&raw mut seen).cast(),
+            )
+        };
+        assert_eq!(CLEARED.load(SeqCst), seen.kept.load(SeqCst));
+        (ok, seen)
+    }
+
+    #[test]
+    fn a_share_gets_more_readers_but_no_more_producers() {
+        let cpus = unsafe { kram_cpu_count() } as usize;
+        let (ok, local) = run(false, 0, None, 1 << 20);
+        assert!(ok && local.emitted.load(SeqCst) == JOBS);
+        assert!(local.most_reading.load(SeqCst) <= cpus.min(12));
+        let (ok, share) = run(true, 40, None, 1 << 20);
+        assert!(ok && share.emitted.load(SeqCst) == JOBS);
+        assert!(share.most_reading.load(SeqCst) >= 40);
+        assert!(share.most_producing.load(SeqCst) <= cpus.min(12));
+        // Everything that is read or waits for its turn counts as memory.
+        let (ok, tight) = run(true, 5, None, 50);
+        assert!(ok && tight.emitted.load(SeqCst) == JOBS);
+        assert!(tight.most_reading.load(SeqCst) <= 5);
+        // Requests already on their way may finish. No new ones are made.
+        let (ok, lost) = run(true, 40, Some(70), 1 << 20);
+        assert!(!ok);
+        assert!(lost.reads_after_failure.load(SeqCst) <= MAX_READERS);
+    }
 
     #[test]
     fn pipeline_promotes_only_jobs_that_fit_before_a_large_entry() {

@@ -2767,6 +2767,7 @@ extern "C" {
     ) -> u32;
     pub(crate) fn WaitForSingleObject(arg0: *mut c_void, arg1: u32) -> u32;
     pub(crate) fn WakeAllConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
+    pub(crate) fn WakeConditionVariable(arg0: *mut _RTL_CONDITION_VARIABLE);
     pub(crate) fn WideCharToMultiByte(
         arg0: u32,
         arg1: u32,
