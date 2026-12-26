@@ -4865,7 +4865,10 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
     }
     let blocks = &r.man.buckets;
     let stored = blocks.iter().all(|b| b.codec == CODEC_STORE);
-    let workers = worker_limit(budget, if stored { 1 } else { 18 }, 4) as usize;
+    // Extraction waits for the disk, and four workers keep up with that.
+    // A check has nothing to write and gets faster with up to twelve.
+    let most = if dir.is_null() { 12 } else { 4 };
+    let workers = worker_limit(budget, if stored { 1 } else { 18 }, most) as usize;
     if workers < 2 {
         return None;
     }
