@@ -4090,7 +4090,9 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
             } else if id == ID_SET_UPD_ON || id == ID_SET_UPD_OFF {
                 let on: bool = id == ID_SET_UPD_ON;
                 gui_pref_save_auto_update(on);
-                if !on {
+                if on {
+                    gui_pref_save_next_update_check(0); // the next start looks again
+                } else {
                     gui_forget_automatic_updates();
                 }
                 wcscpy(

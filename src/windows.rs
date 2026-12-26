@@ -2691,6 +2691,7 @@ extern "C" {
     ) -> i32;
     pub(crate) fn SetFocus(arg0: *mut HWND__) -> *mut HWND__;
     pub(crate) fn SetForegroundWindow(arg0: *mut HWND__) -> i32;
+    pub(crate) fn SetLastError(code: u32);
     pub(crate) fn SetMenuItemInfoW(
         arg0: *mut HMENU__,
         arg1: u32,

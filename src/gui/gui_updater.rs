@@ -1010,6 +1010,13 @@ impl SavedUpdate {
             if file != INVALID_FILE {
                 return Some(UpdateTurn(file));
             }
+            // 32 is a busy window. 5 is a lock that Windows is just removing, or a folder KRAM
+            // cannot write to. Anything else, such as a missing folder, will not change.
+            let wait_ms = match GetLastError() {
+                32 => wait_ms,
+                5 => wait_ms.min(2_000),
+                _ => 0,
+            };
             if GetTickCount64() - start >= wait_ms {
                 return None;
             }
@@ -1056,21 +1063,21 @@ impl SavedUpdate {
         proof.digest().is_some().then_some(proof)
     }
 
-    /// Saves the record of the release to download. Files of any other release go. It is
-    /// written anew each time, so that it never gets older than the files it belongs to.
+    /// Saves the record of the release to download. Files of any other release go. The same
+    /// record is written over itself each time, so that it never gets older than the files it
+    /// belongs to, and is not lost when KRAM or the PC stops in the middle.
     unsafe fn save_record(&self, proof: &ReleaseProof) {
-        if self.record() != Some(*proof) {
+        let same = self.record() == Some(*proof);
+        if !same {
             self.remove();
         }
-        let mut path = self.path(wide!(".txt"));
-        DeleteFileW(path.as_mut_ptr());
         let file = CreateFileW(
-            path.as_mut_ptr(),
+            self.path(wide!(".txt")).as_mut_ptr(),
             0x40000000,
             0,
             ptr::null_mut(),
-            1,
-            128,
+            if same { 3 } else { 1 },
+            0x00200080, // do not follow links
             ptr::null_mut(),
         );
         if file != INVALID_FILE {
@@ -1585,11 +1592,16 @@ pub(crate) unsafe fn gui_updater_download(
     // one that only looks for a moment while it starts. A manual one waits longer, because
     // the automatic one it replaces may need 30 seconds to notice.
     let Some(_turn) = saved.take_turn(if info.automatic { 2_000 } else { 35_000 }) else {
+        let busy = GetLastError() == 32;
         if !err_buf.is_null() {
             snprintf!(
                 err_buf,
                 err_cap,
-                cstr!("Another KRAM window is downloading this update.")
+                if busy {
+                    cstr!("Another KRAM window is downloading this update.")
+                } else {
+                    cstr!("Failed to create temporary update file.")
+                }
             );
         }
         return false;
@@ -1622,9 +1634,21 @@ pub(crate) unsafe fn gui_updater_download(
         ) {
             return false;
         }
+        SetLastError(0);
         let file = lock_trusted_installer(part_path.as_mut_ptr(), &info.proof);
         if file != INVALID_FILE {
             break file;
+        }
+        if GetLastError() == 32 {
+            // A virus scanner has it open, for example. The next start checks it again.
+            if !err_buf.is_null() {
+                snprintf!(
+                    err_buf,
+                    err_cap,
+                    cstr!("Another program is using the downloaded update. Please try again.")
+                );
+            }
+            return false;
         }
         DeleteFileW(part_path.as_mut_ptr());
         if !again {
@@ -1701,7 +1725,7 @@ pub(crate) unsafe fn gui_updater_launch_installer(
             snprintf!(
                 err_buf,
                 err_cap,
-                cstr!("Update blocked. The installer no longer matches the verified KRAM release.")
+                cstr!("Update blocked. The installer no longer matches the verified KRAM release. Choose Help > Check for Updates to get it again.")
             );
         }
         return false;
