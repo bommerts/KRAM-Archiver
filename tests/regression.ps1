@@ -189,6 +189,27 @@ try {
     Invoke-KramTest @('unpack', "$root/tables.rar", "$root/tables")
     if ([IO.File]::ReadAllText("$root/tables/table.txt") -cne 'ABBAABBA') { throw 'Bad RAR4 table reuse' }
 
+    # Big RAR entries are checked and written while they are decoded. Repeat
+    # bytes from the far end of the 256 KiB dictionary, across every step.
+    $wide = [byte[]]::new(24MB + 77)
+    [Random]::new(91).NextBytes($wide)
+    foreach ($i in 1..95) {
+        [Buffer]::BlockCopy($wide, ($i - 1) * 256KB + $i, $wide, $i * 256KB, 150KB)
+    }
+    [IO.File]::WriteAllBytes("$root/wide.bin", $wide)
+    Invoke-KramTest @('pack', "$root/wide.bin", "$root/wide.rar", '--mode', 'fast')
+    Invoke-KramTest @('verify', "$root/wide.rar")
+    Invoke-KramTest @('unpack', "$root/wide.rar", "$root/wide")
+    Assert-SameFile "$root/wide.bin" "$root/wide/wide.bin"
+    [IO.File]::WriteAllText("$root/wide/wide.bin", 'keep')
+    $null = Invoke-KramTest @('unpack', "$root/wide.rar", "$root/wide") 1
+    if ([IO.File]::ReadAllText("$root/wide/wide.bin") -ne 'keep') { throw 'Replaced a big RAR output' }
+    # Most of the file is written by the time this damage shows.
+    $damaged = [IO.File]::ReadAllBytes("$root/wide.rar")
+    $damaged[$damaged.Length - 5000] = $damaged[$damaged.Length - 5000] -bxor 16
+    [IO.File]::WriteAllBytes("$root/wide-bad.rar", $damaged)
+    Assert-RejectedBlocks "$root/wide-bad.rar" "$root/wide-bad"
+
     $savedTmp = $env:TMP
     $savedTmpDir = $env:TMPDIR
     try {
