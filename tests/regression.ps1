@@ -23,27 +23,32 @@ function Assert-SameFile($First, $Second) {
     }
 }
 
-function Assert-RejectedBlocks($Archive, $Destination) {
-    $null = Invoke-KramTest @('verify', $Archive) 1
-    # A failed decoder must release workers waiting for their turn to write.
+# Stop a run that hangs or repeats its work instead of holding up the suite.
+function Invoke-KramTimed([string[]]$Arguments, [int]$Expected = 0, [int]$Seconds = 30) {
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $start.RedirectStandardError = $true
-    foreach ($item in 'unpack', $Archive, $Destination) { $start.ArgumentList.Add($item) }
+    foreach ($item in $Arguments) { $start.ArgumentList.Add($item) }
     $process = [Diagnostics.Process]::Start($start)
     try {
         $output = $process.StandardOutput.ReadToEndAsync()
         $errors = $process.StandardError.ReadToEndAsync()
-        if (!$process.WaitForExit(30000)) {
+        if (!$process.WaitForExit($Seconds * 1000)) {
             $process.Kill()
             [void]$process.WaitForExit(5000)
-            throw "Timed out restoring damaged archive $Archive"
+            throw "Timed out after $Seconds seconds: $Arguments"
         }
-        if ($process.ExitCode -ne 1) {
-            throw "Unexpected exit $($process.ExitCode) restoring $Archive. $($output.Result) $($errors.Result)"
+        if ($process.ExitCode -ne $Expected) {
+            throw "Unexpected exit $($process.ExitCode) for $Arguments. $($output.Result) $($errors.Result)"
         }
     } finally { $process.Dispose() }
+}
+
+function Assert-RejectedBlocks($Archive, $Destination) {
+    $null = Invoke-KramTest @('verify', $Archive) 1
+    # A failed decoder must release workers waiting for their turn to write.
+    Invoke-KramTimed @('unpack', $Archive, $Destination) 1
     if (Get-ChildItem -LiteralPath $Destination -File -Force -ErrorAction SilentlyContinue) {
         throw "Damaged archive left output behind in $Destination"
     }
@@ -679,6 +684,51 @@ try {
             Assert-SameFile $item.FullName "$root/folder-$mode/$relative"
         }
     }
+
+    # A large bitmap and a ZIP of 16 others unpack to one block of 120 MB. Each
+    # small bitmap in the 50 ZIPs needs it too. Decoding it again every time
+    # takes 30 seconds.
+    $images = "$root/images"
+    New-Item -ItemType Directory -Path $images, "$root/medium", "$root/small" | Out-Null
+    foreach ($i in 1..47) {
+        $path, $width, $height =
+            if ($i -eq 1) { "$images/large.bmp", 4000, 5000 }
+            elseif ($i -le 17) { "$root/medium/$i.bmp", 1000, 1250 }
+            else { "$root/small/$i.bmp", 32, 32 }
+        $bitmap = [byte[]]::new(54 + 3 * $width * $height)
+        foreach ($field in @(0, 0x4D42), @(2, $bitmap.Length), @(10, 54), @(14, 40),
+                           @(18, $width), @(22, $height), @(26, 0x180001), @(90, $i)) {
+            [BitConverter]::GetBytes([int]$field[1]).CopyTo($bitmap, $field[0])
+        }
+        [IO.File]::WriteAllBytes($path, $bitmap)
+    }
+    Invoke-KramTest @('pack', "$root/medium", "$images/medium.zip", '--mode', 'fast')
+    Invoke-KramTest @('pack', "$root/small", "$root/small.zip", '--mode', 'fast')
+    $zip = [IO.File]::ReadAllBytes("$root/small.zip")
+    foreach ($i in 1..50) {
+        # Change the time of the first entry to make each ZIP different.
+        $zip[10] = $i
+        [IO.File]::WriteAllBytes("$images/$i.zip", $zip)
+    }
+    Invoke-KramTimed @('pack', $images, "$root/images.krm", '--mode', 'fast') -Seconds 15
+    $info = Invoke-KramTest @('info', "$root/images.krm")
+    if ($info -notmatch 'PixelResiduals\s+\S+\s+120\d{6}\s') { throw "Expected one large pixel block. $info" }
+    Invoke-KramTimed @('unpack', "$root/images.krm", "$root/images-out") -Seconds 15
+    foreach ($item in Get-ChildItem $images -File) {
+        Assert-SameFile $item.FullName "$root/images-out/$($item.Name)"
+    }
+    # Damage the pixel block, the first one. Checking and unpacking take
+    # different paths, and both must name a file that needs it.
+    $damaged = [IO.File]::ReadAllBytes("$root/images.krm")
+    $start = 11 + [BitConverter]::ToUInt32($damaged, 7)
+    if ($damaged[$start] -ne 0x28) { throw 'Expected a Zstd frame for the pixels' }
+    $damaged[$start] = 0
+    [IO.File]::WriteAllBytes("$root/images-bad.krm", $damaged)
+    foreach ($arguments in @('verify', "$root/images-bad.krm"), @('unpack', "$root/images-bad.krm", "$root/images-bad")) {
+        $failure = Invoke-KramTest $arguments 1
+        if ($failure -notmatch 'Failed to restore or verify: \S+\.(bmp|zip)') { throw "No file named. $failure" }
+    }
+    if (Get-ChildItem "$root/images-bad" -File -Force -ErrorAction SilentlyContinue) { throw 'Damaged pixels left output behind' }
 
     $many = "$root/many"
     New-Item -ItemType Directory -Path $many | Out-Null

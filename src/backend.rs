@@ -1735,6 +1735,7 @@ pub(crate) unsafe fn backend_compress_batch(
     let mut capacity = count * NUM_TRIALS as usize;
     let mut input_bytes = 0u64;
     let mut longest_split = 0;
+    let mut outputs = 0u64;
     let mut retained = 0u64;
     let mut peak = 12u64 << 20;
     for (i, b) in buckets.iter().enumerate() {
@@ -1742,7 +1743,7 @@ pub(crate) unsafe fn backend_compress_batch(
         init_competition(ctx, b.sc, (*b.raw).data, (*b.raw).len, mode, span, b.window);
         input_bytes += ctx.len as u64;
         // Keep all competing outputs until the last worker stops.
-        retained += ctx.len as u64 * 4;
+        outputs += ctx.len as u64 * 4;
         let weight = ctx.candidates[TRY_LZMA2 as usize].weight;
         if weight == 0 {
             continue;
@@ -1779,6 +1780,9 @@ pub(crate) unsafe fn backend_compress_batch(
         ];
         peak = peak.max(lzma_raw_encoder_memusage(filters.as_mut_ptr()));
     }
+    // Unpacked documents and images compress so well that their outputs stay
+    // far below this estimate. Always leave a quarter for the search tables.
+    retained += outputs.min(u64::from(work_mib) * (768 << 10));
 
     // Each LZMA search needs a large private table. Small batches can
     // use fewer workers unless that would serialize pieces of the same
