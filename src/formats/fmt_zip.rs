@@ -1089,6 +1089,10 @@ pub(crate) unsafe fn zip_stream(
         // decoded as well, and that decides and tells the user.
         return ok && crc == (*e).crc32;
     }
+    if !file.is_null() && ferror(file) != 0 {
+        // Nothing is wrong with the archive.
+        return false;
+    }
     if !ok {
         fprintf!(
             error_stream(),

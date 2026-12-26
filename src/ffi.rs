@@ -355,7 +355,8 @@ extern "C" {
     pub(crate) fn fopen(arg0: *mut i8, arg1: *mut i8) -> *mut _iobuf;
     pub(crate) fn fread(arg0: *mut c_void, arg1: usize, arg2: usize, arg3: *mut _iobuf) -> usize;
     pub(crate) fn free(arg0: *mut c_void);
-    pub(crate) fn fwrite(
+    #[link_name = "fwrite"]
+    pub(crate) fn crt_fwrite(
         data: *const c_void,
         size: usize,
         count: usize,

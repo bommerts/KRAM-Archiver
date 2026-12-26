@@ -1943,7 +1943,7 @@ unsafe fn stream_pack(
                 break 'cleanup;
             }
         }
-        if !direct && (fflush(spool.fp) != 0 || _fseeki64(spool.fp, 0i64, 0) != 0) {
+        if !direct && !(noted(fflush(spool.fp) == 0) && _fseeki64(spool.fp, 0i64, 0) == 0) {
             break 'cleanup;
         }
         manifest_encode(&raw mut man, &raw mut header);
@@ -2119,7 +2119,7 @@ unsafe fn stage_completed(cpu: *mut BktCompCtx, n: usize, path: *mut i8) -> bool
         *(&raw mut (*cpu).staged as *mut usize).wrapping_add(i) = (*data).len;
         buf_free(data);
     }
-    fflush(fp) == 0 && _fseeki64(fp, 0i64, 0) == 0
+    noted(fflush(fp) == 0) && _fseeki64(fp, 0i64, 0) == 0
 }
 
 unsafe fn copy_staged(src: *mut _iobuf, dest: *mut _iobuf, mut remaining: usize) -> bool {

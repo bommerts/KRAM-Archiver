@@ -258,7 +258,7 @@ unsafe fn zip_deflate_piece(
 
 unsafe fn seek(ctx: *mut ZipPackCtx, to: u64) -> bool {
     (*ctx).out_off = to;
-    _fseeki64((*ctx).fp, to as i64, 0) == 0
+    noted(fflush((*ctx).fp) == 0) && _fseeki64((*ctx).fp, to as i64, 0) == 0
 }
 
 unsafe fn put(ctx: *mut ZipPackCtx, data: *mut u8, len: u64) -> bool {
@@ -437,7 +437,7 @@ unsafe fn zip_wrap_stored(ctx: *mut ZipPackCtx, pieces: u64) -> bool {
     let mut data = Vec::<u8>::with_capacity(n);
     // An output can only be written, so a second stream reads it.
     let file = kram_open_read((*ctx).temp);
-    let mut ok = !file.is_null() && fflush((*ctx).fp) == 0;
+    let mut ok = !file.is_null() && noted(fflush((*ctx).fp) == 0);
     for i in (0..pieces).rev() {
         ok = ok
             && _fseeki64(file, (start + i * PIECE) as i64, 0) == 0

@@ -391,6 +391,24 @@ try {
             }
         } finally { $held.ForEach({ $_.Dispose() }) }
         if (Get-ChildItem $root -File -Filter 'busy.*') { throw 'Unreadable files produced an archive' }
+
+        # If writing fails, one line says why and where. No other line may
+        # blame the archive or the input.
+        $denied = New-Item -ItemType Directory -Path "$root/denied"
+        $null = icacls $denied.FullName /deny '*S-1-1-0:(WD,AD)'
+        foreach ($ext in 'krm','zip','rar','arj') {
+            foreach ($run in @('pack', $busy, "$denied/a.$ext"),
+                             @('unpack', "$root/there.$ext", "$denied/new"),
+                             @('unpack', "$root/there.$ext", $denied.FullName),
+                             @('convert', "$root/sample.zip", "$denied/a.$ext")) {
+                $message = Invoke-KramTest $run 1
+                if ([regex]::Matches($message, '(?m)^Error: no permission to write: .*denied').Count -ne 1 -or
+                    [regex]::Matches($message, 'Error').Count -ne 1) {
+                    throw "Expected one reason from $run. $message"
+                }
+            }
+        }
+        if (Get-ChildItem $denied -Force) { throw 'Wrote to a folder without permission' }
     }
 
     # Stored v3 manifest with one bucket whose offset is past its payload.
@@ -426,6 +444,18 @@ try {
     if ([IO.File]::ReadAllText("$root/duplicate/FIRST.txt") -cne 'First') { throw 'Wrong entry won' }
     $null = Invoke-KramTest @('convert', "$root/duplicate.krm", "$root/duplicate.zip") 1
     if (Test-Path "$root/duplicate.zip") { throw 'Converted two files with one name' }
+    # Here the name is taken while the large one is still being written.
+    $zip = [IO.Compression.ZipFile]::Open("$root/same.zip", 'Create')
+    try {
+        foreach ($size in 24MB, 9) {
+            $stream = $zip.CreateEntry('same.bin', 'NoCompression').Open()
+            try { $stream.Write([byte[]]::new($size)) } finally { $stream.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+    $message = Invoke-KramTest @('unpack', "$root/same.zip", "$root/same") 1
+    if ([regex]::Matches($message, 'Destination already exists.*same\.bin').Count -ne 1) {
+        throw "Expected the taken name. $message"
+    }
 
     # Exercise matching and early rejection of DEFLATE streams. A sync flush
     # changes the stream layout without changing any of its decompressed bytes.
