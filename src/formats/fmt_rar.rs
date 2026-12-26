@@ -423,7 +423,8 @@ unsafe fn rar5_apply_filter(f: &Rar5Filter, buf: *mut u8, from: usize, buf_len: 
             let b: u8 = *data.add(cur);
             cur += 1;
             if b == 232 || b == cmp2 {
-                let offset: u32 = (start + cur) as u32;
+                // Offsets start again at zero every 16 MiB.
+                let offset: u32 = (start + cur) as u32 % file_size;
                 let addr: u32 = rd_u32le(data.add(cur));
                 if (addr as i32) < 0 {
                     if (addr.wrapping_add(offset) as i32) >= 0 {
@@ -3654,6 +3655,23 @@ mod window_tests {
                 pos = out.stop.max(next);
                 assert!(pos < 5 << 20);
             }
+        }
+    }
+
+    #[test]
+    fn x86_offsets_start_again_every_16_mib() {
+        for (at, offset) in [(5, 5), ((16 << 20) - 1, 0xff_ffff), (17 << 20, 1 << 20)] {
+            // The filter counts from behind the call byte.
+            let mut code = [0xe8, 0x56, 0x34, 0x12, 0, 0, 0, 0];
+            let filter = Rar5Filter {
+                block_start: at,
+                block_len: 8,
+                r#type: 1,
+                channels: 0,
+            };
+            unsafe { rar5_apply_filter(&filter, code.as_mut_ptr(), at as usize, 8) };
+            let target = 0x12_3456u32.wrapping_sub((offset + 1) % (16 << 20));
+            assert_eq!(code[1..5], target.to_le_bytes(), "{at}");
         }
     }
 
