@@ -5053,17 +5053,9 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
     }
     (*r).read_ahead = ahead as u64 * 1024u64 * 1024u64;
     if n == 1usize && (*m).total_dedup_saved != 0 && (*r).largest_transform == 0 {
-        // A compacted batch holds at most 64 MiB of distinct data.
-        let keep: u64 = (if work_mib < 256u32 {
-            work_mib / 4u32
-        } else {
-            64u32
-        }) as u64
-            * 1024u64
-            * 1024u64;
-        if keep > (12u32 * 1024u32 * 1024u32) as u64 {
-            (*r).shared_cache = keep;
-        }
+        // A compacted batch holds at most 64 MiB of distinct data. With less
+        // room than that, repeats decode the same blocks again and again.
+        (*r).shared_cache = u64::from(work_mib.min(64)) << 20;
     }
     let solid: bool = (*m).buckets.len() <= SCLASS_COUNT as usize
         && (*r).largest_transform <= (64u32 * 1024u32 * 1024u32) as u64;
