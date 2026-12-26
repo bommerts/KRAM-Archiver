@@ -49,6 +49,19 @@ function Assert-RejectedBlocks($Archive, $Destination) {
     }
 }
 
+# A locked byte fails a read the way a lost share does. The message must not
+# blame the archive.
+function Assert-ReadError($Archive, [long]$At) {
+    $holder = [IO.File]::Open($Archive, 'Open', 'Read', 'ReadWrite')
+    try {
+        $holder.Lock($At, 1)
+        $message = Invoke-KramTest @('verify', $Archive) 1
+    } finally { $holder.Dispose() }
+    if ($message -notmatch 'cannot read \w+ archive' -or $message -match 'invalid') {
+        throw "Expected a read error at $At in $Archive. $message"
+    }
+}
+
 New-Item -ItemType Directory -Path $root | Out-Null
 try {
     New-Item -ItemType Directory -Path "$src/sub" | Out-Null
@@ -82,7 +95,8 @@ try {
         $data = [IO.File]::ReadAllBytes($archive)
         $short = "$root/short.$ext"
         [IO.File]::WriteAllBytes($short, $data[0..($data.Length-2)])
-        $null = Invoke-KramTest @('verify', $short) 1
+        $message = Invoke-KramTest @('verify', $short) 1
+        if ($message -notmatch 'invalid') { throw "Expected a damaged $ext archive. $message" }
     }
     # A partial final group exercises the interleaved directory writers.
     # Include both stored and compressed entries near block boundaries.
@@ -118,7 +132,12 @@ try {
                 Assert-SameFile (Join-Path $mixed $name) (Join-Path $dest $name)
             }
         }
+        if ($IsWindows) {
+            foreach ($at in 0, ((Get-Item $archive).Length -shr 1)) { Assert-ReadError $archive $at }
+        }
     }
+    $message = Invoke-KramTest @('verify', "$root/missing.zip") 1
+    if ($message -notmatch 'cannot read') { throw "Expected a read error. $message" }
 
     # This solid frame is big enough to start checking files during decode.
     # An error in its last block must still fail the entire operation.
@@ -571,6 +590,9 @@ try {
         Assert-SameFile $direct "$root/mixed-blocks/blocks.bin"
         $null = Invoke-KramTest @('unpack', $archive, "$root/mixed-blocks") 1
         Assert-SameFile $direct "$root/mixed-blocks/blocks.bin"
+        if ($IsWindows) {
+            foreach ($at in 1MB, ((Get-Item $archive).Length - 1)) { Assert-ReadError $archive $at }
+        }
         $file = [IO.File]::Open($archive, [IO.FileMode]::Open)
         try {
             $file.Position = 1MB

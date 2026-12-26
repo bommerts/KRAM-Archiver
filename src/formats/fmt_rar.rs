@@ -2381,11 +2381,13 @@ unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
             }
         }
     }
-    fprintf!(
-        error_stream(),
-        cstr!("Error: invalid RAR archive: %s\n"),
-        path
-    );
+    if !kram_input_report(&raw const (*r).input, cstr!("RAR"), path) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: invalid RAR archive: %s\n"),
+            path
+        );
+    }
     rar_close(r);
     false
 }
@@ -2749,6 +2751,9 @@ pub(crate) unsafe fn rar_arc_unpack(
         free(ok.cast::<c_void>());
     }
     let ver: i32 = r.ver;
+    if !all_ok {
+        kram_input_report(&raw const r.input, cstr!("RAR"), archive_path);
+    }
     rar_close(&raw mut r);
     let elapsed: f64 = kram_now_sec() - t0;
     if !stats.is_null() {

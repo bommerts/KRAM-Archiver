@@ -1,5 +1,6 @@
 use crate::*;
 use alloc::{boxed::Box, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 const KRAM_MAX_FILES: u32 = 500000;
 
 // The solid path handles at most 4096 files. A batch can contain up to
@@ -135,6 +136,9 @@ pub(crate) struct Reader {
     pub(crate) first: usize,
     pub(crate) decode_workers: i32,
     pub(crate) neural_decode_failed: bool,
+    // Set when the archive could not be read, for example after its share was
+    // lost. That is not the same as a damaged archive.
+    pub(crate) unreadable: AtomicBool,
     pub(crate) pinned: bool,
     pub(crate) check: *mut PackCheck,
     pub(crate) stamp: FileStamp,
@@ -598,7 +602,22 @@ unsafe fn read_block_at(batch: *mut DecodeBatch, at: u64, dst: *mut u8, len: usi
     let handle = (*batch).handle;
     #[cfg(target_os = "linux")]
     let handle = fileno((*(*batch).reader).fp);
-    read_at(handle, at, dst, len)
+    read_archive_at((*batch).reader, handle, at, dst, len)
+}
+
+// The stream keeps its own error flag, but workers read past it.
+unsafe fn read_archive_at(
+    r: *const Reader,
+    handle: ReadHandle,
+    at: u64,
+    dst: *mut u8,
+    len: usize,
+) -> bool {
+    let ok = read_at(handle, at, dst, len);
+    if !ok {
+        (*r).unreadable.store(true, Relaxed);
+    }
+    ok
 }
 
 // The BLAKE3 library hashes each aligned part in the reading thread.
@@ -2699,6 +2718,7 @@ pub(crate) unsafe fn kram_pack_list(
 
 unsafe fn reader_close(r: *mut Reader) {
     if !(*r).fp.is_null() {
+        *(*r).unreadable.get_mut() |= ferror((*r).fp) != 0;
         fclose((*r).fp);
     }
     if !(*r).cache.is_null() {
@@ -2841,6 +2861,7 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
     r.write(Reader::default());
     (*r).fp = fp;
     if (*r).fp.is_null() {
+        *(*r).unreadable.get_mut() = true;
         return false;
     }
     let mut hdr: [u8; 11] = [0; 11];
@@ -2917,12 +2938,26 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
         return true;
     }
     buf_free(&raw mut decoded);
+    *(*r).unreadable.get_mut() = size < 0;
     reader_close(r);
     false
 }
 
 unsafe fn reader_open(r: *mut Reader, path: *mut i8) -> bool {
     reader_open_file(r, kram_open_read(path))
+}
+
+// Like kram_input_report. Call it once the reader is closed.
+unsafe fn reader_report(r: &Reader, path: *mut i8) -> bool {
+    let failed = r.unreadable.load(Relaxed);
+    if failed {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: cannot read KRAM archive: %s\n"),
+            path
+        );
+    }
+    failed
 }
 
 // Zstd can decode with its source at the end of the destination buffer.
@@ -4932,6 +4967,7 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
         return Some(false);
     }
     struct Job<'a> {
+        reader: *const Reader,
         blocks: &'a [KramBucketRec],
         handle: ReadHandle,
         out: &'a OrderedWriter,
@@ -4967,7 +5003,8 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
                 for (j, part) in parts[..size.div_ceil(PIECE)].iter_mut().enumerate() {
                     let offset = j * PIECE;
                     let len = PIECE.min(size - offset);
-                    if !read_at(job.handle, at + offset as u64, scratch.as_mut_ptr(), len) {
+                    let at = at + offset as u64;
+                    if !read_archive_at(job.reader, job.handle, at, scratch.as_mut_ptr(), len) {
                         return false;
                     }
                     let bytes = core::slice::from_raw_parts(scratch.as_ptr(), len);
@@ -4990,7 +5027,7 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
                     cap,
                     len: 0,
                 };
-                if !read_at(job.handle, at, frame.data.add(cap - n), n)
+                if !read_archive_at(job.reader, job.handle, at, frame.data.add(cap - n), n)
                     || !decode_frame(&mut frame, b)
                 {
                     return false;
@@ -5009,6 +5046,7 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
     blake3_hasher_init(&mut hash);
     let started = OrderedWriter::run(output.fp, |out| {
         let mut job = Job {
+            reader: r,
             blocks,
             handle,
             out,
@@ -5285,11 +5323,13 @@ pub(crate) unsafe fn kram_unpack_file(
 ) -> bool {
     let mut r = Reader::default();
     if !reader_open_file(&raw mut r, fp) {
-        fprintf!(
-            error_stream(),
-            cstr!("Invalid or unsupported KRAM archive: %s\n"),
-            archive_path
-        );
+        if !reader_report(&r, archive_path) {
+            fprintf!(
+                error_stream(),
+                cstr!("Invalid or unsupported KRAM archive: %s\n"),
+                archive_path
+            );
+        }
         return false;
     }
     let mut count: usize = 0;
@@ -5317,17 +5357,22 @@ pub(crate) unsafe fn kram_unpack_file(
         );
     }
     reader_close(&raw mut r);
+    if !ok {
+        reader_report(&r, archive_path);
+    }
     ok
 }
 
 pub(crate) unsafe fn kram_info(archive_path: *mut i8) -> bool {
     let mut r = Reader::default();
     if !reader_open(&raw mut r, archive_path) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error: invalid KRAM archive: %s\n"),
-            archive_path
-        );
+        if !reader_report(&r, archive_path) {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: invalid KRAM archive: %s\n"),
+                archive_path
+            );
+        }
         return false;
     }
     let man = &r.man;
