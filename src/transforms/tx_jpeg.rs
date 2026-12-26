@@ -5,6 +5,8 @@ use crate::*;
 use alloc::vec::Vec;
 
 const BANDS: usize = 12;
+// No version of KRAM packed more. The arrays take up to 72 bytes per block.
+const MAX_BLOCKS: usize = 4_000_000;
 const BAND: [usize; 64] = [
     0, 0, 1, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8,
     8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11,
@@ -232,6 +234,11 @@ impl<'a> Header<'a> {
 
     fn parts(&self) -> &[Component] {
         &self.components[..self.n]
+    }
+    // The header alone says how large the picture is. Every block takes at
+    // least two bits, one code for DC and one for the end of the block.
+    fn fits(&self, scan_size: usize) -> bool {
+        self.blocks <= MAX_BLOCKS.min(scan_size.saturating_mul(4))
     }
     fn is_restart(&self, unit: usize) -> bool {
         self.restart != 0 && unit != 0 && unit.is_multiple_of(self.restart)
@@ -599,7 +606,9 @@ fn encode(data: &[u8]) -> Option<KramTxOut> {
     // bits and the expected restart sequence determine the exact encoding.
     // Check those conditions during parsing to avoid encoding every block
     // twice. The archive verifier still reconstructs and hashes every file.
-    if hdr.blocks > 4_000_000 || hdr.dc.iter().chain(&hdr.ac).flatten().any(|t| !t.unique) {
+    if !hdr.fits(data.len() - hdr.start)
+        || hdr.dc.iter().chain(&hdr.ac).flatten().any(|t| !t.unique)
+    {
         return None;
     }
     let mut dc = Vec::new();
@@ -751,7 +760,13 @@ impl Plane<'_> {
     }
 }
 
-fn decode(meta: &[u8], skeleton: &[u8], payload: &[u8], result: &mut Vec<u8>) -> Option<()> {
+fn decode(
+    meta: &[u8],
+    skeleton: &[u8],
+    payload: &[u8],
+    size: usize,
+    result: &mut Vec<u8>,
+) -> Option<()> {
     let mut metadata = Decoder::new(meta);
     let start = metadata.varint()? as usize;
     let tail = metadata.varint()? as usize;
@@ -761,7 +776,7 @@ fn decode(meta: &[u8], skeleton: &[u8], payload: &[u8], result: &mut Vec<u8>) ->
         return None;
     }
     let hdr = Header::parse(head)?;
-    if hdr.start != start || hdr.blocks > 32_000_000 {
+    if hdr.start != start || !hdr.fits(size) {
         return None;
     }
     let mut src = Decoder::new(payload);
@@ -871,6 +886,7 @@ pub(crate) unsafe fn tx_jpeg_inverse(
     len: usize,
     streams: *const KramBuf,
     count: usize,
+    size: usize,
     out: *mut KramBuf,
 ) -> bool {
     if count != 2 || len < 3 {
@@ -881,6 +897,7 @@ pub(crate) unsafe fn tx_jpeg_inverse(
         core::slice::from_raw_parts(meta, len),
         (*streams).bytes(),
         (*streams.add(1)).bytes(),
+        size,
         &mut result,
     );
     *out = KramBuf::from_vec(result);
@@ -977,14 +994,18 @@ mod tests {
         let tx = encode(&data).unwrap();
         let mut result = Vec::new();
         let payload = &tx.streams[1].data;
-        decode(&tx.meta, &tx.streams[0].data, payload, &mut result).unwrap();
+        let skeleton = &tx.streams[0].data;
+        decode(&tx.meta, skeleton, payload, data.len(), &mut result).unwrap();
         assert_eq!(result, data);
+        // There are 3,072 blocks. A file of 767 bytes cannot hold them.
+        assert!(decode(&tx.meta, skeleton, payload, 767, &mut Vec::new()).is_none());
         // Removing a scan byte must not let the decoder invent zero bits.
         assert!(encode(&data[..data.len() - 3]).is_none());
         assert!(decode(
             &tx.meta,
-            &tx.streams[0].data,
+            skeleton,
             &payload[1..],
+            data.len(),
             &mut Vec::new()
         )
         .is_none());

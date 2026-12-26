@@ -1367,7 +1367,8 @@ pub(crate) fn expand_table(
     };
     let rows = usize::try_from(input.meta.varint()?).ok()?;
     let cols = usize::try_from(input.meta.varint()?).ok()?;
-    if !dimensions(rows, cols) {
+    // Every row ends a line, so there are never more rows than bytes.
+    if !dimensions(rows, cols) || rows > out.limit {
         return None;
     }
     let mut columns = Vec::with_capacity(cols);

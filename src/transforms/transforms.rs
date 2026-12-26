@@ -9,29 +9,59 @@ type Sink<'a> = dyn FnMut(&[u8]) -> bool + 'a;
 pub(crate) struct Restored<'a> {
     pub(crate) bytes: &'a mut alloc::vec::Vec<u8>,
     sink: Option<&'a mut Sink<'a>>,
+    pub(crate) limit: usize,
 }
 
 impl<'a> Restored<'a> {
     pub(crate) const BLOCK: usize = 128 * 1024;
 
     pub(crate) fn buffer(bytes: &'a mut alloc::vec::Vec<u8>) -> Self {
-        Self { bytes, sink: None }
+        Self {
+            bytes,
+            sink: None,
+            limit: usize::MAX,
+        }
     }
 
     pub(crate) fn stream(bytes: &'a mut alloc::vec::Vec<u8>, sink: &'a mut Sink<'a>) -> Self {
         Self {
             bytes,
             sink: Some(sink),
+            limit: usize::MAX,
         }
     }
 
-    pub(crate) fn reserve(&mut self, length: usize) -> Option<()> {
-        let capacity = if self.sink.is_some() {
-            length.min(Self::BLOCK)
+    // A few bytes can stand for gigabytes, but the archive states the size of
+    // every file. Stop one block above it, because a bounded write asks for
+    // more room than it may use.
+    pub(crate) fn limited(self, size: usize) -> Self {
+        Self {
+            limit: size.saturating_add(Self::BLOCK),
+            ..self
+        }
+    }
+
+    // How long the bytes may get before a stream has to send them on.
+    #[inline]
+    fn most(&self) -> usize {
+        if self.sink.is_some() {
+            Self::BLOCK
         } else {
-            length
-        };
-        self.bytes.try_reserve_exact(capacity).ok()
+            self.limit
+        }
+    }
+
+    // A buffer cannot send anything on. It is full for good.
+    fn make_room(&mut self) -> Option<()> {
+        self.sink.as_ref()?;
+        self.flush()
+    }
+
+    pub(crate) fn reserve(&mut self, length: usize) -> Option<()> {
+        if length > self.limit {
+            return None;
+        }
+        self.bytes.try_reserve_exact(length.min(self.most())).ok()
     }
 
     pub(crate) fn flush(&mut self) -> Option<()> {
@@ -50,8 +80,8 @@ impl<'a> Restored<'a> {
     #[inline]
     pub(crate) fn block(&mut self, size: usize) -> Option<&mut alloc::vec::Vec<u8>> {
         debug_assert!(size <= Self::BLOCK);
-        if self.sink.is_some() && self.bytes.len() + size > Self::BLOCK {
-            self.flush()?;
+        if self.bytes.len() + size > self.most() {
+            self.make_room()?;
         }
         Some(self.bytes)
     }
@@ -59,8 +89,8 @@ impl<'a> Restored<'a> {
     // Send long unmodified spans directly from the pinned decode buffer.
     #[inline]
     pub(crate) fn append(&mut self, part: &[u8]) -> Option<()> {
-        if self.sink.is_some() && self.bytes.len() + part.len() > Self::BLOCK {
-            self.flush()?;
+        if self.bytes.len() + part.len() > self.most() {
+            self.make_room()?;
             if part.len() >= Self::BLOCK {
                 return self.sink.as_mut()?(part).then_some(());
             }
@@ -195,17 +225,21 @@ pub(crate) unsafe fn tx_forward(
     (*out).push(fallback, raw);
 }
 
+// The result may be at most this long. Kinds that cannot give more than they
+// take in need no check.
 pub(crate) unsafe fn tx_inverse(
     node: &KramTxNode,
     streams: &mut [KramBuf],
     children: &mut [KramBuf],
+    size: usize,
     out: &mut KramBuf,
 ) -> bool {
     let kind = node.kind;
     if can_stream(kind) {
         let mut bytes = (*out).take_vec();
         let previous = bytes.len();
-        let ok = restore_streams(node, streams, &mut Restored::buffer(&mut bytes)).is_some();
+        let mut dest = Restored::buffer(&mut bytes).limited(size);
+        let ok = restore_streams(node, streams, &mut dest).is_some();
         if !ok {
             bytes.truncate(previous);
         }
@@ -224,7 +258,7 @@ pub(crate) unsafe fn tx_inverse(
         TX_GZIP_DEFLATE => tx_gzip_inverse(meta, len, streams, count, children, child_count, out),
         TX_PDF_FLATE => tx_pdf_inverse(meta, len, streams, count, out),
         TX_PNG_PIXELS => tx_png_inverse(meta, len, streams, count, out),
-        TX_JPEG_DCT => tx_jpeg_inverse(meta, len, streams, count, out),
+        TX_JPEG_DCT => tx_jpeg_inverse(meta, len, streams, count, size, out),
         TX_BMP_PIXELS => tx_bmp_inverse(meta, len, streams, count, out),
         _ => false,
     }

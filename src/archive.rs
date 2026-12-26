@@ -3568,7 +3568,51 @@ unsafe fn gather_stream(r: *mut Reader, recipe: &KramStreamRecipe, dst: &mut Kra
     true
 }
 
-unsafe fn reconstruct_node(r: *mut Reader, node: &KramTxNode, out: &mut KramBuf) -> bool {
+// Every file states its size, but not how much its containers hold inside, and
+// a few bytes can stand for gigabytes. Since version 1.1.0, KRAM unwraps at
+// most 64 MiB of each container. Older archives may hold more. Such files are
+// rebuilt one at a time, because only the data itself tells how much it is.
+unsafe fn rebuild_file(r: *mut Reader, file: &KramFileEntry, out: &mut KramBuf) -> bool {
+    use core::sync::atomic::Ordering::{Acquire, Release};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let size = file.raw_size as usize;
+    let start = out.len;
+    if reconstruct_node(r, &file.root, size, MAX_PLAIN, out) {
+        return true;
+    }
+    if !matches!(file.root.kind, TX_ZIP_DEFLATE | TX_GZIP_DEFLATE) {
+        return false;
+    }
+    loop {
+        if (*r).stopped || kram_stopped((*r).stop) {
+            (*r).stopped = true;
+            return false;
+        }
+        if !BUSY.swap(true, Acquire) {
+            break;
+        }
+        #[cfg(windows)]
+        Sleep(1);
+        #[cfg(target_os = "linux")]
+        usleep(1000);
+    }
+    out.len = start;
+    // Containers in containers take this twice.
+    let most = (kram_half_mib(0, 4096).max(1024) as usize) << 19;
+    let ok = reconstruct_node(r, &file.root, size, most, out);
+    BUSY.store(false, Release);
+    ok
+}
+
+// The node may give at most size bytes, and the parts of every container in it
+// at most nested bytes.
+unsafe fn reconstruct_node(
+    r: *mut Reader,
+    node: &KramTxNode,
+    size: usize,
+    nested: usize,
+    out: &mut KramBuf,
+) -> bool {
     // Root raw entries stream straight to the file hash in read_entry.
     // Nested raw entries and delta bases are read-only, so they can keep
     // a view of pinned input through the parent inverse transform.
@@ -3590,7 +3634,7 @@ unsafe fn reconstruct_node(r: *mut Reader, node: &KramTxNode, out: &mut KramBuf)
             return false;
         }
         let mut base = KramBuf::EMPTY;
-        let ok = reconstruct_node(r, &entry.root, &mut base)
+        let ok = rebuild_file(r, entry, &mut base)
             && tx_delta_inverse(
                 node.meta.as_ptr().cast_mut(),
                 node.meta.len(),
@@ -3598,6 +3642,7 @@ unsafe fn reconstruct_node(r: *mut Reader, node: &KramTxNode, out: &mut KramBuf)
                 node.streams.len(),
                 base.data,
                 base.len,
+                size,
                 out,
             );
         if base.cap != 0 {
@@ -3627,12 +3672,15 @@ unsafe fn reconstruct_node(r: *mut Reader, node: &KramTxNode, out: &mut KramBuf)
             }
         }
     }
-    for (i, child) in children.0.iter_mut().enumerate() {
-        if !reconstruct_node(r, &node.children[i], child) {
+    // Deflate packs at most 1032 bytes into one.
+    let mut left = nested.min(size.saturating_mul(1032));
+    for (part, bytes) in node.children.iter().zip(&mut children.0) {
+        if !reconstruct_node(r, part, left, nested, bytes) || bytes.len > left {
             return false;
         }
+        left -= bytes.len;
     }
-    tx_inverse(node, &mut streams.0, &mut children.0, out)
+    tx_inverse(node, &mut streams.0, &mut children.0, size, out)
 }
 
 // A file can start or end in the middle of a shared archive block.
@@ -3809,7 +3857,7 @@ unsafe fn stream_transform(
     if scratch.try_reserve_exact(Restored::BLOCK).is_err() {
         return false;
     }
-    let mut out = Restored::stream(&mut scratch, &mut send);
+    let mut out = Restored::stream(&mut scratch, &mut send).limited(entry.raw_size as usize);
     restore_streams(node, &streams.0, &mut out).is_some() && out.flush().is_some() && remaining == 0
 }
 
@@ -3858,8 +3906,7 @@ unsafe fn read_entry_with_data(
         let ok = if let Some(bytes) = decoded {
             check_small_entry(entry, dir, bytes)
         } else {
-            reconstruct_node(r, &entry.root, &mut data)
-                && check_small_entry(entry, dir, data.bytes())
+            rebuild_file(r, entry, &mut data) && check_small_entry(entry, dir, data.bytes())
         };
         // The caller reuses these bytes for identical files.
         if ok && !preview.is_null() {
@@ -3921,8 +3968,7 @@ unsafe fn read_entry_with_data(
         if entry.raw_size <= 64 << 20 {
             buf_init_cap(&mut data, entry.raw_size as usize);
         }
-        let mut ok =
-            reconstruct_node(r, &entry.root, &mut data) && data.len == entry.raw_size as usize;
+        let mut ok = rebuild_file(r, entry, &mut data) && data.len == entry.raw_size as usize;
         if ok && data.len != 0 {
             blake3_hasher_update(&mut hash, data.data.cast(), data.len);
             if !dir.is_null() && fwrite(data.data.cast(), 1, data.len, file.fp) != data.len {
@@ -4818,7 +4864,7 @@ unsafe fn verify_solid_frame(r: *mut Reader, count: *mut usize, workers: i32) ->
                 // Only deltas write into this worker's private buffer. Raw
                 // entries may borrow their bytes directly from the decoder.
                 scratch.len = 0;
-                reconstruct_node(job.reader, &file.root, &mut scratch)
+                rebuild_file(job.reader, file, &mut scratch)
                     && check_small_entry(file, ptr::null_mut(), scratch.bytes())
             } else {
                 read_entry(job.reader, file, ptr::null_mut(), ptr::null_mut())
@@ -5933,6 +5979,120 @@ mod tests {
         assert_eq!([3 * one, 3 * one - 1, 2 * one, one].map(count), [5, 3, 3, 2]);
         // The first file always runs, and once nothing is left all of them do.
         assert_eq!([one - 1, 0, -1].map(count), [2, 2, 5]);
+    }
+
+    // Makes a file by hand. All its streams follow each other in one block.
+    #[derive(Default)]
+    struct Handmade {
+        man: KramManifest,
+        block: Vec<u8>,
+    }
+
+    impl Handmade {
+        fn node(
+            &mut self,
+            kind: i32,
+            meta: Vec<u8>,
+            streams: &[&[u8]],
+            children: Vec<KramTxNode>,
+        ) -> KramTxNode {
+            let streams: Vec<_> = streams
+                .iter()
+                .map(|bytes| {
+                    let mut stream = KramStreamRecipe::default();
+                    if !bytes.is_empty() {
+                        stream.raw_len = bytes.len() as u64;
+                        stream.chunk_ids.push(self.man.chunks.len() as u32);
+                        self.man.chunks.push(KramChunkRec {
+                            bucket_id: 0,
+                            offset_in_bucket: self.block.len() as u64,
+                            len: stream.raw_len,
+                        });
+                        self.block.extend_from_slice(bytes);
+                    }
+                    stream
+                })
+                .collect();
+            KramTxNode {
+                kind,
+                meta: meta.into_boxed_slice(),
+                streams: streams.into_boxed_slice(),
+                children: children.into_boxed_slice(),
+            }
+        }
+
+        // Lines of 1 KiB, however many. This takes about 1 KiB in the archive.
+        fn table(&mut self, lines: usize) -> KramTxNode {
+            let mut meta = Vec::new();
+            meta.put_size(lines);
+            meta.extend_from_slice(&[1, 0]);
+            meta.put_field(&[b'x'; 1023]);
+            self.node(TX_CSV_COL, meta, &[b",\x02\0", b"", b"", b"", b""], Vec::new())
+        }
+
+        // Returns the bytes and how much memory they took, even if it failed.
+        fn rebuild(self, raw_size: u64, root: KramTxNode) -> (bool, Vec<u8>) {
+            let file = KramFileEntry {
+                raw_size,
+                root,
+                ..Default::default()
+            };
+            let mut block = KramBuf::from_vec(self.block);
+            let mut reader = Reader {
+                man: self.man,
+                cache: &mut block,
+                pinned: true,
+                ..Default::default()
+            };
+            let mut out = KramBuf::EMPTY;
+            unsafe {
+                let ok = rebuild_file(&mut reader, &file, &mut out);
+                buf_free(&mut block);
+                (ok, out.take_vec())
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_never_gives_more_than_its_stated_size() {
+        for (lines, stated, expected) in [
+            (300, 300 << 10, true),
+            (301, 300 << 10, true),
+            (16_000_000, 300 << 10, false),
+            (16_000_000, 1000, false),
+        ] {
+            let mut made = Handmade::default();
+            let root = made.table(lines);
+            let (ok, bytes) = made.rebuild(stated, root);
+            assert_eq!(ok, expected);
+            assert!(!ok || bytes.len() == lines << 10);
+            assert!(bytes.capacity() < 1 << 20);
+        }
+    }
+
+    #[test]
+    fn parts_of_a_container_follow_its_size_as_well() {
+        for (levels, lines, stated, expected) in [
+            (1, 2000, 100_000, true),
+            (2, 2000, 1000, true),
+            // Only versions before 1.1.0 made this. It takes a second try.
+            (1, 65 << 10, 1 << 20, true),
+            // Deflate cannot pack this much into so little.
+            (1, 20 << 10, 10_000, false),
+            (1, 16_000_000, 1000, false),
+        ] {
+            let mut made = Handmade::default();
+            let mut root = made.table(lines);
+            let head = b"\x1f\x8b\x08\0\0\0\0\0\0\0checksum";
+            for _ in 0..levels {
+                let streams: [&[u8]; 2] = [head, &[1, 1, 128]];
+                root = made.node(TX_GZIP_DEFLATE, alloc::vec![10], &streams, alloc::vec![root]);
+            }
+            let (ok, bytes) = made.rebuild(stated, root);
+            assert_eq!(ok, expected);
+            assert_eq!(bytes.starts_with(&head[..10]), ok);
+            assert!(bytes.len() <= stated as usize);
+        }
     }
 
     #[test]

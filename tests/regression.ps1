@@ -529,9 +529,16 @@ try {
     # What stays packed must not depend on which worker came first.
     Invoke-KramTest @('pack', $zips, "$root/zips-again.krm", '--mode', 'fast')
     Assert-SameFile "$root/zips.krm" "$root/zips-again.krm"
-    Invoke-KramTest @('pack', "$root/nested.zip", "$root/nested.krm", '--mode', 'fast')
-    Invoke-KramTest @('unpack', "$root/nested.krm", "$root/nested-out")
-    Assert-SameFile "$root/nested.zip" "$root/nested-out/nested.zip"
+    # A single one in another ZIP takes a few KiB, but still unpacks to 60 MiB.
+    Invoke-KramTest @('pack', "$zips/1.zip", "$root/deep.zip", '--mode', 'fast')
+    foreach ($name in 'nested','deep') {
+        Invoke-KramTest @('pack', "$root/$name.zip", "$root/$name.krm", '--mode', 'fast')
+        if ((Invoke-KramTest @('info', "$root/$name.krm")) -notmatch 'PreflateCorr') {
+            throw "Skipped the embedded ZIP transform in $name"
+        }
+        Invoke-KramTest @('unpack', "$root/$name.krm", "$root/$name-out")
+        Assert-SameFile "$root/$name.zip" "$root/$name-out/$name.zip"
+    }
 
     # The streams of a large PDF go through the same team. One of them has
     # damage and must stay as it is.

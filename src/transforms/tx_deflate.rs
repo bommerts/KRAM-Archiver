@@ -1691,7 +1691,7 @@ mod tests {
         let mut children: Vec<_> = children.map(KramBuf::from_vec).collect();
         let mut out = KramBuf::EMPTY;
         unsafe {
-            assert!(tx_inverse(&node, &mut streams, &mut children, &mut out));
+            assert!(tx_inverse(&node, &mut streams, &mut children, 1 << 30, &mut out));
             streams.iter_mut().chain(&mut children).for_each(|b| buf_free(b));
             out.take_vec()
         }
