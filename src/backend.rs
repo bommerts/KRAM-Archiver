@@ -2697,3 +2697,54 @@ fn kram_window_decoder_round_trips_and_guards() {
         );
     }
 }
+
+// A PC with little free memory has to make the same archive as any other.
+// The budget may only decide how many pieces are compressed at a time.
+#[cfg(test)]
+#[test]
+fn memory_budget_never_changes_the_compressed_bytes() {
+    let mut seed = 23u32;
+    let mut stream = |step: u32| -> alloc::vec::Vec<u8> {
+        (0..1200 << 10)
+            .map(|i: u32| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (i / step % 23 + (seed >> 29)) as u8 + b'a'
+            })
+            .collect()
+    };
+    let mut inputs = [
+        (SCLASS_TEXT_PROSE, 512 << 10, stream(7)),
+        (SCLASS_PIXEL_RESIDUALS, 0, stream(3)),
+        (SCLASS_COLUMN_SMALL_IDS, 0, stream(1)),
+        (SCLASS_STRUCTURED_TEXT, 0, stream(5)),
+    ];
+    for mode in [MODE_BALANCED, MODE_MAX] {
+        let mut results = [32, 1024].map(|work_mib| {
+            let mut raw = inputs.each_mut().map(|(_, _, bytes)| KramBuf {
+                data: bytes.as_mut_ptr(),
+                len: bytes.len(),
+                cap: 0,
+            });
+            let mut codecs = [0; 4];
+            let mut packed = [KramBuf::EMPTY; 4];
+            let buckets: [_; 4] = core::array::from_fn(|i| KramCpuBucket {
+                sc: inputs[i].0,
+                raw: &raw mut raw[i],
+                window: inputs[i].1,
+                codec: &raw mut codecs[i],
+                packed: &raw mut packed[i],
+            });
+            unsafe { backend_compress_batch(&buckets, mode, ptr::null_mut(), work_mib) };
+            (codecs, packed)
+        });
+        let [small, large] = &mut results;
+        assert_eq!(small.0, large.0);
+        for (a, b) in small.1.iter_mut().zip(&mut large.1) {
+            unsafe {
+                assert!(a.len != 0 && a.bytes() == b.bytes());
+                buf_free(a);
+                buf_free(b);
+            }
+        }
+    }
+}

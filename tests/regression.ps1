@@ -583,7 +583,7 @@ try {
         $archive = "$root/shared-blocks.krm"
         Invoke-KramTest @('pack', $direct, $archive, '--mode', 'balanced')
         $layout = Invoke-KramTest @('info', $archive)
-        # Four workers need 96 MiB from the one-eighth memory budget.
+        # Four workers need 96 MiB, and packing can use half of what is free.
         # Allow for memory use changing between packing and this check.
         $available = if ($IsWindows) {
             $os = Get-CimInstance -ClassName Win32_OperatingSystem
