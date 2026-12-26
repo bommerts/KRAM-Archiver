@@ -1,24 +1,24 @@
-# KRAM Archiver 1.4.0
+# KRAM Archiver 1.4.1
 
-KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.4.0 makes many slow jobs much faster, some of them more than 10 times: folders of documents and images, big files in ZIP and RAR, archives with thousands of small files, and work on network shares. It is also safer with archives from others. Windows includes signed update manifests, and you can open existing KRAM v3 archives without converting them.
+KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.4.1 fixes Windows update shutdown handling so the existing desktop app closes cleanly during silent upgrades, and removes empty archive registry keys on uninstall. Windows includes signed update manifests, and you can open existing KRAM v3 archives without converting them.
 
 ## Downloads
 
 | Platform | Release file |
 | --- | --- |
-| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.4.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.0/KRAM-Setup-1.4.0-x64.exe) |
-| Debian or Ubuntu, amd64 | [kram_1.4.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.0/kram_1.4.0_amd64.deb) |
-| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.0/SHA256SUMS.txt) |
-| Signed Windows update manifest | [KRAM-Update-x64.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.0/KRAM-Update-x64.txt) |
+| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.4.1-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.1/KRAM-Setup-1.4.1-x64.exe) |
+| Debian or Ubuntu, amd64 | [kram_1.4.1_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.1/kram_1.4.1_amd64.deb) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.1/SHA256SUMS.txt) |
+| Signed Windows update manifest | [KRAM-Update-x64.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.4.1/KRAM-Update-x64.txt) |
 
 **Windows** users can run the installer over the previous release. It keeps the same installation folder, Explorer integration and settings. Launch **KRAM Archiver** from Start or run `kramgui.exe`. Use `kram.exe` in a terminal. The installer offers Explorer commands, file associations, a PATH entry and a desktop shortcut.
 
-If you have 1.3.1 or earlier, download and run this installer manually once. The update manifest is signed. The installer itself has no Windows publisher signature. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.4.0-x64.exe` with the published SHA-256 checksum.
+If you have 1.3.1 or earlier, download and run this installer manually once. The update manifest is signed. The installer itself has no Windows publisher signature. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.4.1-x64.exe` with the published SHA-256 checksum.
 
 **Debian and Ubuntu** users can install the command line with the package manager.
 
 ```sh
-sudo apt install ./kram_1.4.0_amd64.deb
+sudo apt install ./kram_1.4.1_amd64.deb
 kram --version
 ```
 
@@ -98,7 +98,7 @@ Use `.\build.ps1 -Shared` to build the installer's split layout in the project r
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
-To produce `dist/KRAM-Setup-1.4.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+To produce `dist/KRAM-Setup-1.4.1-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
 For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt` before tagging the release. When that commit reaches `main`, GitHub installs, updates and removes both packages on clean machines. The update starts from the previous release. Wait for that test, then push an annotated tag. The tag workflow repeats the test and verifies the manifest and installer before publishing all four files. The text of the tag below its title becomes the text of the release page.
 
@@ -179,7 +179,7 @@ make test
 make deb
 ```
 
-The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.4.0_amd64.deb`.
+The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.4.1_amd64.deb`.
 
 ## Source layout
 
