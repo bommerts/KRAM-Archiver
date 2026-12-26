@@ -1,4 +1,5 @@
 use crate::*;
+use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 const KRAM_PATH_CAP: i32 = 4096;
 
 #[repr(C)]
@@ -565,6 +566,49 @@ pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
     fopen(path, cstr!("rb"))
+}
+
+// Windows errors that mean the server or the way to it is gone, rather than
+// one file that cannot be read.
+#[cfg(windows)]
+fn connection_lost(error: u32) -> bool {
+    matches!(
+        error,
+        53 // ERROR_BAD_NETPATH
+            | 55 // ERROR_DEV_NOT_EXIST
+            | 59 // ERROR_UNEXP_NET_ERR
+            | 64 // ERROR_NETNAME_DELETED
+            | 67 // ERROR_BAD_NET_NAME
+            | 121 // ERROR_SEM_TIMEOUT
+            | 1222 // ERROR_NO_NETWORK
+            | 1225 // ERROR_CONNECTION_REFUSED
+            | 1231 // ERROR_NETWORK_UNREACHABLE
+            | 1232 // ERROR_HOST_UNREACHABLE
+            | 1236 // ERROR_CONNECTION_ABORTED
+            | 1256 // ERROR_HOST_DOWN
+    )
+}
+
+// The first input that lost its server. Readers check this before they take
+// another file, because Windows makes every open on a lost connection wait for
+// its own timeout, up to minutes each. Any other error leaves it empty.
+#[derive(Default)]
+pub(crate) struct LostInput(AtomicPtr<KramInFile>);
+
+impl LostInput {
+    pub(crate) fn file(&self) -> Option<&KramInFile> {
+        unsafe { self.0.load(Relaxed).as_ref() }
+    }
+
+    // Call right after a failed read, while the last error still belongs to it.
+    #[cfg_attr(target_os = "linux", allow(unused_variables))]
+    pub(crate) unsafe fn check(&self, file: *const KramInFile) {
+        #[cfg(windows)]
+        if connection_lost(GetLastError()) {
+            let none = ptr::null_mut();
+            _ = self.0.compare_exchange(none, file.cast_mut(), Relaxed, Relaxed);
+        }
+    }
 }
 
 // The directory walk already supplied the expected length. A single
@@ -1293,6 +1337,47 @@ fn input_read_rejects_growth_and_truncation() {
                 assert!(out.data.is_null());
             }
             buf_free(&mut out);
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_a_lost_connection_stops_the_queue() {
+    extern "system" {
+        fn SetLastError(error: u32);
+    }
+    let [first, second] = [cstr!("no such file"), cstr!("src")].map(|path| KramInFile {
+        full_path: path,
+        size: 1,
+        ..unsafe { core::mem::zeroed() }
+    });
+    unsafe {
+        // Not found, access denied, not ready, bad sector, in use, locked
+        // range, disk error and unplugged drive. Other files may still work.
+        let lost = LostInput::default();
+        for local in [2, 3, 5, 21, 23, 32, 33, 1117, 1167] {
+            SetLastError(local);
+            lost.check(&first);
+            assert!(lost.file().is_none(), "error {local}");
+        }
+        // Both ways of opening a file must leave the reason behind.
+        for file in [&first, &second] {
+            let mut out = KramBuf::EMPTY;
+            SetLastError(0);
+            assert!(!read_input(file, &mut out));
+            assert!(matches!(GetLastError(), 2 | 5));
+            SetLastError(0);
+            assert!(kram_open_read(file.full_path).is_null());
+            assert!(matches!(GetLastError(), 2 | 5));
+        }
+        for gone in [53, 55, 59, 64, 67, 121, 1222, 1225, 1231, 1232, 1236, 1256] {
+            let lost = LostInput::default();
+            for file in [&first, &second] {
+                SetLastError(gone);
+                lost.check(file);
+                assert!(ptr::eq(lost.file().unwrap(), &first), "error {gone}");
+            }
         }
     }
 }

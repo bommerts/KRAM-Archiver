@@ -788,11 +788,13 @@ unsafe fn zip_open(
         }
         return true;
     }
-    fprintf!(
-        error_stream(),
-        cstr!("Error: invalid ZIP archive: %s\n"),
-        path
-    );
+    if !kram_input_report(&raw const (*z).r#in, cstr!("ZIP"), path) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: invalid ZIP archive: %s\n"),
+            path
+        );
+    }
     if !list.is_null() {
         kram_arc_listing_free(list);
     }
@@ -1113,6 +1115,9 @@ pub(crate) unsafe fn zip_arc_unpack(
             }
             remaining -= n;
         }
+    }
+    if !all_ok {
+        kram_input_report(&raw const z.r#in, cstr!("ZIP"), archive_path);
     }
     kram_input_close(&raw mut z.r#in);
     let elapsed: f64 = kram_now_sec() - t0;

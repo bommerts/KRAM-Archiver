@@ -1673,11 +1673,13 @@ unsafe fn arj_open(r: *mut ArjReader, path: *mut i8) -> bool {
     if arj_parse_archive(r) {
         return true;
     }
-    fprintf!(
-        error_stream(),
-        cstr!("Error: invalid ARJ archive: %s\n"),
-        path
-    );
+    if !kram_input_report(&raw const (*r).input, cstr!("ARJ"), path) {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: invalid ARJ archive: %s\n"),
+            path
+        );
+    }
     arj_close(r);
     false
 }
@@ -1934,6 +1936,9 @@ pub(crate) unsafe fn arj_arc_unpack(
         }
     }
     free(ok.cast::<c_void>());
+    if !all_ok {
+        kram_input_report(&raw const r.input, cstr!("ARJ"), archive_path);
+    }
     arj_close(&raw mut r);
     let elapsed: f64 = kram_now_sec() - t0;
     if !stats.is_null() {
