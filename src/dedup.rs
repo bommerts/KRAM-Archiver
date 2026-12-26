@@ -617,21 +617,20 @@ impl ChunkPool {
         local as u32
     }
 
-    // Only nonempty streams become buckets. Move their allocations to
-    // the codec workers and store the compact IDs in the archive manifest.
-    pub(crate) fn finish(
-        self,
-        man: &mut KramManifest,
-        classes: &mut [i32; 16],
-        raw: &mut [KramBuf; 16],
-    ) -> usize {
-        let mut map = [0u16; SCLASS_COUNT as usize];
-        let mut count = 0;
+    // Choose where to divide each stream. Never cut a chunk or change its
+    // manifest ID. None means that the data needs more than 16 blocks.
+    fn cut_points(&self, balanced: bool, limit: usize) -> Option<[Vec<usize>; 16]> {
+        let mut cuts = [const { Vec::new() }; 16];
+        let mut spare = cuts.len() - self.streams.iter().filter(|s| !s.is_empty()).count();
+        let starts = |sc: usize| {
+            self.chunks
+                .iter()
+                .filter(move |c| c.bucket_id as usize == sc)
+                .map(|c| c.offset_in_bucket as usize)
+        };
         // Give large streams two independent decoders if there is room in
-        // the solid archive. Never cut a chunk or change its manifest ID.
-        let mut splits = [usize::MAX; SCLASS_COUNT as usize];
-        if man.mode == MODE_BALANCED {
-            let mut spare = raw.len() - self.streams.iter().filter(|s| !s.is_empty()).count();
+        // the solid archive.
+        if balanced {
             for class in [SCLASS_TEXT_PROSE, SCLASS_FLOAT_PLANES] {
                 let sc = class as usize;
                 let size = self.streams[sc].len();
@@ -643,42 +642,88 @@ impl ChunkPool {
                 if spare == 0 || size < 2 * min {
                     continue;
                 }
-                if let Some(at) = self
-                    .chunks
-                    .iter()
-                    .filter(|c| c.bucket_id as usize == sc)
-                    .map(|c| c.offset_in_bucket as usize)
+                if let Some(at) = starts(sc)
                     .filter(|&at| at >= min && size - at >= min)
                     .min_by_key(|&at| at.abs_diff(size / 2))
                 {
-                    splits[sc] = at;
+                    cuts[sc].push(at);
                     spare -= 1;
                 }
             }
         }
+        // Images and nested archives can unpack to many times their size.
+        // Only cut a stream further if a reader would refuse its blocks, so
+        // all other archives keep the same layout.
+        let fits = |sc: usize, cuts: &[usize]| {
+            let mut start = 0;
+            cuts.iter()
+                .copied()
+                .chain([self.streams[sc].len()])
+                .all(|end| end - core::mem::replace(&mut start, end) <= limit)
+        };
+        let large: Vec<_> = (0..16).filter(|&sc| !fits(sc, &cuts[sc])).collect();
+        if large.is_empty() {
+            return Some(cuts);
+        }
+        spare += large.iter().map(|&sc| cuts[sc].len()).sum::<usize>();
+        // Chunks rarely pass an eighth of the limit, so even pieces of three
+        // eighths keep each block within half of it. Use larger pieces if
+        // that takes too many blocks.
+        for eighths in 3..8 {
+            for &sc in &large {
+                let size = self.streams[sc].len();
+                let pieces = size.div_ceil(limit / 8 * eighths);
+                cuts[sc] = (1..pieces)
+                    .filter_map(|i| starts(sc).filter(|&at| at >= size / pieces * i).min())
+                    .collect();
+                cuts[sc].dedup();
+            }
+            if large.iter().map(|&sc| cuts[sc].len()).sum::<usize>() <= spare
+                && large.iter().all(|&sc| fits(sc, &cuts[sc]))
+            {
+                return Some(cuts);
+            }
+        }
+        None
+    }
+
+    // Only nonempty streams become buckets. Move their allocations to
+    // the codec workers and store the compact IDs in the archive manifest.
+    pub(crate) fn finish(
+        self,
+        man: &mut KramManifest,
+        classes: &mut [i32; 16],
+        raw: &mut [KramBuf; 16],
+        limit: usize,
+    ) -> Option<usize> {
+        let cuts = self.cut_points(man.mode == MODE_BALANCED, limit)?;
+        let mut map = [0u16; SCLASS_COUNT as usize];
+        let mut count = 0;
         for (sc, mut bytes) in self.streams.into_iter().enumerate() {
             if !bytes.is_empty() {
                 map[sc] = count as u16;
-                if splits[sc] != usize::MAX {
-                    classes[count + 1] = sc as i32;
-                    raw[count + 1] = KramBuf::from_vec(bytes.split_off(splits[sc]));
+                let last = count + cuts[sc].len();
+                classes[count..=last].fill(sc as i32);
+                // Work backwards and release each tail once it is copied.
+                for (piece, &at) in raw[count + 1..=last].iter_mut().zip(&cuts[sc]).rev() {
+                    *piece = KramBuf::from_vec(bytes.split_off(at));
+                    bytes.shrink_to_fit();
                 }
-                classes[count] = sc as i32;
                 raw[count] = KramBuf::from_vec(bytes);
-                count += 1 + usize::from(splits[sc] != usize::MAX);
+                count = last + 1;
             }
         }
         man.chunks = self.chunks;
         for c in &mut man.chunks {
             let sc = c.bucket_id as usize;
-            c.bucket_id = map[sc];
-            if c.offset_in_bucket >= splits[sc] as u64 {
-                c.offset_in_bucket -= splits[sc] as u64;
-                c.bucket_id += 1;
+            let piece = cuts[sc].partition_point(|&at| at as u64 <= c.offset_in_bucket);
+            c.bucket_id = map[sc] + piece as u16;
+            if piece != 0 {
+                c.offset_in_bucket -= cuts[sc][piece - 1] as u64;
             }
         }
         man.total_dedup_saved = self.dedup_saved;
-        count
+        Some(count)
     }
 }
 
@@ -720,7 +765,8 @@ mod tests {
         let mut man = KramManifest::new(MODE_BALANCED, 12 << 20);
         let mut raw = [KramBuf::EMPTY; 16];
         let mut classes = [0; 16];
-        assert_eq!(pool.finish(&mut man, &mut classes, &mut raw), 4);
+        let count = pool.finish(&mut man, &mut classes, &mut raw, 512 << 20);
+        assert_eq!(count, Some(4));
         assert_eq!(man.chunks.len(), 4);
         for (i, chunk) in man.chunks.iter().enumerate() {
             let id = usize::from(chunk.bucket_id);
@@ -729,6 +775,57 @@ mod tests {
             assert!(unsafe { raw[id].bytes() }.iter().all(|&b| b == i as u8));
             unsafe { buf_free(&mut raw[id]) };
         }
+    }
+
+    // Pack chunks of 62 to 64 bytes beside nine small streams, then check
+    // that every ID still finds its own bytes. Return the large blocks.
+    fn cut_stream(chunks: usize, limit: usize) -> Option<Vec<usize>> {
+        let mut pool = ChunkPool::new(2);
+        let small = (0..10).filter(|&class| class != SCLASS_SOURCE_CODE);
+        let large = core::iter::repeat_n(SCLASS_SKELETON, chunks);
+        let expected: Vec<_> = small
+            .chain(large)
+            .enumerate()
+            .map(|(id, class)| {
+                let len = if class == SCLASS_SKELETON {
+                    64 - id % 3
+                } else {
+                    7
+                };
+                let bytes: Vec<_> = (0..len).map(|i| (id * 7 + i * i) as u8).collect();
+                assert_eq!(pool.intern(class, Cow::Borrowed(&bytes), None), id as u32);
+                bytes
+            })
+            .collect();
+        let mut man = KramManifest::new(MODE_FAST, 0);
+        let mut raw = [KramBuf::EMPTY; 16];
+        let mut classes = [0; 16];
+        let count = pool.finish(&mut man, &mut classes, &mut raw, limit)?;
+        assert_eq!(man.chunks.len(), expected.len());
+        for (chunk, bytes) in man.chunks.iter().zip(&expected) {
+            let block = unsafe { raw[usize::from(chunk.bucket_id)].bytes() };
+            let start = chunk.offset_in_bucket as usize;
+            assert_eq!(block[start..][..chunk.len as usize], bytes[..]);
+        }
+        let blocks = classes.iter().zip(&raw).take(count);
+        let sizes = blocks.filter(|(&class, _)| class == SCLASS_SKELETON);
+        let sizes = sizes.map(|(_, block)| block.len).collect();
+        for block in &mut raw {
+            unsafe { buf_free(block) };
+        }
+        Some(sizes)
+    }
+
+    #[test]
+    fn streams_too_large_for_readers_are_cut_between_chunks() {
+        // A tiny limit stands in for the 512 MiB that readers accept.
+        assert_eq!(cut_stream(8, 512).unwrap().len(), 1);
+        let sizes = cut_stream(9, 512).unwrap();
+        assert!(sizes.len() == 3 && sizes.iter().all(|&n| n <= 256));
+        // An archive has 16 blocks. Nine are taken, so use larger pieces.
+        let sizes = cut_stream(40, 512).unwrap();
+        assert!(sizes.len() == 7 && sizes.iter().all(|&n| n <= 512));
+        assert!(cut_stream(60, 512).is_none());
     }
 
     #[test]
