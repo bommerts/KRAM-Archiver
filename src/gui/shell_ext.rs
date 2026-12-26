@@ -181,8 +181,14 @@ unsafe fn extract_stem_for_selection(
     if ((*(*item).lpVtbl).GetDisplayName).unwrap()(item, SIGDN_FILESYSPATH, &raw mut fpath) >= 0
         && !fpath.is_null()
     {
-        let attr: u32 = GetFileAttributesW(fpath);
-        let is_dir: bool = attr != u32::MAX && attr & 16u32 != 0u32;
+        // Ask Explorer, which knows this already. Asking the disk would hold up
+        // the menu for as long as a lost server takes to give up. Explorer also
+        // opens files such as .zip like folders, but those have a stream.
+        let kind: u32 = SFGAO_FOLDER | SFGAO_STREAM;
+        let mut attr: u32 = 0;
+        let is_dir: bool = cnt == 1u32
+            && ((*(*item).lpVtbl).GetAttributes).unwrap()(item, kind, &raw mut attr) >= 0
+            && attr & kind == SFGAO_FOLDER;
         if cnt == 1u32 {
             if !is_dir && is_archive_path(fpath) {
                 *out_single_archive = true;
