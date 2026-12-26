@@ -592,7 +592,7 @@ pub(crate) unsafe fn gui_gdip_fill_round_rect(
     }
     let w: f32 = ((*rc).right - (*rc).left) as f32;
     let h: f32 = ((*rc).bottom - (*rc).top) as f32;
-    if w <= 0.0f32 || h <= 0.0f32 {
+    if w <= 0.0f32 || h <= 0.0f32 || RectVisible(hdc, rc) == 0 {
         return true;
     }
     let mut g: *mut c_void = ptr::null_mut::<c_void>();

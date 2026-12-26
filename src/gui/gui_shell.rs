@@ -75,6 +75,8 @@ pub(crate) struct KramAssocDef {
     pub(crate) desc: *mut u16,
     pub(crate) icon_idx: i32,
 }
+// Which Explorer menus the last check found, or 0 to check again
+static EXPLORER_MENUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static mut k_repo_packages_key: *mut u16 = wide!("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages");
 static mut k_packaged_com_key: *mut u16 = wide!("Software\\Classes\\PackagedCom\\Package");
 static mut k_classic_menu_keys: [*mut u16; 7] = [
@@ -2784,6 +2786,25 @@ pub(crate) unsafe fn gui_shell_get_status(out: *mut GuiShellStatus) {
     (*out).zip_assoc = is_ext_effective_kram(wide!(".zip"), wide!("KRAM.ZIP"));
     (*out).rar_assoc = is_ext_effective_kram(wide!(".rar"), wide!("KRAM.RAR"));
     (*out).arj_assoc = is_ext_effective_kram(wide!(".arj"), wide!("KRAM.ARJ"));
+    EXPLORER_MENUS.store(
+        1 | ((*out).modern_menu as u8) << 1 | ((*out).classic_menu as u8) << 2,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+// The status bar shows the Windows 11 and the classic menu on every repaint. A full
+// check takes longer than the drawing, so use the last answer until something changes.
+pub(crate) unsafe fn gui_shell_explorer_menus() -> (bool, bool) {
+    if EXPLORER_MENUS.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        let mut st: GuiShellStatus = unsafe { core::mem::zeroed() };
+        gui_shell_get_status(&raw mut st);
+    }
+    let kept: u8 = EXPLORER_MENUS.load(core::sync::atomic::Ordering::Relaxed);
+    (kept & 2 != 0, kept & 4 != 0)
+}
+
+pub(crate) fn gui_shell_check_menus_again() {
+    EXPLORER_MENUS.store(0, core::sync::atomic::Ordering::Relaxed);
 }
 
 pub(crate) unsafe fn gui_shell_is_registered() -> bool {
