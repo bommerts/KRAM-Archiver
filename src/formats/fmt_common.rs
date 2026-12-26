@@ -257,6 +257,32 @@ pub(crate) unsafe fn kram_crc32_update(crc: u32, data: *mut u8, len: usize) -> u
     }
 }
 
+// A file of a conversion that waits in the scratch file. Its checksum proves
+// that these are still the bytes the unpacker checked.
+pub(crate) unsafe fn read_held(file: &KramInFile, data: *mut u8) -> bool {
+    let held = &*file.held;
+    let n = file.size as usize;
+    (n == 0 || read_at(held.scratch, held.at, data, n)) && kram_crc32(data, n) == held.crc32
+}
+
+pub(crate) unsafe fn read_input(file: &KramInFile, out: &mut KramBuf) -> bool {
+    if file.held.is_null() {
+        return read_input_file(file, out);
+    }
+    let len = file.size as usize;
+    let data = malloc(len + 1).cast::<u8>();
+    if data.is_null() || !read_held(file, data) {
+        free(data.cast());
+        return false;
+    }
+    *out = KramBuf {
+        data,
+        len,
+        cap: len + 1,
+    };
+    true
+}
+
 #[cfg(test)]
 mod checksum_tests {
     use super::*;
@@ -282,7 +308,7 @@ mod checksum_tests {
 }
 
 #[cfg(windows)]
-unsafe fn filetime_to_unix(ft: *mut _FILETIME) -> u32 {
+pub(crate) unsafe fn filetime_to_unix(ft: *mut _FILETIME) -> u32 {
     let t: u64 = ((*ft).dwHighDateTime as u64) << 32 | (*ft).dwLowDateTime as u64;
     if t < 116444736000000000u64 {
         return 0u32;
@@ -291,7 +317,7 @@ unsafe fn filetime_to_unix(ft: *mut _FILETIME) -> u32 {
 }
 
 #[cfg(windows)]
-unsafe fn filetime_to_dos(ft: *mut _FILETIME) -> u32 {
+pub(crate) unsafe fn filetime_to_dos(ft: *mut _FILETIME) -> u32 {
     let mut lft: _FILETIME = unsafe { core::mem::zeroed() };
     let mut fdate: u16 = 0;
     let mut ftime: u16 = 0;
@@ -303,7 +329,7 @@ unsafe fn filetime_to_dos(ft: *mut _FILETIME) -> u32 {
     (((2026 - 1980) << 9 | 1 << 5 | 1) as u32) << 16
 }
 
-unsafe fn in_list_push_ts(
+pub(crate) unsafe fn in_list_push_ts(
     fl: *mut KramInList,
     rel: *mut i8,
     full: *mut i8,
@@ -340,6 +366,7 @@ unsafe fn in_list_push_ts(
     (*it).size = size;
     (*it).mtime_unix = mtime_unix;
     (*it).dos_time = dos_time;
+    (*it).held = ptr::null_mut();
     !(*it).rel_path.is_null() && !(*it).full_path.is_null()
 }
 
@@ -598,44 +625,47 @@ pub(crate) unsafe fn kram_collect_inputs_multi(
                 break 'fail;
             }
         }
-        if (*out).count == 0 {
+        if (*out).count == 0 || !check_inputs(out) {
             break 'fail;
-        }
-        qsort(
-            (*out).items as *mut c_void,
-            (*out).count,
-            size_of::<KramInFile>(),
-            Some(cmp_in_file),
-        );
-        {
-            let mut i: usize = 0;
-            while i < (*out).count {
-                let mut check: [i8; 4096] = [0; 4096];
-                if !kram_safe_out_path(
-                    cstr!("."),
-                    (*(*out).items.wrapping_add(i)).rel_path,
-                    check.as_mut_ptr(),
-                    size_of::<[i8; 4096]>(),
-                ) || i != 0
-                    && cmp_in_file(
-                        (*out).items.wrapping_add(i - 1usize) as *mut c_void,
-                        (*out).items.wrapping_add(i) as *mut c_void,
-                    ) == 0
-                {
-                    fprintf!(
-                        error_stream(),
-                        cstr!("Invalid or duplicate archive name: %s\n"),
-                        (*(*out).items.wrapping_add(i)).rel_path
-                    );
-                    break 'fail;
-                }
-                i += 1usize;
-            }
         }
         return true;
     }
     kram_in_list_free(out);
     false
+}
+
+// Sort the files by name, then refuse unsafe and repeated names.
+unsafe fn check_inputs(out: *mut KramInList) -> bool {
+    qsort(
+        (*out).items as *mut c_void,
+        (*out).count,
+        size_of::<KramInFile>(),
+        Some(cmp_in_file),
+    );
+    let mut i: usize = 0;
+    while i < (*out).count {
+        let mut check: [i8; 4096] = [0; 4096];
+        if !kram_safe_out_path(
+            cstr!("."),
+            (*(*out).items.wrapping_add(i)).rel_path,
+            check.as_mut_ptr(),
+            size_of::<[i8; 4096]>(),
+        ) || i != 0
+            && cmp_in_file(
+                (*out).items.wrapping_add(i - 1usize) as *mut c_void,
+                (*out).items.wrapping_add(i) as *mut c_void,
+            ) == 0
+        {
+            fprintf!(
+                error_stream(),
+                cstr!("Invalid or duplicate archive name: %s\n"),
+                (*(*out).items.wrapping_add(i)).rel_path
+            );
+            return false;
+        }
+        i += 1usize;
+    }
+    true
 }
 
 pub(crate) unsafe fn kram_in_list_free(list: *mut KramInList) {
@@ -647,6 +677,7 @@ pub(crate) unsafe fn kram_in_list_free(list: *mut KramInList) {
         while i < (*list).count {
             free((*(*list).items.wrapping_add(i)).rel_path as *mut c_void);
             free((*(*list).items.wrapping_add(i)).full_path as *mut c_void);
+            free((*(*list).items.wrapping_add(i)).held as *mut c_void);
             i += 1usize;
         }
     }
@@ -1420,26 +1451,26 @@ pub(crate) unsafe fn kram_arc_pack_multi(
     if !kram_collect_inputs_multi(input_paths, &raw mut fl) {
         return false;
     }
-    let mut ok: bool = false;
-    match fmt {
-        ARC_FMT_KRM => {
-            ok = kram_pack_list(&raw mut fl, output_path, mode, nopts, stats, quiet);
-        }
-        ARC_FMT_ZIP => {
-            ok = zip_arc_pack_list(&raw mut fl, output_path, mode, stats, quiet);
-        }
-        ARC_FMT_RAR => {
-            ok = rar_arc_pack_list(&raw mut fl, output_path, mode, stats, quiet);
-        }
-        ARC_FMT_ARJ => {
-            ok = arj_arc_pack_list(&raw mut fl, output_path, mode, stats, quiet);
-        }
-        _ => {
-            ok = kram_pack_list(&raw mut fl, output_path, mode, nopts, stats, quiet);
-        }
-    }
+    let ok = pack_inputs(&raw mut fl, output_path, fmt, mode, nopts, stats, quiet);
     kram_in_list_free(&raw mut fl);
     ok
+}
+
+unsafe fn pack_inputs(
+    fl: *mut KramInList,
+    output_path: *mut i8,
+    fmt: i32,
+    mode: i32,
+    nopts: *mut KramNeuralOpts,
+    stats: *mut KramPackStats,
+    quiet: bool,
+) -> bool {
+    match fmt {
+        ARC_FMT_ZIP => zip_arc_pack_list(fl, output_path, mode, stats, quiet),
+        ARC_FMT_RAR => rar_arc_pack_list(fl, output_path, mode, stats, quiet),
+        ARC_FMT_ARJ => arj_arc_pack_list(fl, output_path, mode, stats, quiet),
+        _ => kram_pack_list(fl, output_path, mode, nopts, stats, quiet),
+    }
 }
 
 #[cfg(windows)]
@@ -1541,6 +1572,20 @@ unsafe fn remove_dir_rec(dir: *mut i8) -> bool {
     rmdir(dir) == 0
 }
 
+// Add the files that were unpacked to the folder to those already listed.
+unsafe fn collect_converted(dir: *mut i8, files: *mut KramInList) -> bool {
+    kram_progress_report(0.0f64, cstr!("Scanning files..."));
+    if !collect_item(dir, cstr!(""), files, 0u32) || (*files).count == 0 {
+        fprintf!(
+            error_stream(),
+            cstr!("Cannot include input or no files found: %s\n"),
+            dir
+        );
+        return false;
+    }
+    check_inputs(files)
+}
+
 pub(crate) unsafe fn kram_arc_convert(
     in_archive: *mut i8,
     out_archive: *mut i8,
@@ -1548,6 +1593,15 @@ pub(crate) unsafe fn kram_arc_convert(
     mode: i32,
     nopts: *mut KramNeuralOpts,
 ) -> bool {
+    // Say this now instead of after unpacking a large archive for nothing.
+    if output_exists(out_archive) {
+        fprintf!(
+            error_stream(),
+            cstr!("Destination already exists, choose another path: %s\n"),
+            out_archive
+        );
+        return false;
+    }
     let mut tmp_dir: [i8; 4096] = [0; 4096];
     #[cfg(windows)]
     {
@@ -1631,15 +1685,18 @@ pub(crate) unsafe fn kram_arc_convert(
         out_archive,
         arc_fmt_name(out_fmt)
     );
-    let mut ok: bool = kram_arc_unpack(
+    let mut files: KramInList = core::mem::zeroed();
+    let scratch = Scratch::new(tmp_dir.as_mut_ptr());
+    scratch.start();
+    let ok: bool = kram_arc_unpack(
         in_archive,
         tmp_dir.as_mut_ptr(),
         ptr::null_mut::<KramUnpackStats>(),
         false,
-    );
-    if ok {
-        ok = kram_arc_pack(
-            tmp_dir.as_mut_ptr(),
+    ) && scratch.finish(&mut files)
+        && collect_converted(tmp_dir.as_mut_ptr(), &raw mut files)
+        && pack_inputs(
+            &raw mut files,
             out_archive,
             out_fmt,
             mode,
@@ -1647,7 +1704,7 @@ pub(crate) unsafe fn kram_arc_convert(
             ptr::null_mut::<KramPackStats>(),
             false,
         );
-    }
+    kram_in_list_free(&raw mut files);
     if !remove_dir_rec(tmp_dir.as_mut_ptr()) {
         fprintf!(
             error_stream(),

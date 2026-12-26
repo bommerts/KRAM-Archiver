@@ -2511,6 +2511,7 @@ extern "C" {
     pub(crate) fn GetStockObject(arg0: i32) -> *mut c_void;
     pub(crate) fn GetSystemInfo(arg0: *mut _SYSTEM_INFO);
     pub(crate) fn GetSystemMetrics(arg0: i32) -> i32;
+    pub(crate) fn GetSystemTimeAsFileTime(time: *mut _FILETIME);
     pub(crate) fn GetTempPathW(arg0: u32, arg1: *mut u16) -> u32;
     pub(crate) fn GetTextExtentPoint32W(
         arg0: *mut HDC__,

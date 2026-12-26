@@ -2473,9 +2473,7 @@ unsafe fn rar_read_entry(
         return false;
     }
     if (*e).is_dir {
-        return dir.is_null()
-            || kram_mkdirs_for_file(&raw mut dst as *mut i8)
-                && kram_mkdir(&raw mut dst as *mut i8);
+        return make_entry_folder(dir, dst.as_mut_ptr());
     }
     if (*e).is_encrypted {
         fprintf!(
@@ -2487,7 +2485,7 @@ unsafe fn rar_read_entry(
     }
     let buffered = cfg!(windows)
         && !dir.is_null()
-        && (*e).unp_size <= BUFFERED_ENTRY_LIMIT
+        && (*e).unp_size <= small_entry_limit(dir)
         && (*e).unp_size == (*e).comp_size;
     if (*e).method == 0 && preview.is_null() && !buffered {
         return rar_copy_stored(
@@ -2583,7 +2581,7 @@ unsafe fn rar_read_entry(
         ok = rar_crc_matches(ver, e, kram_crc32(out.data, out.len));
     }
     if ok && !dir.is_null() {
-        ok = write_verified(dst.as_mut_ptr(), out.bytes());
+        ok = write_verified(dir, dst.as_mut_ptr(), out.bytes());
     }
     if ok && !preview.is_null() {
         *preview = out;
@@ -2631,6 +2629,16 @@ pub(crate) unsafe fn rar_arc_unpack(
     let t0: f64 = kram_now_sec();
     let mut r: RarReader = unsafe { core::mem::zeroed() };
     if !rar_open(&raw mut r, archive_path) {
+        return false;
+    }
+    if !scratch_names(
+        output_dir_or_null,
+        &mut (0..r.count).map(|i| {
+            let e = &*r.entries.add(i);
+            (e.name, e.is_dir)
+        }),
+    ) {
+        rar_close(&raw mut r);
         return false;
     }
     kram_input_prefetch(&raw mut r.input, r.count);

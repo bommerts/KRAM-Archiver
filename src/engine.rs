@@ -50,6 +50,10 @@ use tx_xml::*;
 #[path = "formats/fmt_common.rs"]
 mod fmt_common;
 use fmt_common::*;
+#[cfg_attr(windows, path = "formats/scratch.rs")]
+#[cfg_attr(target_os = "linux", path = "formats/scratch_linux.rs")]
+mod scratch;
+use scratch::*;
 #[path = "formats/fmt_zip.rs"]
 mod fmt_zip;
 use fmt_zip::*;

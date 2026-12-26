@@ -1118,14 +1118,27 @@ unsafe fn pack_stream_blocks(
             return false;
         }
         (*f).root.streams = Box::new([stream]);
-        let fp: *mut _iobuf = kram_open_read((*item).full_path);
-        if fp.is_null() {
-            return false;
+        // A file in the scratch file of a conversion is small. Read all of it
+        // first, so that its checksum covers every byte used here.
+        let mut small = Vec::new();
+        let mut fp: *mut _iobuf = ptr::null_mut();
+        if (*item).held.is_null() {
+            fp = kram_open_read((*item).full_path);
+            if fp.is_null() {
+                return false;
+            }
+        } else {
+            let mut data = KramBuf::EMPTY;
+            if !read_input(&*item, &mut data) {
+                return false;
+            }
+            small = data.take_vec();
         }
         let mut hash: blake3_hasher = unsafe { core::mem::zeroed() };
         blake3_hasher_init(&raw mut hash);
         let mut left: u64 = (*item).size;
         let preloaded = count == 1
+            && !fp.is_null()
             && (*batch).workers > 1
             && (2..=MAX_READ_PARTS).contains(&(*batch).capacity)
             && (2..=65536).contains(&(left as usize).div_ceil(block_size));
@@ -1153,7 +1166,11 @@ unsafe fn pack_stream_blocks(
             if n > left as usize {
                 n = left as usize;
             }
-            if !preloaded && fread((*block).data.add((*block).len).cast(), 1, n, fp) != n {
+            let to = (*block).data.add((*block).len);
+            if fp.is_null() {
+                let from = small.len() - left as usize;
+                ptr::copy_nonoverlapping(small.as_ptr().add(from), to, n);
+            } else if !preloaded && fread(to.cast(), 1, n, fp) != n {
                 fclose(fp);
                 return false;
             }
@@ -1182,7 +1199,9 @@ unsafe fn pack_stream_blocks(
                 }) == (*batch).capacity
                     && !flush_blocks(spool, man, batch, offset)
                 {
-                    fclose(fp);
+                    if !fp.is_null() {
+                        fclose(fp);
+                    }
                     return false;
                 }
                 block = &raw mut (*(&raw mut (*batch).slots as *mut BlockSlot)
@@ -1190,12 +1209,14 @@ unsafe fn pack_stream_blocks(
                 .raw;
             }
         }
-        let complete = (!preloaded || _fseeki64(fp, (*item).size as i64, 0) == 0)
-            && fgetc(fp) == -1
-            && ferror(fp) == 0;
-        fclose(fp);
-        if !complete {
-            return false;
+        if !fp.is_null() {
+            let complete = (!preloaded || _fseeki64(fp, (*item).size as i64, 0) == 0)
+                && fgetc(fp) == -1
+                && ferror(fp) == 0;
+            fclose(fp);
+            if !complete {
+                return false;
+            }
         }
         if preloaded {
             (*f).blake3 = tree.digest;
@@ -1230,23 +1251,27 @@ unsafe extern "C" fn read_folder_file(index: usize, ctx: *mut c_void) {
     let read: *mut FolderRead = ctx.cast::<FolderRead>();
     let job: *mut FolderFile = (*read).files.add(index);
     let item: *mut KramInFile = (*job).item;
-    let fp: *mut _iobuf = kram_open_read((*item).full_path);
-    if fp.is_null() {
-        return;
-    }
     let n: usize = (*item).size as usize;
-    let digest = if index == (*read).large_index {
-        read_big_file(fp, (*job).data, n, (*read).large_workers)
+    let mut digest = None;
+    let complete = if !(*item).held.is_null() {
+        read_held(&*item, (*job).data)
     } else {
-        None
+        let fp: *mut _iobuf = kram_open_read((*item).full_path);
+        if fp.is_null() {
+            return;
+        }
+        if index == (*read).large_index {
+            digest = read_big_file(fp, (*job).data, n, (*read).large_workers);
+        }
+        let read_ok = if digest.is_some() {
+            _fseeki64(fp, n as i64, 0) == 0
+        } else {
+            fread((*job).data.cast(), 1, n, fp) == n
+        };
+        let at_end = read_ok && fgetc(fp) == -1 && ferror(fp) == 0;
+        fclose(fp);
+        at_end
     };
-    let read_ok = if digest.is_some() {
-        _fseeki64(fp, n as i64, 0) == 0
-    } else {
-        fread((*job).data.cast(), 1, n, fp) == n
-    };
-    let complete = read_ok && fgetc(fp) == -1 && ferror(fp) == 0;
-    fclose(fp);
     if !complete {
         return;
     }
@@ -3631,7 +3656,7 @@ unsafe fn check_small_entry(entry: &KramFileEntry, dir: *mut i8, bytes: &[u8]) -
     }
     let mut dest = [0; 4096];
     kram_safe_out_path(dir, entry.path_ptr(), dest.as_mut_ptr(), dest.len())
-        && write_verified(dest.as_mut_ptr(), bytes)
+        && write_verified(dir, dest.as_mut_ptr(), bytes)
 }
 
 unsafe fn read_entry_with_data(
@@ -3645,15 +3670,17 @@ unsafe fn read_entry_with_data(
         return false;
     }
     // Pinned raw data can be borrowed directly. Deltas and small transforms
-    // already fit in one buffer, so they need no stdio stream either.
+    // already fit in one buffer, so they need no stdio stream either. Nor does
+    // any file that goes to the scratch file of a conversion.
     #[cfg(windows)]
-    if (*r).pinned
-        && preview.is_null()
-        && entry.raw_size <= 2 << 20
-        && (decoded.is_some()
-            || entry.root.kind == TX_DELTA_REF
-            || !dir.is_null() && entry.raw_size <= BUFFERED_ENTRY_LIMIT
-            || entry.root.kind == TX_RAW && entry.root.streams[0].chunk_ids.len() <= 1)
+    if scratch_takes(dir, entry.raw_size)
+        || (*r).pinned
+            && preview.is_null()
+            && entry.raw_size <= 2 << 20
+            && (decoded.is_some()
+                || entry.root.kind == TX_DELTA_REF
+                || !dir.is_null() && entry.raw_size <= BUFFERED_ENTRY_LIMIT
+                || entry.root.kind == TX_RAW && entry.root.streams[0].chunk_ids.len() <= 1)
     {
         let mut data = KramBuf::EMPTY;
         let ok = if let Some(bytes) = decoded {
@@ -3662,6 +3689,10 @@ unsafe fn read_entry_with_data(
             reconstruct_node(r, &entry.root, &mut data)
                 && check_small_entry(entry, dir, data.bytes())
         };
+        // The caller reuses these bytes for identical files.
+        if ok && !preview.is_null() {
+            buf_append(preview, data.data.cast(), data.len);
+        }
         if data.cap != 0 {
             buf_free(&mut data);
         }
@@ -5258,7 +5289,8 @@ pub(crate) unsafe fn kram_unpack_file(
         return false;
     }
     let mut count: usize = 0;
-    let ok: bool = unpack_entries(&raw mut r, dir, &raw mut count);
+    let ok: bool = scratch_names(dir, &mut r.man.files.iter().map(|f| (f.path_ptr(), false)))
+        && unpack_entries(&raw mut r, dir, &raw mut count);
     let elapsed: f64 = kram_now_sec() - start;
     if !stats.is_null() {
         (*stats).file_count = r.man.files.len();

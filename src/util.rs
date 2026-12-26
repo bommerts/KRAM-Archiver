@@ -570,7 +570,7 @@ pub(crate) unsafe fn kram_open_read(path: *mut i8) -> *mut _iobuf {
 // The directory walk already supplied the expected length. A single
 // synchronous read with one byte of headroom detects growth as well as
 // truncation without a second size query or a per-file stdio buffer.
-pub(crate) unsafe fn read_input(file: &KramInFile, out: &mut KramBuf) -> bool {
+pub(crate) unsafe fn read_input_file(file: &KramInFile, out: &mut KramBuf) -> bool {
     #[cfg(windows)]
     if file.size <= 64 << 20 {
         const READ: u32 = 0x8000_0000;
@@ -785,7 +785,7 @@ unsafe fn temporary_name(path: *mut i8, temp: &mut [i8; 4096]) -> bool {
 pub(crate) const BUFFERED_ENTRY_LIMIT: u64 = 64 << 10;
 
 #[cfg(target_os = "linux")]
-pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
+pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
     kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
 }
 
@@ -793,7 +793,7 @@ pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
 // the handle (including on process exit) discards the file. Fall back to
 // the temporary sibling writer if the filesystem cannot clear that flag.
 #[cfg(windows)]
-pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
+pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
     const FILE_DISPOSITION_INFO_EX: i32 = 21;
     const FILE_DISPOSITION_ON_CLOSE: u32 = 8;
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -849,6 +849,20 @@ pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
         }
     }
     kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
+}
+
+// Lets a caller refuse before any work. kram_output_open still has the final say.
+#[cfg(windows)]
+pub(crate) unsafe fn output_exists(path: *mut i8) -> bool {
+    let mut wide = [0; KRAM_PATH_CAP as usize];
+    kram_wpath(path, wide.as_mut_ptr(), wide.len())
+        && GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn output_exists(path: *mut i8) -> bool {
+    let mut st: stat = core::mem::zeroed();
+    lstat(path, &raw mut st) == 0
 }
 
 #[cfg(windows)]
@@ -1257,6 +1271,30 @@ pub(crate) unsafe fn read_at(handle: ReadHandle, at: u64, data: *mut u8, n: usiz
     ok
 }
 
+// The same for writing. Storing fewer bytes than asked is a failure too.
+#[cfg(windows)]
+pub(crate) unsafe fn write_at(handle: *mut c_void, at: u64, bytes: &[u8]) -> bool {
+    let Ok(count) = u32::try_from(bytes.len()) else {
+        return false;
+    };
+    let mut ov: _OVERLAPPED = core::mem::zeroed();
+    ov.anon.anon.Offset = at as u32;
+    ov.anon.anon.OffsetHigh = (at >> 32) as u32;
+    ov.hEvent = CreateEventW(ptr::null_mut(), 1, 0, ptr::null_mut());
+    if ov.hEvent.is_null() {
+        return false;
+    }
+    let mut done = 0;
+    const IO_PENDING: u32 = 997;
+    let data = bytes.as_ptr().cast_mut().cast();
+    let ok = (WriteFile(handle, data, count, ptr::null_mut(), &mut ov) != 0
+        || GetLastError() == IO_PENDING)
+        && GetOverlappedResult(handle, &mut ov, &mut done, 1) != 0
+        && done == count;
+    CloseHandle(ov.hEvent);
+    ok
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn read_at(fd: ReadHandle, mut at: u64, mut data: *mut u8, mut n: usize) -> bool {
     while n != 0 {
@@ -1286,7 +1324,7 @@ fn input_read_rejects_growth_and_truncation() {
         file.size = len as u64;
         let mut out = KramBuf::EMPTY;
         unsafe {
-            assert_eq!(read_input(&file, &mut out), len == bytes.len());
+            assert_eq!(read_input_file(&file, &mut out), len == bytes.len());
             if len == bytes.len() {
                 assert_eq!(out.bytes(), bytes);
             } else {

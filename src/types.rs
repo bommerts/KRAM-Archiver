@@ -171,6 +171,18 @@ pub(crate) struct KramInFile {
     pub(crate) size: u64,
     pub(crate) mtime_unix: u32,
     pub(crate) dos_time: u32,
+    // Null for a normal file. During a conversion there may be no file at
+    // full_path, because the bytes wait in a scratch file instead.
+    pub(crate) held: *mut KramHeld,
+}
+
+// Where a conversion keeps one small file, and the checksum it had there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct KramHeld {
+    pub(crate) scratch: ReadHandle,
+    pub(crate) at: u64,
+    pub(crate) crc32: u32,
 }
 
 #[repr(C)]

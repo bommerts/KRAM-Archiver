@@ -989,8 +989,7 @@ unsafe extern "C" fn par_zip_unpack(i: usize, arg: *mut c_void) {
         return;
     }
     if (*e).is_dir {
-        *ok = (*ctx).dir.is_null()
-            || kram_mkdirs_for_file(&raw mut dst as *mut i8) && kram_mkdir(&raw mut dst as *mut i8);
+        *ok = make_entry_folder((*ctx).dir, dst.as_mut_ptr());
         return;
     }
     let mut pos: usize = 0;
@@ -998,12 +997,12 @@ unsafe extern "C" fn par_zip_unpack(i: usize, arg: *mut c_void) {
         return;
     }
     #[cfg(windows)]
-    if !(*ctx).dir.is_null() && (*e).uncomp_size <= BUFFERED_ENTRY_LIMIT {
+    if !(*ctx).dir.is_null() && (*e).uncomp_size <= small_entry_limit((*ctx).dir) {
         let mut data = alloc::vec::Vec::new();
         if data.try_reserve_exact((*e).uncomp_size as usize).is_ok() {
             let mut buffer = KramBuf::from_vec(data);
             *ok = zip_stream((*ctx).reader, e, pos, ptr::null_mut(), &mut buffer)
-                && write_verified(dst.as_mut_ptr(), buffer.bytes());
+                && write_verified((*ctx).dir, dst.as_mut_ptr(), buffer.bytes());
             buf_free(&mut buffer);
             return;
         }
@@ -1029,13 +1028,32 @@ pub(crate) unsafe fn zip_arc_unpack(
 ) -> bool {
     let t0: f64 = kram_now_sec();
     let mut z: ZipReader = unsafe { core::mem::zeroed() };
+    // Only a conversion needs all names at once. Listing them here takes no
+    // extra reads.
+    let mut listing: KramArcListing = core::mem::zeroed();
     if !zip_open(
         &raw mut z,
         archive_path,
-        ptr::null_mut::<KramArcListing>(),
+        if scratch_waiting(output_dir_or_null) {
+            &raw mut listing
+        } else {
+            ptr::null_mut::<KramArcListing>()
+        },
         ptr::null_mut::<i8>(),
         ptr::null_mut::<ZipEntry>(),
     ) {
+        return false;
+    }
+    let names_ok = scratch_names(
+        output_dir_or_null,
+        &mut (0..listing.n_entries).map(|i| {
+            let e = &*listing.entries.add(i);
+            (e.path, e.is_dir)
+        }),
+    );
+    kram_arc_listing_free(&raw mut listing);
+    if !names_ok {
+        kram_input_close(&raw mut z.r#in);
         return false;
     }
     kram_input_prefetch(&raw mut z.r#in, z.count);
