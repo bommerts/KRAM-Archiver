@@ -169,7 +169,7 @@ unsafe fn darken_cref(c: u32, t: f32) -> u32 {
 // --- Lifecycle ---
 pub(crate) unsafe fn gui_icons_init() {
     memset(&raw mut gp as *mut c_void, 0, size_of::<GdiPlus>());
-    gp.dll = LoadLibraryW(wide!("gdiplus.dll"));
+    gp.dll = gui_system_library(wide!("gdiplus.dll"));
     if gp.dll.is_null() {
         return;
     }
@@ -393,7 +393,7 @@ unsafe fn load_res_icon_sized(hinst: *mut HINSTANCE__, res_id: i32, mut px: i32)
     let mut hi: *mut HICON__ = ptr::null_mut::<HICON__>();
     let mut cc: *mut HINSTANCE__ = GetModuleHandleW(wide!("comctl32.dll"));
     if cc.is_null() {
-        cc = LoadLibraryW(wide!("comctl32.dll"));
+        cc = gui_system_library(wide!("comctl32.dll"));
     }
     if !cc.is_null() {
         let r#fn: Option<

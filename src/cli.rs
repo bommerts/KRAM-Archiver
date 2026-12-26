@@ -610,6 +610,9 @@ unsafe fn desktop_request(argc: i32, argv: *mut *mut u16, command: &[u8]) -> Opt
 #[cfg(windows)]
 #[no_mangle]
 pub unsafe extern "C" fn wmain(argc: i32, argv: *mut *mut u16) -> i32 {
+    // Libraries that Windows opens later must not come from this program's folder.
+    // 0x800 is System32, 0x400 the folders that a library in this process adds itself.
+    SetDefaultDllDirectories(0x800 | 0x400);
     let args = slice::from_raw_parts(argv, argc.max(0) as usize);
     let mut bytes = Vec::<u8>::new();
     for &s in args.iter().skip(1) {

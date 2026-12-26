@@ -71,7 +71,7 @@ Big files in RAR archives are checked and written while they are decoded, so eac
 
 ## Optional NVIDIA support
 
-Kram dynamically loads the NVIDIA driver, NVRTC 12 with its built-ins, and cuBLASLt 12. On Windows the optional libraries can be placed in cuda_rt beside the executable. CPU operations work without them. Kram looks for a local snapshot of Qwen/Qwen2.5-0.5B by default. Install the matching model separately in the usual Hugging Face cache. No model or GPU library is included in the application binaries.
+Kram dynamically loads the NVIDIA driver, NVRTC 12 with its built-ins, and cuBLASLt 12. On Windows, put the NVRTC and cuBLASLt files in a cuda_rt folder beside the executable. Kram does not look for them anywhere else. CPU operations work without them. Kram looks for a local snapshot of Qwen/Qwen2.5-0.5B by default. Install the matching model separately in the usual Hugging Face cache. No model or GPU library is included in the application binaries.
 
 ```powershell
 .\kram.exe pack .\article.txt .\article.krm --mode neural

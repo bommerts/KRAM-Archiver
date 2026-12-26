@@ -434,6 +434,8 @@ fn main() {
         println!("cargo:rustc-link-arg-cdylib=/IGNORE:4104");
         println!("cargo:rustc-link-arg-cdylib=/NODEFAULTLIB:libucrt.lib");
         println!("cargo:rustc-link-arg-cdylib=ucrt.lib");
+        // Everything that the two libraries import is part of Windows: System32 only.
+        println!("cargo:rustc-link-arg-cdylib=/DEPENDENTLOADFLAG:0x800");
     }
     // Explorer stays independent. Loading a context menu never loads the codecs.
     if shell {
@@ -461,12 +463,18 @@ fn main() {
             println!("cargo:rustc-link-arg-bins={lib}.lib");
         }
         // All three modules use Windows' UCRT, including for shared buffers.
-        // Restrict implicit DLL imports to the program directory and System32.
         println!("cargo:rustc-link-arg-bin=kramgui=/NODEFAULTLIB:libucrt.lib");
         println!("cargo:rustc-link-arg-bin=kramgui=ucrt.lib");
         println!("cargo:rustc-link-arg-bin=kram=/NODEFAULTLIB:libucrt.lib");
         println!("cargo:rustc-link-arg-bin=kram=ucrt.lib");
-        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0xA00");
+        // The portable program imports from System32 only. The installed programs also
+        // need their own folder, for KramEngine.dll.
+        let folders = if env::var_os("CARGO_FEATURE_STANDALONE").is_some() {
+            "0x800"
+        } else {
+            "0xA00"
+        };
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:{folders}");
         for lib in [
             "comctl32", "comdlg32", "msimg32", "winhttp", "wintrust", "crypt32",
         ] {

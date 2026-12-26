@@ -1,6 +1,5 @@
 use crate::*;
 use alloc::{vec, vec::Vec};
-const MAX_PATH: i32 = 260;
 const WARM_PREFIX: i32 = 32;
 
 type LaunchKernel = unsafe extern "C" fn(
@@ -263,6 +262,55 @@ unsafe fn unlock_neural() {
     pthread_mutex_unlock(&raw mut neural_lock);
 }
 
+/// Opens one of the optional libraries in cuda_rt beside the program, by its full path.
+/// With a bare name Windows also looks in the current folder and on PATH.
+#[cfg(windows)]
+unsafe fn open_gpu_library(name: *mut u16) -> *mut HINSTANCE__ {
+    let mut exe = [0u16; 1024];
+    let n = GetModuleFileNameW(ptr::null_mut(), exe.as_mut_ptr(), exe.len() as u32) as usize;
+    if n >= exe.len() {
+        return ptr::null_mut();
+    }
+    let Some(slash) = exe[..n].iter().rposition(|&c| c == u16::from(b'\\')) else {
+        return ptr::null_mut();
+    };
+    exe[slash] = 0;
+    let mut path = [0u16; 1088];
+    let _ = swprintf!(
+        path.as_mut_ptr(),
+        path.len(),
+        wide!("%s\\cuda_rt\\%s"),
+        exe.as_mut_ptr(),
+        name
+    );
+    // Whatever the library needs must be in the same folder or part of Windows.
+    LoadLibraryExW(path.as_mut_ptr(), ptr::null_mut(), 0x100 | 0x800)
+}
+
+/// NVRTC opens its built-ins by their bare name when it compiles. Once they are open,
+/// Windows hands out that copy and does not search for the name.
+#[cfg(windows)]
+unsafe fn open_nvrtc_builtins(nvrtc: *mut HINSTANCE__) -> bool {
+    let version = get_symbol(nvrtc, cstr!("nvrtcVersion"));
+    if version.is_null() {
+        return false;
+    }
+    let version: unsafe extern "C" fn(*mut i32, *mut i32) -> i32 = core::mem::transmute(version);
+    let (mut major, mut minor) = (0, 0);
+    let mut name = [0u16; 64];
+    if version(&mut major, &mut minor) != 0 {
+        return false;
+    }
+    let _ = swprintf!(
+        name.as_mut_ptr(),
+        name.len(),
+        wide!("nvrtc-builtins64_%d%d.dll"),
+        major,
+        minor
+    );
+    !open_gpu_library(name.as_mut_ptr()).is_null()
+}
+
 unsafe fn cuda_init_once() -> bool {
     if g_cu.probed {
         return g_cu.ok;
@@ -270,35 +318,16 @@ unsafe fn cuda_init_once() -> bool {
     g_cu.probed = true;
     #[cfg(windows)]
     {
-        // Add cuda_rt\ beside executable (and relative cwd) so DLL dependencies resolve
-        let mut exe_dir: [i8; 260] = [0; 260];
-        GetModuleFileNameA(
-            ptr::null_mut::<HINSTANCE__>(),
-            exe_dir.as_mut_ptr(),
-            MAX_PATH as u32,
-        );
-        let slash: *mut i8 = strrchr(exe_dir.as_mut_ptr(), b'\\' as i32);
-        if !slash.is_null() {
-            *slash = 0i8;
-        }
-        let mut rt_dir: [i8; 292] = [0; 292];
-        snprintf!(
-            &raw mut rt_dir as *mut i8,
-            size_of::<[i8; 292]>(),
-            cstr!("%s\\cuda_rt"),
-            &raw mut exe_dir as *mut i8
-        );
-        if GetFileAttributesA(rt_dir.as_mut_ptr()) != u32::MAX {
-            SetDllDirectoryA(rt_dir.as_mut_ptr());
-        } else {
-            SetDllDirectoryA(cstr!("cuda_rt"));
-        }
-        g_cu.h_cuda = LoadLibraryA(cstr!("nvcuda.dll"));
+        // The NVIDIA driver installs this one in System32. Look nowhere else.
+        g_cu.h_cuda = LoadLibraryExW(wide!("nvcuda.dll"), ptr::null_mut(), 0x800);
         if g_cu.h_cuda.is_null() {
             return false;
         }
-        g_cu.h_nvrtc = LoadLibraryA(cstr!("nvrtc64_120_0.dll"));
-        g_cu.h_cublasLt = LoadLibraryA(cstr!("cublasLt64_12.dll"));
+        g_cu.h_nvrtc = open_gpu_library(wide!("nvrtc64_120_0.dll"));
+        if g_cu.h_nvrtc.is_null() || !open_nvrtc_builtins(g_cu.h_nvrtc) {
+            return false;
+        }
+        g_cu.h_cublasLt = open_gpu_library(wide!("cublasLt64_12.dll"));
     }
     #[cfg(target_os = "linux")]
     {

@@ -16,6 +16,7 @@ unsafe extern "C" fn WinMain(
     _: *mut i8,
     show: i32,
 ) -> i32 {
+    SetDefaultDllDirectories(0x800 | 0x400); // see wmain in cli.rs
     let mut argc = 0;
     let argv = CommandLineToArgvW(GetCommandLineW(), &mut argc);
     if argv.is_null() {

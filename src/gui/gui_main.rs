@@ -5172,14 +5172,7 @@ unsafe fn activate_selected_row(st: *mut MainState) {
     } else if (*st).in_archive {
         action_quick_view_selected(st);
     } else {
-        ShellExecuteA(
-            (*st).hwnd,
-            cstr!("open"),
-            (*r).full_path,
-            ptr::null_mut::<i8>(),
-            ptr::null_mut::<i8>(),
-            1,
-        );
+        gui_shell_open((*st).hwnd, (*r).full_path);
     }
 }
 
