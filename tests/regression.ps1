@@ -642,6 +642,27 @@ try {
         }
     }
 
+    # Names with a tilde. LONGFI~1.TXT can also be the short name that Windows
+    # gives LONGFILENAME.TXT. Then it must be refused, not replace that file.
+    $tildes = "$root/tildes"
+    New-Item -ItemType Directory -Path "$tildes/~old" | Out-Null
+    foreach ($i in 1..100) { [IO.File]::WriteAllText("$tildes/~old/$i.txt", "item $i") }
+    foreach ($name in '~$report.docx','notes.txt~','vendors~main.js','~old/.~lock.a.ods#') {
+        [IO.File]::WriteAllText("$tildes/$name", $name)
+    }
+    Invoke-KramTest @('pack', $tildes, "$root/tildes.krm", '--mode', 'fast')
+    Invoke-KramTest @('unpack', "$root/tildes.krm", "$root/tildes-out")
+    foreach ($item in Get-ChildItem -LiteralPath $tildes -File -Force -Recurse) {
+        Assert-SameFile $item.FullName "$root/tildes-out/$([IO.Path]::GetRelativePath($tildes, $item.FullName))"
+    }
+    [IO.File]::WriteAllText("$tildes/LONGFI~1.TXT", 'short')
+    [IO.File]::WriteAllText("$tildes/LONGFILENAME.TXT", 'long')
+    Invoke-KramTest @('pack', $tildes, "$root/clash.krm", '--mode', 'fast')
+    $clash = & $exe unpack "$root/clash.krm" "$root/clash" 2>&1
+    $expected = if ($LASTEXITCODE -eq 0) { 'long short' } else { 'long long' }
+    $found = foreach ($name in 'LONGFILENAME.TXT','LONGFI~1.TXT') { [IO.File]::ReadAllText("$root/clash/$name") }
+    if ("$found" -ne $expected) { throw "Wrong files for names that clash. $clash" }
+
     # Exercise exact copies, versions with changed middles and numeric
     # streams with trailing bytes. The large run spans several batches.
     $folder = "$root/folder"

@@ -3841,6 +3841,26 @@ unsafe extern "C" fn compare_targets(a: *mut c_void, b: *mut c_void) -> i32 {
     };
 }
 
+// Windows can give LongFileName.txt a second name like LONGFI~1.TXT. An entry
+// with such a name may land on the same file as another entry, so those
+// archives restore one file at a time. Short names have up to 8 characters
+// ending in ~ and a number, then up to 3 after a dot. Even a shape missed here
+// could not overwrite anything: outputs are only ever created as new files. It
+// could only change which of the two names is refused.
+#[cfg(windows)]
+fn may_be_short_name(path: &[u8]) -> bool {
+    path.split(|&b| matches!(b, b'/' | b'\\')).any(|part| {
+        let dot = part.iter().position(|&b| b == b'.').unwrap_or(part.len());
+        let (base, ext) = part.split_at(dot);
+        let chars = |s: &[u8]| s.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+        let digits = base.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0
+            && base[..base.len() - digits].ends_with(b"~")
+            && chars(base) <= 8
+            && chars(ext) <= 4
+    })
+}
+
 #[cfg(windows)]
 unsafe fn independent_targets(m: *mut KramManifest) -> bool {
     let keys: *mut TargetKey = calloc((*m).files.len(), size_of::<TargetKey>()).cast::<TargetKey>();
@@ -3862,7 +3882,9 @@ unsafe fn independent_targets(m: *mut KramManifest) -> bool {
                 if name.is_null() {
                     break 'done;
                 }
-                if !kram_wpath(path, name, cap) || !strchr(path, b'~' as i32).is_null() {
+                if !kram_wpath(path, name, cap)
+                    || may_be_short_name(core::ffi::CStr::from_ptr(path).to_bytes())
+                {
                     break 'done;
                 }
                 let mut j: usize = 0;
@@ -5929,6 +5951,48 @@ mod tests {
                 }]),
                 children: Box::new([KramTxNode::default()]),
             },
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_possible_short_names_need_one_worker() {
+        let independent = |name: &str| {
+            let mut m = KramManifest::default();
+            for path in ["LongFileName.txt", name] {
+                let mut entry = sample_entry();
+                entry.path = alloc::ffi::CString::new(path).unwrap();
+                m.files.push(entry);
+            }
+            unsafe { independent_targets(&raw mut m) }
+        };
+        for name in [
+            "LONGFI~1.TXT",
+            "longfi~1.txt",
+            "LO1A2B~1.TXT",
+            "LONGF~10.TXT",
+            "a~123456.b",
+            "~1",
+            "PROGRA~2/file.html",
+            "folder\\PROGRA~1.X\\file.html",
+            "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}~1.\u{e9}\u{e9}\u{e9}",
+        ] {
+            assert!(!independent(name), "{name}");
+        }
+        for name in [
+            "~$report.docx",
+            "~$letter.doc",
+            "notes.txt~",
+            "vendors~main.js",
+            ".~lock.budget.ods#",
+            "~WRL0001.tmp",
+            "~",
+            "LONGFI~1.HTML",
+            "LONGFIL~1.TXT",
+            "LONGFI~1a.TXT",
+            "file.a~1",
+        ] {
+            assert!(independent(name), "{name}");
         }
     }
 
