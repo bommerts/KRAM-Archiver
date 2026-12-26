@@ -1736,7 +1736,7 @@ pub(crate) unsafe fn backend_compress_batch(
     let mut input_bytes = 0u64;
     let mut longest_split = 0;
     let mut outputs = 0u64;
-    let mut tables = 0u64;
+    let mut retained = 0u64;
     let mut peak = 12u64 << 20;
     for (i, b) in buckets.iter().enumerate() {
         let ctx = &mut trials[i];
@@ -1756,7 +1756,7 @@ pub(crate) unsafe fn backend_compress_batch(
             } else {
                 ctx.len.min(ctx.window as usize)
             };
-            tables += window as u64 * 16;
+            retained += window as u64 * 16;
             continue;
         }
         if j.parts.is_null() {
@@ -1780,6 +1780,9 @@ pub(crate) unsafe fn backend_compress_batch(
         ];
         peak = peak.max(lzma_raw_encoder_memusage(filters.as_mut_ptr()));
     }
+    // Unpacked documents and images compress so well that their outputs stay
+    // far below this estimate. Always leave a quarter for the search tables.
+    retained += outputs.min(u64::from(work_mib) * (768 << 10));
 
     // Each LZMA search needs a large private table. Small batches can
     // use fewer workers unless that would serialize pieces of the same
@@ -1793,10 +1796,7 @@ pub(crate) unsafe fn backend_compress_batch(
     let base = longest_split.clamp(8, if mode == MODE_BALANCED { 14 } else { 12 }) as u64;
     let searches = input_bytes.div_ceil(per_worker).clamp(base, ceiling);
     let budget = u64::from(work_mib) << 20;
-    // Unpacked documents and images compress so well that their outputs stay
-    // far below this estimate. Always leave a quarter for the search tables.
-    let room = budget.saturating_sub(outputs).max(budget / 4);
-    let workers = (room.saturating_sub(tables) / peak).clamp(1, searches) as i32;
+    let workers = (budget.saturating_sub(retained) / peak).clamp(1, searches) as i32;
 
     let mut tasks = alloc::vec::Vec::new();
     let queued = tasks.try_reserve_exact(capacity).is_ok();
