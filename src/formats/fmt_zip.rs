@@ -1,6 +1,9 @@
 use crate::*;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 const KRAM_MAX_FILES: u32 = 500000;
-const ZIP_READ_BATCH: i32 = 1024;
+const ZIP_WORKERS: usize = 16;
+const ZIP_WINDOW: usize = 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -50,13 +53,68 @@ pub(crate) struct ZipReader {
     pub(crate) total_raw: u64,
 }
 
-#[repr(C)]
+// Neighbouring entries that one worker reads with a single request. Their
+// names and sizes stay in the central directory, starting at this record.
 #[derive(Clone, Copy)]
-pub(crate) struct ZipUnpackCtx {
-    pub(crate) reader: *mut ZipReader,
-    pub(crate) dir: *mut i8,
-    pub(crate) entries: [ZipEntry; 1024],
-    pub(crate) ok: [bool; 1024],
+struct ZipSpan {
+    record: usize,
+    start: usize,
+    size: u32,
+    count: u32,
+    raw: u64,
+}
+
+struct ZipReadPlan {
+    spans: Vec<ZipSpan>,
+    max_entries: usize,
+    claimed: u64,
+}
+
+impl ZipReadPlan {
+    // Offsets and sizes are only claims until the local header is checked.
+    // They decide what to read ahead, never what to accept. No window can
+    // leave the data area, which ends at the central directory.
+    fn add(&mut self, record: usize, next: usize, data_end: usize, e: &ZipEntry) -> bool {
+        let start = e.lfh_offset.min(data_end as u64) as usize;
+        // The local name and extra field are about as long as the central
+        // ones. A wrong guess only costs one more read. Entries that claim
+        // more than the whole archive overlap. They get no window, so all
+        // windows add up to the archive plus about 4 KiB per entry at most.
+        self.claimed = self.claimed.saturating_add(e.comp_size);
+        let size = if self.claimed > data_end as u64 {
+            0
+        } else {
+            (e.comp_size + (next - record) as u64 + 128).min((data_end - start) as u64) as usize
+        };
+        // Leave several spans per worker, and split highly compressed data
+        // that would keep a single worker busy.
+        let room = (data_end / 48).clamp(128 * 1024, ZIP_WINDOW);
+        if let Some(last) = self.spans.last_mut() {
+            let end = last.start + last.size as usize;
+            // Skipping a small gap is cheaper than another request.
+            if (last.count as usize) < self.max_entries
+                && (last.start..=end + 4096).contains(&start)
+                && end.max(start + size) - last.start <= room
+                && last.raw.saturating_add(e.uncomp_size) <= 4 * room as u64
+            {
+                last.size = (end.max(start + size) - last.start) as u32;
+                last.count += 1;
+                last.raw += e.uncomp_size;
+                return true;
+            }
+        }
+        if self.spans.try_reserve(1).is_err() {
+            return false;
+        }
+        self.spans.push(ZipSpan {
+            record,
+            start,
+            size: size.min(ZIP_WINDOW) as u32,
+            count: 1,
+            raw: e.uncomp_size,
+        });
+        true
+    }
 }
 
 unsafe fn zip_write_bytes(
@@ -694,14 +752,15 @@ unsafe fn zip_method_name(method: u16) -> *mut i8 {
 }
 
 // Validate the complete directory before extracting any entry. Listings keep
-// their names, previews keep only the matching entry. Other callers can then
-// replay the directory in bounded batches without retaining the whole index.
+// their names, previews keep only the matching entry. Verification and
+// extraction plan their reads, then replay the directory span by span.
 unsafe fn zip_open(
     z: *mut ZipReader,
     path: *mut i8,
     list: *mut KramArcListing,
     wanted: *mut i8,
     r#match: *mut ZipEntry,
+    mut plan: Option<&mut ZipReadPlan>,
 ) -> bool {
     memset(z.cast::<c_void>(), 0, size_of::<ZipReader>());
     if !kram_input_open(&raw mut (*z).r#in, path) {
@@ -715,6 +774,21 @@ unsafe fn zip_open(
     'fail: {
         if !zip_parse_cd(z) {
             break 'fail;
+        }
+        if let Some(plan) = plan.as_mut() {
+            kram_input_prefetch(&raw mut (*z).r#in, (*z).count);
+            // The replay needs the directory again, so keep up to 64 MiB of
+            // it, or less if memory is short. Beyond that every worker reads
+            // its own part in 64 KiB steps. Longer spans then avoid reading
+            // the same step many times.
+            let size = ((*z).end - (*z).start) as u64;
+            if size > kram_format_budget(128) / 2
+                || !kram_input_hold(&raw mut (*z).r#in, (*z).start, (*z).end)
+            {
+                plan.max_entries = plan.max_entries.max(512);
+            }
+            // Small archives keep one entry per job, for an even load.
+            plan.max_entries = plan.max_entries.min((*z).count / 64).max(1);
         }
         let mut paths = None;
         if !list.is_null() && (*z).count != 0 {
@@ -739,6 +813,7 @@ unsafe fn zip_open(
             let mut i: usize = 0;
             while i < (*z).count {
                 let mut e: ZipEntry = unsafe { core::mem::zeroed() };
+                let record = pos;
                 if !zip_next(
                     z,
                     &raw mut pos,
@@ -747,6 +822,11 @@ unsafe fn zip_open(
                     paths.as_mut(),
                 ) {
                     break 'fail;
+                }
+                if let Some(plan) = plan.as_mut() {
+                    if !plan.add(record, pos, (*z).start, &e) {
+                        break 'fail;
+                    }
                 }
                 if !e.is_dir {
                     if e.uncomp_size > u64::MAX - (*z).total_raw {
@@ -972,53 +1052,166 @@ unsafe fn zip_stream(
     ok
 }
 
-unsafe extern "C" fn par_zip_unpack(i: usize, arg: *mut c_void) {
-    let ctx: *mut ZipUnpackCtx = arg.cast::<ZipUnpackCtx>();
-    let e: *mut ZipEntry = (&raw mut (*ctx).entries as *mut ZipEntry).wrapping_add(i);
+unsafe fn zip_unpack_entry(z: *mut ZipReader, e: *mut ZipEntry, dir: *mut i8) -> bool {
+    let mut pos: usize = 0;
+    if dir.is_null() {
+        return (*e).is_dir
+            || zip_payload(z, e, &raw mut pos)
+                && zip_stream(z, e, pos, ptr::null_mut(), ptr::null_mut());
+    }
     let mut dst: [i8; 4096] = [0; 4096];
-    let ok = (&raw mut (*ctx).ok).cast::<bool>().add(i);
-    *ok = false;
-    if !(*ctx).dir.is_null()
-        && !kram_safe_out_path(
-            (*ctx).dir,
-            (*e).name,
-            dst.as_mut_ptr(),
-            size_of::<[i8; 4096]>(),
-        )
-    {
-        return;
+    if !kram_safe_out_path(
+        dir,
+        (*e).name,
+        dst.as_mut_ptr(),
+        size_of::<[i8; 4096]>(),
+    ) {
+        return false;
     }
     if (*e).is_dir {
-        *ok = (*ctx).dir.is_null()
-            || kram_mkdirs_for_file(&raw mut dst as *mut i8) && kram_mkdir(&raw mut dst as *mut i8);
-        return;
+        return kram_mkdirs_for_file(dst.as_mut_ptr()) && kram_mkdir(dst.as_mut_ptr());
     }
-    let mut pos: usize = 0;
-    if !zip_payload((*ctx).reader, e, &raw mut pos) {
-        return;
+    if !zip_payload(z, e, &raw mut pos) {
+        return false;
     }
     #[cfg(windows)]
-    if !(*ctx).dir.is_null() && (*e).uncomp_size <= BUFFERED_ENTRY_LIMIT {
-        let mut data = alloc::vec::Vec::new();
+    if (*e).uncomp_size <= BUFFERED_ENTRY_LIMIT {
+        let mut data = Vec::new();
         if data.try_reserve_exact((*e).uncomp_size as usize).is_ok() {
             let mut buffer = KramBuf::from_vec(data);
-            *ok = zip_stream((*ctx).reader, e, pos, ptr::null_mut(), &mut buffer)
+            let ok = zip_stream(z, e, pos, ptr::null_mut(), &mut buffer)
                 && write_verified(dst.as_mut_ptr(), buffer.bytes());
             buf_free(&mut buffer);
-            return;
+            return ok;
         }
     }
     let mut file: KramOutput = unsafe { core::mem::zeroed() };
-    if !(*ctx).dir.is_null() && !kram_output_open(&raw mut file, dst.as_mut_ptr()) {
-        return;
+    if !kram_output_open(&raw mut file, dst.as_mut_ptr()) {
+        return false;
     }
-    if !zip_stream((*ctx).reader, e, pos, file.fp, ptr::null_mut::<KramBuf>()) {
-        if !(*ctx).dir.is_null() {
-            kram_output_abort(&raw mut file);
+    if !zip_stream(z, e, pos, file.fp, ptr::null_mut()) {
+        kram_output_abort(&raw mut file);
+        return false;
+    }
+    kram_output_finish(&raw mut file, 0usize, 0u64)
+}
+
+struct ZipReadJob<'a> {
+    reader: *mut ZipReader,
+    dir: *mut i8,
+    spans: &'a [ZipSpan],
+    next: AtomicUsize,
+    records_ok: AtomicUsize,
+    files_ok: AtomicUsize,
+    unread: AtomicBool,
+}
+
+impl ZipReadJob<'_> {
+    // Neighbours tend to share a folder, and writers wait for each other
+    // there. Take turns between folders, but only among nearby spans, so
+    // that a hard disk does not have to seek across the whole archive.
+    fn claim(&self) -> Option<&ZipSpan> {
+        const NEARBY: usize = 128;
+        let i = self.next.fetch_add(1, Relaxed);
+        if self.dir.is_null() || i >= self.spans.len() {
+            return self.spans.get(i);
         }
-        return;
+        let first = i - i % NEARBY;
+        let count = NEARBY.min(self.spans.len() - first);
+        self.spans.get(first + spread_index(i - first, count))
     }
-    *ok = (*ctx).dir.is_null() || kram_output_finish(&raw mut file, 0usize, 0u64);
+}
+
+// Workers share the open file and the directory. Neither changes until all
+// workers have joined. Each one moves its own window over the entries.
+unsafe extern "C" fn zip_unpack_worker(_: usize, arg: *mut c_void) {
+    let job = &*arg.cast::<ZipReadJob>();
+    let shared = &raw mut (*job.reader).r#in;
+    let mut central = *job.reader;
+    let mut local = *job.reader;
+    let mut records = ptr::null_mut();
+    if (*shared).first > central.start || (*shared).end < central.end {
+        records = malloc(KRAM_HEADER_WINDOW as usize);
+        if records.is_null() {
+            return;
+        }
+        central.r#in.cache = records.cast();
+        central.r#in.first = 0;
+        central.r#in.end = 0;
+    }
+    // Without a window, or if its read fails, entries are read one by one.
+    let whole = (*shared).first == 0 && (*shared).end == (*shared).len;
+    let window = if whole {
+        ptr::null_mut()
+    } else {
+        malloc(ZIP_WINDOW)
+    };
+    // Room for the longest name a record can hold.
+    let mut name: [i8; 65536] = [0; 65536];
+    let mut records_ok = 0;
+    let mut files_ok = 0;
+    while let Some(s) = job.claim() {
+        let mut pos = s.record;
+        let mut ready = window.is_null();
+        let mut unread = false;
+        local.r#in = *shared;
+        for _ in 0..s.count {
+            let mut e: ZipEntry = core::mem::zeroed();
+            let record = pos;
+            let mut space = &mut name[..];
+            if !zip_next(&mut central, &mut pos, &mut e, true, Some(&mut space)) {
+                // The record was valid before, so its second read failed.
+                job.unread.store(true, Relaxed);
+                break;
+            }
+            // Folders have no data to read.
+            if !ready && !e.is_dir {
+                ready = true;
+                if kram_input_read(shared, s.start, window, s.size as usize) {
+                    local.r#in.cache = window.cast();
+                    local.r#in.first = s.start;
+                    local.r#in.end = s.start + s.size as usize;
+                } else {
+                    unread = true;
+                }
+            }
+            if zip_unpack_entry(&mut local, &mut e, job.dir) {
+                records_ok += pos - record;
+                files_ok += usize::from(!e.is_dir);
+            } else if unread {
+                job.unread.store(true, Relaxed);
+            }
+        }
+    }
+    free(window);
+    free(records);
+    job.records_ok.fetch_add(records_ok, Relaxed);
+    job.files_ok.fetch_add(files_ok, Relaxed);
+}
+
+// One team serves the whole archive, however many entries it has.
+unsafe fn zip_unpack_spans<'a>(
+    reader: *mut ZipReader,
+    dir: *mut i8,
+    spans: &'a [ZipSpan],
+) -> ZipReadJob<'a> {
+    let mut job = ZipReadJob {
+        reader,
+        dir,
+        spans,
+        next: AtomicUsize::new(0),
+        records_ok: AtomicUsize::new(0),
+        files_ok: AtomicUsize::new(0),
+        unread: AtomicBool::new(false),
+    };
+    let workers = spans.len().min(ZIP_WORKERS);
+    kram_parallel_for(
+        workers,
+        workers as i32,
+        Some(zip_unpack_worker),
+        (&raw mut job).cast(),
+    );
+    job
 }
 
 pub(crate) unsafe fn zip_arc_unpack(
@@ -1029,90 +1222,42 @@ pub(crate) unsafe fn zip_arc_unpack(
 ) -> bool {
     let t0: f64 = kram_now_sec();
     let mut z: ZipReader = unsafe { core::mem::zeroed() };
+    // Creating small files takes longer than reading them. Few entries per
+    // span keep the writers in different folders.
+    let mut plan = ZipReadPlan {
+        spans: Vec::new(),
+        max_entries: if output_dir_or_null.is_null() {
+            4096
+        } else {
+            8
+        },
+        claimed: 0,
+    };
     if !zip_open(
         &raw mut z,
         archive_path,
         ptr::null_mut::<KramArcListing>(),
         ptr::null_mut::<i8>(),
         ptr::null_mut::<ZipEntry>(),
+        Some(&mut plan),
     ) {
         return false;
     }
-    kram_input_prefetch(&raw mut z.r#in, z.count);
-    let mut ctx: ZipUnpackCtx = unsafe { core::mem::zeroed() };
-    ctx.reader = &raw mut z;
-    ctx.dir = output_dir_or_null;
-    let mut pos: usize = z.start;
-    let mut files_ok: usize = 0;
-    let mut remaining: usize = z.count;
-    let mut all_ok: bool = true;
-    'finish: {
-        // Workers use checked positional reads. Only this thread touches the
-        // header cache, between batches when no file reads are active.
-        while remaining != 0 {
-            let mut n: usize = 0;
-            let first: usize = pos;
-            while n < remaining
-                && n < ZIP_READ_BATCH as usize
-                && pos - first < (1024u32 * 1024u32) as usize
-            {
-                if !zip_next(
-                    &raw mut z,
-                    &raw mut pos,
-                    (&raw mut ctx.entries as *mut ZipEntry).wrapping_add(n),
-                    true,
-                    None,
-                ) {
-                    {
-                        let mut i: usize = 0;
-                        while i < n {
-                            free(
-                                (*(&raw mut ctx.entries as *mut ZipEntry).wrapping_add(i)).name
-                                    as *mut c_void,
-                            );
-                            i += 1usize;
-                        }
-                    }
-                    all_ok = false;
-                    break 'finish;
-                }
-                n += 1usize;
-            }
-            // Verification does not create paths. Start the largest entries
-            // first so a large file near the end cannot stall a whole batch.
-            if output_dir_or_null.is_null() && n > 16 {
-                let mut front = 0;
-                for i in 0..n {
-                    if ctx.entries[i].uncomp_size >= 512 * 1024 {
-                        ctx.entries.swap(front, i);
-                        front += 1;
-                    }
-                }
-            }
-            parallel_entries(
-                n,
-                16,
-                !output_dir_or_null.is_null(),
-                par_zip_unpack,
-                ptr::from_mut(&mut ctx).cast(),
-            );
-            {
-                let mut i: usize = 0;
-                while i < n {
-                    if !*(&raw mut ctx.ok as *mut bool).wrapping_add(i) {
-                        all_ok = false;
-                    } else if !(*(&raw mut ctx.entries as *mut ZipEntry).wrapping_add(i)).is_dir {
-                        files_ok += 1usize;
-                    }
-                    free(
-                        (*(&raw mut ctx.entries as *mut ZipEntry).wrapping_add(i)).name
-                            as *mut c_void,
-                    );
-                    i += 1usize;
-                }
-            }
-            remaining -= n;
-        }
+    // Verification does not create paths. Start the largest spans first so
+    // that one near the end cannot keep the other workers waiting.
+    if output_dir_or_null.is_null() {
+        heavy_first(&mut plan.spans, ZIP_WORKERS, |s| s.raw as usize);
+    }
+    let job = zip_unpack_spans(&raw mut z, output_dir_or_null, &plan.spans);
+    let files_ok = job.files_ok.into_inner();
+    // Counted in bytes, this also proves the replay covered the directory.
+    let all_ok = job.records_ok.into_inner() == z.end - z.start;
+    if job.unread.into_inner() {
+        fprintf!(
+            error_stream(),
+            cstr!("Error: cannot read ZIP archive: %s\n"),
+            archive_path
+        );
     }
     kram_input_close(&raw mut z.r#in);
     let elapsed: f64 = kram_now_sec() - t0;
@@ -1142,7 +1287,7 @@ pub(crate) unsafe fn zip_arc_unpack(
             }
         );
     }
-    all_ok && pos == z.end && files_ok == z.files
+    all_ok && files_ok == z.files
 }
 
 pub(crate) unsafe fn zip_arc_info(archive_path: *mut i8) -> bool {
@@ -1153,6 +1298,7 @@ pub(crate) unsafe fn zip_arc_info(archive_path: *mut i8) -> bool {
         ptr::null_mut::<KramArcListing>(),
         ptr::null_mut::<i8>(),
         ptr::null_mut::<ZipEntry>(),
+        None,
     ) {
         return false;
     }
@@ -1218,6 +1364,7 @@ pub(crate) unsafe fn zip_arc_list(archive_path: *mut i8, out: *mut KramArcListin
         out,
         ptr::null_mut::<i8>(),
         ptr::null_mut::<ZipEntry>(),
+        None,
     ) {
         return false;
     }
@@ -1248,6 +1395,7 @@ pub(crate) unsafe fn zip_arc_extract_one(
             ptr::null_mut::<KramArcListing>(),
             entry_path,
             &raw mut e,
+            None,
         )
     {
         return false;
