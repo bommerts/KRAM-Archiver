@@ -321,6 +321,34 @@ try {
         Assert-SameFile "$root/$name.zip" "$root/$name-out/$name.zip"
     }
 
+    # Nine small ZIP files that unpack to 540 MiB. Readers refuse a block
+    # above 512 MiB, so the packer must divide the data. It cannot divide a
+    # single file, so one ZIP that holds all nine has to stay as it is.
+    $zips = "$root/zips"
+    [void][IO.Directory]::CreateDirectory($zips)
+    [void][IO.Directory]::CreateDirectory("$root/zeros")
+    $zeros = [byte[]]::new(3MB)
+    foreach ($i in 1..9) {
+        foreach ($part in 1..20) {
+            # Deduplication must not find any equal parts.
+            for ($at = 0; $at -lt $zeros.Length; $at += 32KB) {
+                [BitConverter]::GetBytes([int]($at + 20 * $i + $part)).CopyTo($zeros, $at)
+            }
+            [IO.File]::WriteAllBytes("$root/zeros/$part.bin", $zeros)
+        }
+        Invoke-KramTest @('pack', "$root/zeros", "$zips/$i.zip", '--mode', 'fast')
+    }
+    Invoke-KramTest @('pack', $zips, "$root/nested.zip", '--mode', 'fast')
+    Invoke-KramTest @('pack', $zips, "$root/zips.krm", '--mode', 'fast')
+    if ((Invoke-KramTest @('info', "$root/zips.krm")) -notmatch 'PreflateCorr') {
+        throw 'Skipped the embedded ZIP transform in zips'
+    }
+    Invoke-KramTest @('unpack', "$root/zips.krm", "$root/zips-out")
+    foreach ($i in 1..9) { Assert-SameFile "$zips/$i.zip" "$root/zips-out/$i.zip" }
+    Invoke-KramTest @('pack', "$root/nested.zip", "$root/nested.krm", '--mode', 'fast')
+    Invoke-KramTest @('unpack', "$root/nested.krm", "$root/nested-out")
+    Assert-SameFile "$root/nested.zip" "$root/nested-out/nested.zip"
+
     # Identical transforms may be shared, including between a duplicate
     # and a later delta base. Every path must still get its own checked output.
     $copySet = "$root/copies"

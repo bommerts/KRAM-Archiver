@@ -59,6 +59,11 @@ impl KramTxOut {
             chunks: Vec::new(),
         });
     }
+
+    pub(crate) fn stream_bytes(&self) -> u64 {
+        self.streams.iter().map(|s| s.data.len() as u64).sum::<u64>()
+            + self.children.iter().map(Self::stream_bytes).sum::<u64>()
+    }
 }
 
 // Recipes own their variable-length data. Editing a copy of a node must
@@ -350,6 +355,9 @@ pub(crate) const SCLASS_SKELETON: i32 = 13;
 pub(crate) const SCLASS_JPEG_CODED: i32 = 14;
 pub(crate) const SCLASS_RAW_BINARY: i32 = 15;
 pub(crate) const SCLASS_COUNT: i32 = 16;
+
+// Readers refuse a larger block, and a file whose parts unpack to more.
+pub(crate) const MAX_BLOCK: u64 = 512 << 20;
 
 pub(crate) const TX_RAW: i32 = 0;
 pub(crate) const TX_ZIP_DEFLATE: i32 = 1;

@@ -2368,7 +2368,12 @@ pub(crate) unsafe fn kram_pack_list(
     } else {
         0
     };
-    let n_buckets = pool.finish(&mut man, &mut classes, &mut raw);
+    let Some(n_buckets) = pool.finish(&mut man, &mut classes, &mut raw, MAX_BLOCK as usize) else {
+        // The files unpack to more than a solid archive can hold. Pack them
+        // as they are, in the small blocks used for large folders.
+        drop(man);
+        return stream_pack(in_list, output_path, mode, bytes, stats, quiet);
+    };
     let bkt_raw = raw.as_mut_ptr();
     let bkt_classes = classes.as_mut_ptr();
     // Keep the input for a bucket only until its last candidate is ready.
@@ -2736,8 +2741,8 @@ unsafe fn valid_layout(r: *mut Reader, payload_size: u64) -> bool {
             || bucket.raw_size == 0
             || bucket.compressed_size == 0
             || bucket.compressed_size > payload_size - next
-            || bucket.compressed_size > 512 << 20
-            || bucket.raw_size > 512 << 20
+            || bucket.compressed_size > MAX_BLOCK
+            || bucket.raw_size > MAX_BLOCK
             || (bucket.codec == CODEC_STORE && bucket.compressed_size != bucket.raw_size)
         {
             return false;
@@ -2770,7 +2775,7 @@ unsafe fn valid_layout(r: *mut Reader, payload_size: u64) -> bool {
         }
         remaining -= file.raw_size;
         let raw = file.root.kind == TX_RAW;
-        let mut budget = if raw { file.raw_size } else { 512 << 20 };
+        let mut budget = if raw { file.raw_size } else { MAX_BLOCK };
         if file.raw_size > budget || !valid_node(&file.root, manifest, i, true, &mut budget) {
             return false;
         }
@@ -2783,7 +2788,7 @@ unsafe fn valid_layout(r: *mut Reader, payload_size: u64) -> bool {
 
         // Deduplication can hide how much data a transform must rebuild.
         // Include its input streams, output and any earlier file it needs.
-        let mut scratch = file.raw_size + (512 << 20) - budget;
+        let mut scratch = file.raw_size + MAX_BLOCK - budget;
         if file.root.kind == TX_DELTA_REF {
             let mut base = 0;
             let meta = &file.root.meta;
