@@ -69,9 +69,6 @@ unsafe fn ready(dir: *mut i8) -> Option<&'static Scratch> {
 
 impl Scratch {
     pub(crate) unsafe fn new(dir: *mut i8) -> Self {
-        unsafe extern "system" {
-            fn GetSystemTimeAsFileTime(time: *mut _FILETIME);
-        }
         // Files in a folder would have the time of the conversion as well.
         let mut now = core::mem::zeroed();
         GetSystemTimeAsFileTime(&mut now);
