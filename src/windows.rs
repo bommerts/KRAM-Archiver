@@ -2673,6 +2673,7 @@ extern "C" {
     pub(crate) fn Process32FirstW(arg0: *mut c_void, arg1: *mut tagPROCESSENTRY32W) -> i32;
     pub(crate) fn Process32NextW(arg0: *mut c_void, arg1: *mut tagPROCESSENTRY32W) -> i32;
     pub(crate) fn PtInRect(arg0: *mut tagRECT, arg1: tagPOINT) -> i32;
+    pub(crate) fn QueryDosDeviceW(drive: *mut u16, target: *mut u16, cap: u32) -> u32;
     pub(crate) fn QueryPerformanceCounter(arg0: *mut _LARGE_INTEGER) -> i32;
     pub(crate) fn QueryPerformanceFrequency(arg0: *mut _LARGE_INTEGER) -> i32;
     pub(crate) fn ReOpenFile(arg0: *mut c_void, arg1: u32, arg2: u32, arg3: u32) -> *mut c_void;

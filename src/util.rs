@@ -783,6 +783,8 @@ fn write_error_reason(error: u32) -> *mut i8 {
         5 => cstr!("no permission to write"),
         // ERROR_FILENAME_EXCED_RANGE
         206 => cstr!("the path is too long"),
+        // ERROR_DIRECTORY, ERROR_REPARSE_POINT_ENCOUNTERED
+        267 | 4395 => cstr!("a folder on the way is a link or a file"),
         _ if connection_lost(error) => cstr!("the connection to the server was lost"),
         _ => cstr!("cannot write (Windows error %u)"),
     };
@@ -969,22 +971,196 @@ unsafe fn attributes(path: *mut u16) -> u32 {
     attr
 }
 
+// Create a new file or folder without following a link anywhere on the way.
+// Windows looks up the whole path in one step, so another program cannot put a
+// link there in between. Null means that it was refused. None means that this
+// drive or this version of Windows needs the other way, with a look at every
+// folder first: shares have links that only the server sees, and a drive
+// letter can stand for a folder.
+#[cfg(windows)]
+unsafe fn create_unlinked(
+    path: *mut u16,
+    folder: bool,
+    access: u32,
+    share: u32,
+    delete_on_close: bool,
+) -> Option<*mut c_void> {
+    #[repr(C)]
+    struct Name {
+        bytes: u16,
+        cap: u16,
+        text: *mut u16,
+    }
+    #[repr(C)]
+    struct Target {
+        size: u32,
+        root: *mut c_void,
+        name: *mut Name,
+        flags: u32,
+        security: [*mut c_void; 2],
+    }
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    extern "system" {
+        fn NtCreateFile(
+            file: *mut *mut c_void,
+            access: u32,
+            target: *mut Target,
+            status: *mut [usize; 2],
+            size: *mut i64,
+            attributes: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            extra: *mut c_void,
+            extra_len: u32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const READ_ATTRIBUTES: u32 = 0x80;
+    const ATTRIBUTE_NORMAL: u32 = 0x80;
+    const MUST_BE_NEW: u32 = 2;
+    const FOLDER: u32 = 1;
+    const WAIT_FOR_IO: u32 = 0x20;
+    const NO_FOLDER: u32 = 0x40;
+    const DELETE_ON_CLOSE: u32 = 0x1000;
+    const IGNORE_CASE: u32 = 0x40;
+    const REFUSE_LINKS: u32 = 0x1000; // OBJ_DONT_REPARSE
+    const INVALID_PARAMETER: i32 = 0xc000_000d_u32 as i32;
+    const LOCAL: &[u8] = b"\\Device\\HarddiskVolume";
+    // The usual limits of Windows, with the zero at the end.
+    let limit = if folder { 248 } else { 260 };
+    let mut text = [0u16; 4 + 260];
+    text[..4].copy_from_slice(&[b'\\', b'?', b'?', b'\\'].map(u16::from));
+    let n = GetFullPathNameW(path, limit, text[4..].as_mut_ptr(), ptr::null_mut());
+    if n == 0 || n >= limit || text[5] != u16::from(b':') {
+        return None;
+    }
+    let mut drive = [text[4], text[5], 0];
+    let mut device = [0u16; 260];
+    if QueryDosDeviceW(drive.as_mut_ptr(), device.as_mut_ptr(), device.len() as u32) == 0
+        || !device.iter().zip(LOCAL).all(|(&a, &b)| a == u16::from(b))
+    {
+        return None;
+    }
+    let bytes = (4 + n as u16) * 2;
+    let mut name = Name {
+        bytes,
+        cap: bytes + 2,
+        text: text.as_mut_ptr(),
+    };
+    let mut target = Target {
+        size: size_of::<Target>() as u32,
+        root: ptr::null_mut(),
+        name: &mut name,
+        flags: IGNORE_CASE | REFUSE_LINKS,
+        security: [ptr::null_mut(); 2],
+    };
+    let mut file = ptr::null_mut();
+    let result = NtCreateFile(
+        &mut file,
+        access | SYNCHRONIZE | READ_ATTRIBUTES | if delete_on_close { DELETE } else { 0 },
+        &mut target,
+        &mut [0; 2],
+        ptr::null_mut(),
+        ATTRIBUTE_NORMAL,
+        share,
+        MUST_BE_NEW,
+        WAIT_FOR_IO
+            | if folder { FOLDER } else { NO_FOLDER }
+            | if delete_on_close { DELETE_ON_CLOSE } else { 0 },
+        ptr::null_mut(),
+        0,
+    );
+    if result == INVALID_PARAMETER {
+        return None;
+    }
+    if result < 0 {
+        SetLastError(RtlNtStatusToDosError(result));
+        return Some(ptr::null_mut());
+    }
+    Some(file)
+}
+
+#[cfg(windows)]
+unsafe fn create_folder(path: *mut u16) -> bool {
+    const LIST: u32 = 1;
+    match create_unlinked(path, true, LIST, 7, false) {
+        Some(folder) => !folder.is_null() && CloseHandle(folder) != 0,
+        None => CreateDirectoryW(path, ptr::null_mut()) != 0,
+    }
+}
+
 #[cfg(windows)]
 unsafe fn mkdir_wide(path: *mut u16) -> bool {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const ERROR_DIRECTORY: u32 = 267;
     let mut attr = attributes(path);
     if attr == u32::MAX {
         if output_lost() {
             return false;
         }
-        if CreateDirectoryW(path, ptr::null_mut()) != 0 {
+        if create_folder(path) {
             return true;
         }
-        if GetLastError() != 183u32 {
+        if GetLastError() != ERROR_ALREADY_EXISTS {
             return noted_path(false, path);
         }
         attr = GetFileAttributesW(path);
     }
-    attr != u32::MAX && attr & 16u32 != 0 && attr & 1024u32 == 0
+    if attr != u32::MAX && attr & 16u32 != 0 && attr & 1024u32 == 0 {
+        return true;
+    }
+    SetLastError(ERROR_DIRECTORY);
+    noted(false)
+}
+
+// Create a new file and the folders it needs. Null if that is not possible. If
+// it did not even come to the file, the path is empty after that.
+#[cfg(windows)]
+unsafe fn create_new(
+    path: &mut [u16],
+    access: u32,
+    share: u32,
+    delete_on_close: bool,
+) -> *mut c_void {
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const CREATE_NEW: u32 = 1;
+    const ATTRIBUTE_NORMAL: u32 = 0x80;
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let text = path.as_mut_ptr();
+    let mut file = create_unlinked(text, false, access, share, delete_on_close);
+    let missing = file == Some(ptr::null_mut()) && GetLastError() == ERROR_PATH_NOT_FOUND;
+    if (missing || file.is_none()) && !make_folders(path) {
+        path[0] = 0; // Nobody asked for the file yet.
+        return ptr::null_mut();
+    }
+    if missing {
+        file = create_unlinked(text, false, access, share, delete_on_close);
+    }
+    file.unwrap_or_else(|| {
+        let flags = if delete_on_close {
+            DELETE_ON_CLOSE
+        } else {
+            ATTRIBUTE_NORMAL
+        };
+        let none = ptr::null_mut();
+        let file = CreateFileW(text, access, share, none, CREATE_NEW, flags, none.cast());
+        if file == -1isize as *mut c_void {
+            ptr::null_mut()
+        } else {
+            file
+        }
+    })
+}
+
+// Did the last create_new fail because there is something with this name?
+#[cfg(windows)]
+unsafe fn name_is_taken() -> bool {
+    const ERROR_FILE_EXISTS: u32 = 80;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    matches!(GetLastError(), ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
 }
 
 #[cfg(target_os = "linux")]
@@ -1009,27 +1185,37 @@ pub(crate) unsafe fn kram_mkdir(path: *mut i8) -> bool {
 
 #[cfg(windows)]
 pub(crate) unsafe fn kram_mkdirs_for_file(filepath: *mut i8) -> bool {
-    prepare_path(filepath, &mut [0; KRAM_PATH_CAP as usize])
+    let mut wide = [0; KRAM_PATH_CAP as usize];
+    let ok = output_path(filepath, &mut wide) && make_folders(&mut wide);
+    if !ok {
+        tell_write_error(filepath);
+    }
+    ok
 }
 
-// Convert only once per destination. Still check each directory on every
-// open, including any reparse points created since the previous file.
 #[cfg(windows)]
-unsafe fn prepare_path(filepath: *mut i8, wide: &mut [u16]) -> bool {
-    const SEP: u16 = b'\\' as u16;
-    if *filepath == 0 || strlen(filepath) >= KRAM_PATH_CAP as usize || output_lost() {
+unsafe fn output_path(filepath: *mut i8, wide: &mut [u16]) -> bool {
+    if *filepath == 0
+        || strlen(filepath) >= KRAM_PATH_CAP as usize
+        || output_lost()
+        || !kram_wpath(filepath, wide.as_mut_ptr(), wide.len())
+    {
         return false;
     }
-    let n = MultiByteToWideChar(65001, 8, filepath, -1, wide.as_mut_ptr(), wide.len() as i32);
-    if n <= 1 {
-        return false;
-    }
-    let path = &mut wide[..n as usize - 1];
-    for c in &mut *path {
+    for c in wide.iter_mut().take_while(|c| **c != 0) {
         if *c == b'/' as u16 {
-            *c = SEP;
+            *c = b'\\' as u16;
         }
     }
+    true
+}
+
+// Look at every folder above this file, and make those that are missing.
+#[cfg(windows)]
+unsafe fn make_folders(wide: &mut [u16]) -> bool {
+    const SEP: u16 = b'\\' as u16;
+    let len = wcslen(wide.as_mut_ptr());
+    let path = &mut wide[..len];
     let start = if path.starts_with(&[SEP, SEP]) {
         // Do not try to create the UNC server component.
         let Some(separator) = path[2..].iter().position(|&c| c == SEP) else {
@@ -1045,7 +1231,6 @@ unsafe fn prepare_path(filepath: *mut i8, wide: &mut [u16]) -> bool {
         if path[i] == SEP && path[i - 1] != SEP {
             path[i] = 0;
             if !mkdir_wide(path.as_mut_ptr()) {
-                tell_write_error(filepath);
                 return false;
             }
             path[i] = SEP;
@@ -1082,11 +1267,11 @@ pub(crate) unsafe fn kram_mkdir_new(path: *mut i8) -> bool {
     #[cfg(windows)]
     let exists = {
         let mut wide = [0; KRAM_PATH_CAP as usize];
-        prepare_path(path, &mut wide) && {
-            if CreateDirectoryW(wide.as_mut_ptr(), ptr::null_mut()) != 0 {
+        output_path(path, &mut wide) && make_folders(&mut wide) && {
+            if create_folder(wide.as_mut_ptr()) {
                 return true;
             }
-            GetLastError() == 183u32 || noted_path(false, wide.as_mut_ptr())
+            name_is_taken() || noted_path(false, wide.as_mut_ptr())
         }
     };
     #[cfg(target_os = "linux")]
@@ -1216,35 +1401,13 @@ unsafe fn can_keep(file: *mut c_void) -> bool {
         && delete_on_close(file, true)
 }
 
-// Others may read, write and delete the file while this handle is open.
+// Others may read, write and delete the file while such a handle is open.
 #[cfg(windows)]
-unsafe fn open_shared(path: *mut u16, access: u32, create: bool, flags: u32) -> *mut c_void {
-    const SHARE_ALL: u32 = 7;
-    const CREATE_NEW: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
-    let file = CreateFileW(
-        path,
-        access,
-        SHARE_ALL,
-        ptr::null_mut(),
-        if create { CREATE_NEW } else { OPEN_EXISTING },
-        flags,
-        ptr::null_mut(),
-    );
-    if file == -1isize as *mut c_void {
-        ptr::null_mut()
-    } else {
-        file
-    }
-}
+const SHARE_ALL: u32 = 7;
 
-// _wfopen for a file that has a guard. Windows only opens such a file for those
-// who do not mind that it may be deleted, and _wfopen always minds.
 #[cfg(windows)]
-unsafe fn open_guarded(path: *mut u16, access: u32, mode: *mut i8) -> *mut _iobuf {
-    const ATTRIBUTE_NORMAL: u32 = 128;
+unsafe fn as_stream(file: *mut c_void, mode: *mut i8) -> *mut _iobuf {
     const BINARY: i32 = 0x8000;
-    let file = open_shared(path, access, false, ATTRIBUTE_NORMAL);
     if file.is_null() {
         return ptr::null_mut();
     }
@@ -1260,25 +1423,40 @@ unsafe fn open_guarded(path: *mut u16, access: u32, mode: *mut i8) -> *mut _iobu
     fp
 }
 
-// Like _wfopen with "w+bx", but the file is created by a handle of its own, the
-// guard. Windows deletes the file when that one closes, however the program
-// ends. It comes first, so that a kill never finds the file without it.
+// _wfopen for a file that has a guard. Windows only opens such a file for those
+// who do not mind that it may be deleted, and _wfopen always minds.
 #[cfg(windows)]
-unsafe fn create_guarded(path: *mut u16, guard: &mut *mut c_void) -> *mut _iobuf {
-    const DELETE: u32 = 0x0001_0000;
-    const READ_WRITE: u32 = 0xc000_0000;
-    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    const ERROR_FILE_EXISTS: u32 = 80;
-    const EEXIST: i32 = 17;
-    let first = open_shared(path, DELETE, true, DELETE_ON_CLOSE);
-    if first.is_null() {
-        *_errno() = if GetLastError() == ERROR_FILE_EXISTS {
-            EEXIST
-        } else {
-            0
-        };
+unsafe fn open_guarded(path: *mut u16, access: u32, mode: *mut i8) -> *mut _iobuf {
+    const OPEN_EXISTING: u32 = 3;
+    const ATTRIBUTE_NORMAL: u32 = 128;
+    let none = ptr::null_mut();
+    let file = CreateFileW(
+        path,
+        access,
+        SHARE_ALL,
+        none,
+        OPEN_EXISTING,
+        ATTRIBUTE_NORMAL,
+        none.cast(),
+    );
+    if file == -1isize as *mut c_void {
         return ptr::null_mut();
     }
+    as_stream(file, mode)
+}
+
+// The file is created by a handle of its own, the guard. Windows deletes the
+// file when that one closes, however the program ends. It comes first, so that
+// a kill never finds the file without it.
+#[cfg(windows)]
+unsafe fn create_guarded(path: &mut [u16], guard: &mut *mut c_void) -> *mut _iobuf {
+    const DELETE: u32 = 0x0001_0000;
+    const READ_WRITE: u32 = 0xc000_0000;
+    let first = create_new(path, DELETE, SHARE_ALL, true);
+    if first.is_null() {
+        return ptr::null_mut();
+    }
+    let path = path.as_mut_ptr();
     if can_keep(first) {
         // Something else, such as a virus scanner, can block this one file.
         let fp = open_guarded(path, READ_WRITE, cstr!("w+b"));
@@ -1292,7 +1470,7 @@ unsafe fn create_guarded(path: *mut u16, guard: &mut *mut c_void) -> *mut _iobuf
     CloseHandle(first);
     // It is gone by now, unless the drive ignores DELETE_ON_CLOSE.
     DeleteFileW(path);
-    *_errno() = 0;
+    SetLastError(0);
     ptr::null_mut()
 }
 
@@ -1312,26 +1490,16 @@ pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
 pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
     const FILE_DISPOSITION_INFO_EX: i32 = 21;
     const FILE_DISPOSITION_ON_CLOSE: u32 = 8;
-    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
     const WRITE_DELETE: u32 = 0x4001_0000;
-    const CREATE_NEW: u32 = 1;
     if bytes.len() > 2 << 20 || NO_SHORTCUT.load(Relaxed) {
         return kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len());
     }
     let mut wide = [0; KRAM_PATH_CAP as usize];
-    if !prepare_path(path, &mut wide) {
+    if !output_path(path, &mut wide) {
         return false;
     }
-    let file = CreateFileW(
-        wide.as_mut_ptr(),
-        WRITE_DELETE,
-        0,
-        ptr::null_mut(),
-        CREATE_NEW,
-        DELETE_ON_CLOSE,
-        ptr::null_mut(),
-    );
-    if file != -1isize as *mut c_void {
+    let file = create_new(&mut wide, WRITE_DELETE, 0, true);
+    if !file.is_null() {
         let mut written = 0;
         let complete = bytes.is_empty()
             || noted(
@@ -1437,9 +1605,13 @@ pub(crate) unsafe fn kram_output_open_sized(
 // must not leave a partial file behind, so the file gets a guard if possible.
 #[cfg(windows)]
 unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool {
+    const WRITE: u32 = 0x4000_0000;
+    const READ_WRITE: u32 = 0xc000_0000;
+    const SHARE_READ_WRITE: u32 = 3;
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());
     let mut wide = [0; KRAM_PATH_CAP as usize];
-    if !prepare_path(path, &mut wide) {
+    if !output_path(path, &mut wide) {
+        tell_write_error(path);
         return false;
     }
     (*out).path = path;
@@ -1454,23 +1626,21 @@ unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool 
                 break;
             }
             if !temporary_name(path, &mut (*out).temp)
-                || !kram_wpath(
-                    &raw mut (*out).temp as *mut i8,
-                    wide.as_mut_ptr(),
-                    KRAM_PATH_CAP as usize,
-                )
+                || !output_path((*out).temp.as_mut_ptr(), &mut wide)
             {
                 return false;
             }
             (*out).fp = if guarded {
-                create_guarded(wide.as_mut_ptr(), &mut (*out).guard)
+                create_guarded(&mut wide, &mut (*out).guard)
             } else if spool {
-                _wfopen(wide.as_mut_ptr(), wide!("w+bxD"))
+                let file = create_new(&mut wide, READ_WRITE, SHARE_ALL, true);
+                as_stream(file, cstr!("w+b"))
             } else {
                 // Not for reading as well. Windows would then collect what is
                 // written to a share, send it later, and tell nobody if the
                 // share was full.
-                _wfopen(wide.as_mut_ptr(), wide!("wbx"))
+                let file = create_new(&mut wide, WRITE, SHARE_READ_WRITE, false);
+                as_stream(file, cstr!("wb"))
             };
             if !(*out).fp.is_null() {
                 if !spool {
@@ -1480,7 +1650,7 @@ unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool 
                 }
                 return true;
             }
-            if *_errno() != 17 {
+            if !name_is_taken() {
                 if !guarded {
                     break 'cycle1;
                 }
@@ -1490,7 +1660,7 @@ unsafe fn output_open(out: *mut KramOutput, path: *mut i8, spool: bool) -> bool 
         }
         noted_path(false, wide.as_mut_ptr());
         tell_write_error(path);
-        if output_lost() && (*out).temp[0] != 0 {
+        if output_lost() && (*out).temp[0] != 0 && wide[0] != 0 {
             // The server may have made the file just before.
             kram_output_abort(out);
         }
@@ -2067,6 +2237,172 @@ pub(crate) unsafe fn read_at(fd: ReadHandle, mut at: u64, mut data: *mut u8, mut
 }
 
 #[cfg(all(test, windows))]
+mod new_file_tests {
+    use super::*;
+    use std::{ffi::CString, fs, os::windows::prelude::*, path::Path, path::PathBuf};
+
+    // Three folders for each test: the destination, one that no file belongs in,
+    // and one for what is in the way.
+    fn folders(name: &str) -> [PathBuf; 3] {
+        let top = std::env::temp_dir().join(format!("kram-new-{name}-{}", std::process::id()));
+        ["out", "outside", "old"].map(|sub| {
+            fs::create_dir_all(top.join(sub)).unwrap();
+            top.join(sub)
+        })
+    }
+
+    fn name(path: &Path) -> CString {
+        CString::new(path.to_str().unwrap()).unwrap()
+    }
+
+    // Turns this empty folder into a junction, if it is still empty.
+    fn link(folder: &Path, target: &Path) -> bool {
+        extern "system" {
+            fn DeviceIoControl(
+                file: *mut c_void,
+                code: u32,
+                data: *const u16,
+                size: u32,
+                out: *mut c_void,
+                cap: u32,
+                got: *mut u32,
+                overlapped: *mut c_void,
+            ) -> i32;
+        }
+        const SET_REPARSE_POINT: u32 = 0x900A4;
+        let target = format!("\\??\\{}", target.display());
+        let target: Vec<u16> = target.encode_utf16().collect();
+        let bytes = target.len() as u16 * 2;
+        // The tag 0xA0000003, the length, a gap, then where the two names are.
+        let mut data = vec![3, 0xA000, bytes + 12, 0, 0, bytes, bytes + 2, 0];
+        data.extend(target);
+        data.extend([0, 0]);
+        let folder = fs::OpenOptions::new()
+            .access_mode(0x100) // FILE_WRITE_ATTRIBUTES
+            .custom_flags(0x0220_0000) // a folder, and not where it leads
+            .open(folder);
+        let none = ptr::null_mut();
+        folder.is_ok_and(|folder| unsafe {
+            DeviceIoControl(
+                folder.as_raw_handle().cast(),
+                SET_REPARSE_POINT,
+                data.as_ptr(),
+                data.len() as u32 * 2,
+                none,
+                0,
+                &mut 0,
+                none,
+            ) != 0
+        })
+    }
+
+    // Every way that KRAM makes a new file or folder.
+    unsafe fn write(way: usize, path: &Path) -> bool {
+        let path = name(path);
+        let path = path.as_ptr().cast_mut();
+        let mut out: KramOutput = core::mem::zeroed();
+        match way {
+            0 => write_verified_file(path, b"small"),
+            1 => {
+                kram_output_open(&mut out, path)
+                    && fwrite(b"big".as_ptr().cast(), 1, 3, out.fp) == 3
+                    && kram_output_finish(&mut out, 0, 0)
+            }
+            2 => kram_spool_open(&mut out, path) && fclose(out.fp) == 0,
+            3 => {
+                let mut wide = [0; KRAM_PATH_CAP as usize];
+                assert!(output_path(path, &mut wide));
+                let file = create_new(&mut wide, 0x4000_0000, 3, false);
+                !file.is_null() && CloseHandle(file) != 0
+            }
+            _ => kram_mkdirs_for_file(path) && kram_mkdir(path),
+        }
+    }
+
+    #[test]
+    fn a_link_on_the_way_gets_no_files() {
+        let [out, outside, old] = folders("link");
+        fs::create_dir(out.join("link")).unwrap();
+        assert!(link(&out.join("link"), &outside));
+        for way in 0..5 {
+            for (place, fine) in [
+                ("", true),
+                (&*format!("new{way}/"), true),
+                (&*format!("new{way}/two/three/"), true),
+                ("link/", false),
+                ("link/new/", false),
+            ] {
+                let path = out.join(format!("{place}{way}"));
+                assert_eq!(unsafe { write(way, &path) }, fine, "{place}{way}");
+                assert_eq!(path.exists(), fine && way != 2, "{place}{way}");
+            }
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        // A name that is taken keeps its file, and a file is no folder.
+        fs::write(out.join("mine"), "mine").unwrap();
+        for way in 0..4 {
+            assert!(!unsafe { write(way, &out.join("mine")) });
+            assert!(!unsafe { write(way, &out.join("mine/x")) });
+        }
+        assert_eq!(fs::read(out.join("mine")).unwrap(), b"mine");
+        // This drive has to take the direct way. The limits stay as they were.
+        let long = |n: usize| {
+            let text = out.join("x".repeat(n - out.as_os_str().len() - 1));
+            let mut wide: Vec<u16> = text.as_os_str().encode_wide().chain([0]).collect();
+            let file = unsafe { create_unlinked(wide.as_mut_ptr(), false, 1, 7, true) };
+            file.map(|file| !file.is_null() && unsafe { CloseHandle(file) != 0 })
+        };
+        assert_eq!([long(259), long(260)], [Some(true), None]);
+        fs::remove_dir(out.join("link")).unwrap();
+        fs::remove_dir_all(old.parent().unwrap()).unwrap();
+    }
+
+    // Another program turns the folder into a link and back, all the time.
+    #[test]
+    fn a_folder_that_becomes_a_link_gets_no_files() {
+        let [out, outside, old] = folders("swap");
+        let way = out.join("way");
+        let done = AtomicBool::new(false);
+        let written = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let mut linked = 0;
+                for i in 0.. {
+                    if done.load(Relaxed) {
+                        break;
+                    }
+                    if fs::create_dir(&way).is_err() {
+                        _ = fs::rename(&way, old.join(i.to_string()));
+                    } else if link(&way, &outside) {
+                        linked += 1;
+                    }
+                }
+                assert!(linked > 0);
+            });
+            let start = std::time::Instant::now();
+            let mut written = [0; 5];
+            for i in 0.. {
+                if start.elapsed().as_millis() >= 700 {
+                    break;
+                }
+                let path = way.join(i.to_string());
+                written[i % 5] += usize::from(unsafe { write(i % 5, &path) });
+            }
+            done.store(true, Relaxed);
+            written
+        });
+        let found = fs::read_dir(&outside).unwrap().count();
+        assert_eq!(found, 0, "files outside, {written:?} written");
+        assert!(written.iter().all(|&n| n > 0), "{written:?}");
+        _ = fs::remove_dir(&way);
+        for i in fs::read_dir(&old).unwrap() {
+            // A link that was moved here goes, but not what it leads to.
+            _ = fs::remove_dir(i.unwrap().path());
+        }
+        fs::remove_dir_all(old.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
 #[test]
 fn guarded_output_vanishes_unless_finished() {
     use std::ffi::CString;
@@ -2189,6 +2525,7 @@ fn a_failed_write_has_a_plain_reason() {
         (&[19], "the disk is write protected"),
         (&[5], "no permission to write"),
         (&[206], "the path is too long"),
+        (&[267, 4395], "a folder on the way is a link or a file"),
         (&[59, 64, 121, 1231], "the connection to the server was lost"),
         (&[3, 32, 1117], "cannot write (Windows error %u)"),
     ] {

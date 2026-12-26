@@ -420,6 +420,21 @@ try {
                 }
             }
         }
+        # A link on the way to the output is refused, and KRAM says so.
+        $elsewhere = New-Item -ItemType Directory -Path "$root/elsewhere"
+        New-Item -ItemType Junction -Path "$root/way" -Target $elsewhere.FullName | Out-Null
+        foreach ($ext in 'krm','zip','rar','arj') {
+            foreach ($run in @('pack', $busy, "$root/way/a.$ext"),
+                             @('unpack', "$root/there.$ext", "$root/way"),
+                             @('unpack', "$root/there.$ext", "$root/way/new")) {
+                $message = Invoke-KramTest $run 1
+                if ([regex]::Matches($message, '(?m)^Error: a folder on the way is a link or a file: ').Count -ne 1) {
+                    throw "Expected the link as the reason from $run. $message"
+                }
+            }
+        }
+        if (Get-ChildItem $elsewhere -Force) { throw 'Wrote through a link' }
+        [IO.Directory]::Delete("$root/way")
     }
 
     # Stored v3 manifest with one bucket whose offset is past its payload.
