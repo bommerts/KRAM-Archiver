@@ -960,6 +960,7 @@ fn check_due(next: u64, now: u64) -> bool {
 
 /// The update kept in the temporary folder between starts: one signed record, and one
 /// installer or the first part of it. The names are fixed, so there is never a second.
+/// kram.iss knows them too, to delete the files when KRAM is uninstalled.
 struct SavedUpdate {
     dir: [u16; 260],
 }

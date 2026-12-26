@@ -184,8 +184,22 @@ begin
   end;
 end;
 
+// An update that KRAM downloaded to the user's temporary folder but nobody installed.
+procedure DeleteSavedUpdate;
+var
+  Saved: String;
+begin
+  Saved := GetTempDir + 'KRAM-Update-x64';
+  DeleteFile(Saved + '.txt');
+  DeleteFile(Saved + '.exe');
+  DeleteFile(Saved + '.exe.part');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
     RemoveAppFromPath(ExpandConstant('{app}'));
+    DeleteSavedUpdate;
+  end;
 end;

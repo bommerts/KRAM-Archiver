@@ -3061,7 +3061,7 @@ pub(crate) unsafe fn rar_arc_unpack(
                 }
                 if !(*e).is_dir {
                     files_total += 1usize;
-                    total_raw += (*e).unp_size;
+                    total_raw = total_raw.saturating_add((*e).unp_size);
                     if ok {
                         files_ok += 1usize;
                     }
@@ -3115,7 +3115,7 @@ pub(crate) unsafe fn rar_arc_unpack(
                 }
                 if !(*r.entries.wrapping_add(i)).is_dir {
                     files_total += 1usize;
-                    total_raw += (*r.entries.wrapping_add(i)).unp_size;
+                    total_raw = total_raw.saturating_add((*r.entries.wrapping_add(i)).unp_size);
                     if *ok.wrapping_add(i) {
                         files_ok += 1usize;
                     }
@@ -3173,7 +3173,7 @@ pub(crate) unsafe fn rar_arc_info(archive_path: *mut i8) -> bool {
         while i < r.count {
             if !(*r.entries.wrapping_add(i)).is_dir {
                 files += 1usize;
-                total_raw += (*r.entries.wrapping_add(i)).unp_size;
+                total_raw = total_raw.saturating_add((*r.entries.wrapping_add(i)).unp_size);
             }
             i += 1usize;
         }
@@ -3287,7 +3287,9 @@ pub(crate) unsafe fn rar_arc_list(archive_path: *mut i8, out: *mut KramArcListin
                     );
                 }
                 if !(*r.entries.wrapping_add(i)).is_dir {
-                    (*out).total_raw_bytes += (*r.entries.wrapping_add(i)).unp_size;
+                    // A damaged file can claim any size.
+                    let size = (*r.entries.wrapping_add(i)).unp_size;
+                    (*out).total_raw_bytes = (*out).total_raw_bytes.saturating_add(size);
                 }
                 i += 1usize;
             }
@@ -3877,6 +3879,29 @@ mod table_tests {
             let archive = rar5_archive(&[("a", false, secret)]);
             let mut preview = Preview::new("secret", &archive);
             assert!(preview.read(0).is_none());
+        }
+    }
+
+    #[test]
+    fn absurd_sizes_do_not_wrap_the_total() {
+        // Two files that claim 8 EiB each. Together that is one more than fits.
+        unsafe {
+            let mut archive = KramBuf::EMPTY;
+            archive.append(b"Rar!\x1a\x07\x01\0");
+            rar5_append_block(&mut archive, [1, 0, 0].as_mut_ptr(), 3);
+            for name in [b"a", b"b"] {
+                let mut head = KramBuf::EMPTY;
+                for value in [2, 0, 0, 1 << 63, 0, 0, 0, 1] {
+                    head.write_varint(value);
+                }
+                head.append(name);
+                rar5_append_block(&mut archive, head.data, head.len);
+                buf_free(&mut head);
+            }
+            rar5_append_block(&mut archive, [5, 0, 0].as_mut_ptr(), 3);
+            let preview = Preview::new("absurd", &archive.take_vec());
+            assert_eq!(preview.listing.n_entries, 2);
+            assert_eq!(preview.listing.total_raw_bytes, u64::MAX);
         }
     }
 
