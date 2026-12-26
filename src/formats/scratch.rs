@@ -115,6 +115,8 @@ impl Scratch {
         const TEMPORARY: u32 = 0x100;
         const DELETE_ON_CLOSE: u32 = 0x0400_0000;
         const OVERLAPPED: u32 = 0x4000_0000;
+        // Refuse a link with this name instead of writing where it points.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         let mut path = [0i8; 4096];
         let mut wide = [0u16; 4096];
         let n = snprintf!(path.as_mut_ptr(), path.len(), cstr!("%s.tmp"), self.dir);
@@ -139,7 +141,7 @@ impl Scratch {
             0,
             ptr::null_mut(),
             CREATE_NEW,
-            TEMPORARY | DELETE_ON_CLOSE | OVERLAPPED,
+            TEMPORARY | DELETE_ON_CLOSE | OVERLAPPED | OPEN_REPARSE_POINT,
             ptr::null_mut(),
         );
         if file != -1isize as *mut c_void {
