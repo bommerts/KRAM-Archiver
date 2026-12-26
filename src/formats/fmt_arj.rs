@@ -1737,9 +1737,7 @@ unsafe fn arj_read_entry(
         return false;
     }
     if (*e).file_type as i32 == 3 {
-        return dir.is_null()
-            || kram_mkdirs_for_file(&raw mut dst as *mut i8)
-                && kram_mkdir(&raw mut dst as *mut i8);
+        return make_entry_folder(dir, dst.as_mut_ptr());
     }
     if (*e).flags as i32 & 1 != 0 {
         fprintf!(
@@ -1759,7 +1757,7 @@ unsafe fn arj_read_entry(
         return false;
     }
     let buffered =
-        cfg!(windows) && !dir.is_null() && u64::from((*e).orig_size) <= BUFFERED_ENTRY_LIMIT;
+        cfg!(windows) && !dir.is_null() && u64::from((*e).orig_size) <= small_entry_limit(dir);
     if (*e).method == 0 {
         if (*e).comp_size != (*e).orig_size {
             return false;
@@ -1791,7 +1789,7 @@ unsafe fn arj_read_entry(
             return false;
         }
         if buffered {
-            return write_verified(dst.as_mut_ptr(), &bytes);
+            return write_verified(dir, dst.as_mut_ptr(), &bytes);
         }
         *preview = KramBuf::from_vec(bytes);
         return true;
@@ -1806,7 +1804,7 @@ unsafe fn arj_read_entry(
             if let Some((data, crc)) = arj_decode_contiguous(&mut bits, (*e).method, size) {
                 if arj_crc_matches(e, crc) {
                     if buffered {
-                        return write_verified(dst.as_mut_ptr(), &data);
+                        return write_verified(dir, dst.as_mut_ptr(), &data);
                     } else if !preview.is_null() {
                         *preview = KramBuf::from_vec(data);
                         true
@@ -1871,6 +1869,16 @@ pub(crate) unsafe fn arj_arc_unpack(
     let t0: f64 = kram_now_sec();
     let mut r: ArjReader = unsafe { core::mem::zeroed() };
     if !arj_open(&raw mut r, archive_path) {
+        return false;
+    }
+    if !scratch_names(
+        output_dir_or_null,
+        &mut (0..r.count).map(|i| {
+            let e = &*r.entries.add(i);
+            (e.name, e.file_type == 3)
+        }),
+    ) {
+        arj_close(&raw mut r);
         return false;
     }
     kram_input_prefetch(&raw mut r.input, r.count);

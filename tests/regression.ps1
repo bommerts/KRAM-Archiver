@@ -194,12 +194,25 @@ try {
     try {
         $env:TMP = $env:TMPDIR = $root
         Invoke-KramTest @('convert', "$root/sample.zip", "$root/converted.krm", '--mode', 'max')
+        # Files up to 1 MiB wait in one scratch file, larger ones in a folder.
+        # The result must be the archive that packing the original files gives.
+        foreach ($extra in 0, 1) {
+            $buf = [byte[]]::new(1MB + $extra)
+            $random.NextBytes($buf)
+            [IO.File]::WriteAllBytes("$mixed/limit-$extra.dat", $buf)
+        }
+        Invoke-KramTest @('pack', $mixed, "$root/direct.krm")
+        foreach ($ext in 'krm','zip','rar','arj') {
+            Invoke-KramTest @('convert', "$root/direct.krm", "$root/there.$ext")
+            Invoke-KramTest @('convert', "$root/there.$ext", "$root/back-$ext.krm")
+            Assert-SameFile "$root/direct.krm" "$root/back-$ext.krm"
+        }
         # An existing output is refused before any work, so nothing is said
         # about the damaged input.
         $refused = Invoke-KramTest @('convert', "$root/short.zip", "$root/converted.krm") 1
         if ($refused -notmatch 'already exists') { throw "Unpacked for an existing output. $refused" }
         $null = Invoke-KramTest @('verify', "$root/converted.krm")
-        if (Get-ChildItem $root -Directory -Filter 'kram_conv_*') { throw 'Conversion left files behind' }
+        if (Get-ChildItem $root -Force -Filter 'kram_conv_*') { throw 'Conversion left files behind' }
     } finally {
         $env:TMP = $savedTmp
         $env:TMPDIR = $savedTmpDir
@@ -246,6 +259,8 @@ try {
     [IO.File]::WriteAllBytes("$root/duplicate.krm", $duplicate)
     $null = Invoke-KramTest @('unpack', "$root/duplicate.krm", "$root/duplicate") 1
     if ([IO.File]::ReadAllText("$root/duplicate/FIRST.txt") -cne 'First') { throw 'Wrong entry won' }
+    $null = Invoke-KramTest @('convert', "$root/duplicate.krm", "$root/duplicate.zip") 1
+    if (Test-Path "$root/duplicate.zip") { throw 'Converted two files with one name' }
 
     # Exercise matching and early rejection of DEFLATE streams. A sync flush
     # changes the stream layout without changing any of its decompressed bytes.
@@ -345,6 +360,9 @@ try {
         $name = [IO.Path]::GetRelativePath($copySet, $item.FullName)
         Assert-SameFile $item.FullName "$root/copies-out/$name"
     }
+    Invoke-KramTest @('convert', "$root/copies.krm", "$root/copies.zip")
+    Invoke-KramTest @('convert', "$root/copies.zip", "$root/copies-back.krm", '--mode', 'fast')
+    Assert-SameFile "$root/copies.krm" "$root/copies-back.krm"
 
     [IO.File]::WriteAllText("$variants/middle.txt", 'x' * (2MB + 1))
     if ($Large) {
@@ -713,6 +731,20 @@ try {
     Assert-SameFile "$many/large.bin" "$root/blocks/large.bin"
     Assert-SameFile "$many/99.txt" "$root/blocks/99.txt"
     Assert-SameFile "$many/tail.txt" "$root/blocks/tail.txt"
+
+    # A ~ in any name makes KRAM restore a large archive one file at a time.
+    # A conversion has to find the same bytes that way.
+    $single = "$root/single"
+    New-Item -ItemType Directory -Path $single | Out-Null
+    foreach ($name in 'first.txt','~open.txt','last.txt') {
+        [IO.File]::WriteAllText("$single/$name", "text of $name")
+    }
+    $file = [IO.File]::Open("$single/large.bin", [IO.FileMode]::CreateNew)
+    try { $file.SetLength(65MB) } finally { $file.Dispose() }
+    Invoke-KramTest @('pack', $single, "$root/single.krm", '--mode', 'fast')
+    Invoke-KramTest @('convert', "$root/single.krm", "$root/single.zip", '--mode', 'fast')
+    Invoke-KramTest @('convert', "$root/single.zip", "$root/single-back.krm", '--mode', 'fast')
+    Assert-SameFile "$root/single.krm" "$root/single-back.krm"
 
     if ($Neural) {
         $text = "$root/README.md"
