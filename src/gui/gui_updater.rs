@@ -597,7 +597,7 @@ unsafe fn winhttp_download_file(
         }
         return false;
     }
-    WinHttpSetTimeouts(hSess, 10000, 15000, 30000, 120000);
+    WinHttpSetTimeouts(hSess, 10000, 15000, 30000, 30000);
     let hConn: *mut c_void = WinHttpConnect(hSess, host.as_mut_ptr(), uc.nPort, 0u32);
     if hConn.is_null() {
         WinHttpCloseHandle(hSess);
@@ -724,7 +724,23 @@ unsafe fn winhttp_download_file(
             break 'cleanup;
         }
 
+        let (mut mark, mut mark_time) = (total, GetTickCount64());
         'cycle1: loop {
+            // A server that sends a few bytes now and then never runs into the timeout.
+            let now: u64 = GetTickCount64();
+            if now - mark_time >= 30000 {
+                if total - mark < 16384 {
+                    if !err_buf.is_null() {
+                        snprintf!(
+                            err_buf,
+                            err_cap,
+                            cstr!("The connection is too slow for the update right now.")
+                        );
+                    }
+                    break 'cleanup;
+                }
+                (mark, mark_time) = (total, now);
+            }
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(hReq, &raw mut avail) == 0 {
                 if !err_buf.is_null() {
