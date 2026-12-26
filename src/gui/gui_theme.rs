@@ -315,6 +315,63 @@ pub(crate) unsafe fn gui_pref_save_auto_update(enabled: bool) {
     }
 }
 
+/// When the next automatic update check may run, as a Windows file time. Zero is now.
+pub(crate) unsafe fn gui_pref_load_next_update_check() -> u64 {
+    let mut hkey: *mut HKEY__ = ptr::null_mut::<HKEY__>();
+    let mut val: u64 = 0;
+    let mut r#type: u32 = 0;
+    let mut sz: u32 = size_of::<u64>() as u32;
+    if RegOpenKeyExW(
+        18446744071562067969usize as *mut HKEY__,
+        PREF_KEY,
+        0u32,
+        ((131072 | 1 | 8 | 16) & !1048576) as u32,
+        &raw mut hkey,
+    ) == 0
+    {
+        let rc: i32 = RegQueryValueExW(
+            hkey,
+            wide!("NextUpdateCheck"),
+            ptr::null_mut::<u32>(),
+            &raw mut r#type,
+            &raw mut val as *mut u8,
+            &raw mut sz,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 || r#type != 11u32 || sz != size_of::<u64>() as u32 {
+            val = 0;
+        }
+    }
+    val
+}
+
+pub(crate) unsafe fn gui_pref_save_next_update_check(time: u64) {
+    let mut hkey: *mut HKEY__ = ptr::null_mut::<HKEY__>();
+    if RegCreateKeyExW(
+        18446744071562067969usize as *mut HKEY__,
+        PREF_KEY,
+        0u32,
+        ptr::null_mut::<u16>(),
+        0u32,
+        ((131072 | 2 | 4) & !1048576) as u32,
+        ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
+        &raw mut hkey,
+        ptr::null_mut::<u32>(),
+    ) == 0
+    {
+        let mut val: u64 = time;
+        RegSetValueExW(
+            hkey,
+            wide!("NextUpdateCheck"),
+            0u32,
+            11u32,
+            &raw mut val as *mut u8,
+            size_of::<u64>() as u32,
+        );
+        RegCloseKey(hkey);
+    }
+}
+
 pub(crate) unsafe fn gui_pref_load_show_extract_complete() -> bool {
     let mut hkey: *mut HKEY__ = ptr::null_mut::<HKEY__>();
     let mut val: u32 = 0;
