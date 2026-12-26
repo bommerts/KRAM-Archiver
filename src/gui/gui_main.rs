@@ -136,6 +136,9 @@ pub(crate) struct MainState {
     pub(crate) popout_pending: bool,
     pub(crate) refreshing_list: bool,
     selection_pending: bool,
+    // Total size of the selected rows, and how many rows it covers (-1 after a change)
+    sel_bytes: u64,
+    sel_counted: i32,
     pub(crate) upd_state: i32,
     pub(crate) upd_version: [u16; 64],
     pub(crate) pending_upd_installer: PendingInstaller,
@@ -1255,6 +1258,7 @@ unsafe fn list_find(st: *mut MainState, search: &ListFind) -> isize {
 // Coalesce the notifications Windows emits when selecting a range. A posted
 // message reads the final selection without retaining any row pointers.
 unsafe fn selection_changed(st: *mut MainState) {
+    (*st).sel_counted = -1;
     if !(*st).refreshing_list && !(*st).selection_pending {
         (*st).selection_pending = PostMessageW((*st).hwnd, WM_SELECTION_PREVIEW, 0, 0) != 0;
         if !(*st).selection_pending {
@@ -1265,9 +1269,30 @@ unsafe fn selection_changed(st: *mut MainState) {
     }
 }
 
+// Asking the list for each selected row is slow when there are many, and the total
+// is shown on every repaint, so add the rows up once per change.
+unsafe fn selected_bytes(st: *mut MainState, count: i32) -> u64 {
+    if (*st).sel_counted != count {
+        (*st).sel_bytes = 0;
+        let mut idx: i32 = -1;
+        while ({
+            idx = SendMessageW((*st).h_list, LVM_GETNEXTITEM, idx as usize, LVNI_SELECTED) as i32;
+            idx
+        }) != -1
+        {
+            if (idx as usize) < (*st).n_rows {
+                (*st).sel_bytes += (*(*st).rows.wrapping_offset(idx as isize)).raw_size;
+            }
+        }
+        (*st).sel_counted = count;
+    }
+    (*st).sel_bytes
+}
+
 unsafe fn refresh_listview_ui(st: *mut MainState) {
     (*st).refreshing_list = true;
     (*st).selection_pending = false;
+    (*st).sel_counted = -1;
     let list = (*st).h_list;
     SendMessageW(list, 11, 0, 0);
     // Dropping the old count first also clears selection and focus after sorting.
@@ -3867,21 +3892,9 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
             y += gui_dpi(24);
             let sel_cnt: i32 =
                 SendMessageW((*st).h_list, (4096 + 50) as u32, 0usize, 0isize) as u32 as i32;
-            let mut sel_bytes: u64 = 0;
-            let mut idx: i32 = -1;
-            while ({
-                idx =
-                    SendMessageW((*st).h_list, LVM_GETNEXTITEM, idx as usize, LVNI_SELECTED) as i32;
-                idx
-            }) != -1
-            {
-                if (idx as usize) < (*st).n_rows {
-                    sel_bytes += (*(*st).rows.wrapping_offset(idx as isize)).raw_size;
-                }
-            }
             let mut wsz: [u16; 32] = [0; 32];
             let mut wsum: [u16; 128] = [0; 128];
-            gui_format_size(sel_bytes, wsz.as_mut_ptr(), 32usize);
+            gui_format_size(selected_bytes(st, sel_cnt), wsz.as_mut_ptr(), 32usize);
             if sel_cnt > 0 {
                 let _ = swprintf!(
                     &raw mut wsum as *mut u16,
