@@ -689,6 +689,26 @@ try {
     foreach ($i in 1..300) {
         if ([IO.File]::ReadAllText("$root/restored/$i.txt") -ne "item $i") { throw "Bad entry $i" }
     }
+    if ($IsWindows) {
+        # The C runtime treats NUL like a console. A listing must arrive there
+        # whole, in a few large writes instead of one for every file.
+        Add-Type -Namespace KramTest -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll")]
+public static extern bool GetProcessIoCounters(IntPtr process, [Out] ulong[] counters);
+'@
+        Invoke-KramTest @('pack', $many, "$root/many.zip", '--mode', 'fast')
+        $list = @{
+            FilePath = $exe; ArgumentList = 'info', "`"$root/many.zip`""
+            NoNewWindow = $true; Wait = $true; PassThru = $true
+        }
+        $null = Start-Process @list -RedirectStandardOutput "$root/listing.txt"
+        $process = Start-Process @list -RedirectStandardOutput NUL
+        $counters = [ulong[]]::new(6) # Reads, writes, others, then the bytes of each.
+        if (![KramTest.Native]::GetProcessIoCounters($process.Handle, $counters)) { throw 'Cannot count writes' }
+        if ($counters[1] -gt 20 -or $counters[4] -ne (Get-Item "$root/listing.txt").Length) {
+            throw "Listing 300 files took $($counters[1]) writes and $($counters[4]) bytes"
+        }
+    }
     $tiny = Invoke-KramTest @('pack', "$many/1.txt", "$root/tiny.krm", '--mode', 'neural')
     if ($tiny -match '\[KRAM (CUDA|Neural)') { throw 'Ineligible input started the GPU' }
     Invoke-KramTest @('unpack', "$root/tiny.krm", "$root/tiny")
