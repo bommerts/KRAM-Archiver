@@ -501,10 +501,10 @@ impl<'a> Search<'a> {
             return self.input[0] & 6 == 0
                 && (!last || recipe.encode(data, len, ptr::null_mut(), Some(self.input)));
         }
-        // A system zlib such as zlib-ng may choose differently when its input
-        // comes in parts. Restoring feeds all of it at once, so do that here.
-        if last && !self.watch {
-            self.fed = 0;
+        // Restoring gives zlib everything at once. In parts, a system zlib such
+        // as zlib-ng can write other bytes, so wait until all of it is known.
+        if !last && !self.watch {
+            return true;
         }
         if self.fed == 0 && !self.open(recipe) {
             return false;
