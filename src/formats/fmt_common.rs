@@ -1548,6 +1548,15 @@ pub(crate) unsafe fn kram_arc_convert(
     mode: i32,
     nopts: *mut KramNeuralOpts,
 ) -> bool {
+    // Say this now instead of after unpacking a large archive for nothing.
+    if output_exists(out_archive) {
+        fprintf!(
+            error_stream(),
+            cstr!("Destination already exists, choose another path: %s\n"),
+            out_archive
+        );
+        return false;
+    }
     let mut tmp_dir: [i8; 4096] = [0; 4096];
     #[cfg(windows)]
     {

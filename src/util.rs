@@ -851,6 +851,20 @@ pub(crate) unsafe fn write_verified(path: *mut i8, bytes: &[u8]) -> bool {
     kram_write_file(path, bytes.as_ptr().cast_mut(), bytes.len())
 }
 
+// Lets a caller refuse before any work. kram_output_open still has the final say.
+#[cfg(windows)]
+pub(crate) unsafe fn output_exists(path: *mut i8) -> bool {
+    let mut wide = [0; KRAM_PATH_CAP as usize];
+    kram_wpath(path, wide.as_mut_ptr(), wide.len())
+        && GetFileAttributesW(wide.as_mut_ptr()) != u32::MAX
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn output_exists(path: *mut i8) -> bool {
+    let mut st: stat = core::mem::zeroed();
+    lstat(path, &raw mut st) == 0
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn kram_output_open(out: *mut KramOutput, path: *mut i8) -> bool {
     memset(out.cast::<c_void>(), 0, size_of::<KramOutput>());

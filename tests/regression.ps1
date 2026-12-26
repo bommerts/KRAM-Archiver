@@ -194,6 +194,11 @@ try {
     try {
         $env:TMP = $env:TMPDIR = $root
         Invoke-KramTest @('convert', "$root/sample.zip", "$root/converted.krm", '--mode', 'max')
+        # An existing output is refused before any work, so nothing is said
+        # about the damaged input.
+        $refused = Invoke-KramTest @('convert', "$root/short.zip", "$root/converted.krm") 1
+        if ($refused -notmatch 'already exists') { throw "Unpacked for an existing output. $refused" }
+        $null = Invoke-KramTest @('verify', "$root/converted.krm")
         if (Get-ChildItem $root -Directory -Filter 'kram_conv_*') { throw 'Conversion left files behind' }
     } finally {
         $env:TMP = $savedTmp
