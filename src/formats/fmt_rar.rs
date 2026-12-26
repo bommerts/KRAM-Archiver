@@ -1360,7 +1360,7 @@ unsafe fn rar_write_bytes(
     len: usize,
     written: *mut u64,
 ) -> bool {
-    if len != 0 && fwrite(data, 1usize, len, fp) != len {
+    if !kram_write_parts(fp, data.cast(), len) {
         return false;
     }
     *written += len as u64;

@@ -334,6 +334,19 @@ pub(crate) unsafe fn kram_looks_packed(data: &[u8], window_log: i32) -> bool {
     saved < enough
 }
 
+// One huge write is slower than several, so send big entries in parts.
+pub(crate) unsafe fn kram_write_parts(fp: *mut _iobuf, data: *mut u8, len: usize) -> bool {
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(4 << 20);
+        if fwrite(data.add(at).cast(), 1, n, fp) != n {
+            return false;
+        }
+        at += n;
+    }
+    true
+}
+
 // ZIP, ARJ and RAR use the same reflected CRC-32 as XZ. Reuse its
 // vectorized implementation, including its native size_t length.
 #[inline]
