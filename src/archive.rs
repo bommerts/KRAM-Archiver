@@ -205,6 +205,23 @@ unsafe fn worker_limit(budget_mib: u32, mib_per_worker: u32, mut cap: i32) -> i3
     }
 }
 
+// Ask the system for all the memory a phase can need. If it cannot provide
+// that, halve the bytes to hold and the workers until it can. Running out
+// halfway would look like a damaged archive.
+unsafe fn fit_memory(mut hold: u64, workers: &mut i32, need: impl Fn(u64, i32) -> u64) -> u64 {
+    while hold >= 1 << 20 {
+        // Without black_box the compiler drops this unused allocation.
+        let room = core::hint::black_box(malloc(need(hold, *workers) as usize));
+        free(room);
+        if !room.is_null() {
+            break;
+        }
+        hold /= 2;
+        *workers = (*workers / 2).max(1);
+    }
+    hold
+}
+
 unsafe extern "C" fn compare_names(a: *mut c_void, b: *mut c_void) -> i32 {
     let x = &*a.cast::<NameIndex>();
     let y = &*b.cast::<NameIndex>();
@@ -5079,7 +5096,7 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
             // Pinned raw entries need only a BLAKE3 pass for verification.
             2 + ((*m).total_raw_bytes >> 22).min(14) as i32
         };
-        let workers = if independent && (!dir.is_null() || (*m).total_raw_bytes >= 262144) {
+        let mut workers = if independent && (!dir.is_null() || (*m).total_raw_bytes >= 262144) {
             worker_limit(work_mib, scratch_mib.max(16), io_limit)
         } else {
             1
@@ -5090,8 +5107,18 @@ unsafe fn unpack_entries(r: *mut Reader, dir: *mut i8, count: *mut usize) -> boo
         // (twice work_mib) for the others, but never more than 512 MiB. A GPU
         // decode is so slow that small neural archives always fit.
         let share: u32 = if neural { work_mib.max(64) } else { work_mib };
-        (*r).shared_cache = largest + (u64::from(share.min(256)) << 21);
-        if total + (*r).size - (*r).payload <= (*r).shared_cache {
+        let mut hold = u64::from(share.min(256)) << 21;
+        let packed = (*r).size - (*r).payload;
+        if !neural {
+            // Buffers grow by doubling, so rebuilding a file can take four
+            // times its data.
+            let buffers = 4 * (*r).largest_transform;
+            hold = fit_memory(hold, &mut workers, |hold, workers| {
+                (total + packed).min(largest + hold) + workers as u64 * buffers
+            });
+        }
+        (*r).shared_cache = largest + hold;
+        if total + packed <= (*r).shared_cache {
             #[cfg(windows)]
             if workers > 1 {
                 if dir.is_null() {
@@ -5895,6 +5922,22 @@ mod tests {
                 assert_eq!(frame.len, if overlap { 0 } else { n });
                 buf_free(&mut frame);
             }
+        }
+    }
+
+    #[test]
+    fn readers_hold_less_when_memory_is_short() {
+        const MIB: u64 = 1 << 20;
+        for (limit, hold, workers) in [
+            (512 * MIB, 512 * MIB, 16),
+            (100 * MIB, 64 * MIB, 2),
+            (0, MIB / 2, 1),
+        ] {
+            // No system can provide the larger amount.
+            let need = |hold, _| if hold > limit { 1 << 60 } else { MIB };
+            let mut n = 16;
+            assert_eq!(unsafe { fit_memory(512 * MIB, &mut n, need) }, hold);
+            assert_eq!(n, workers);
         }
     }
 
