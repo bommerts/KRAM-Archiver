@@ -218,6 +218,25 @@ try {
     $message = Invoke-KramTest @('verify', "$root/missing.zip") 1
     if ($message -notmatch 'cannot read') { throw "Expected a read error. $message" }
 
+    # Files on a share are found and read in a different way. Go through the
+    # share that Windows has for each of its own drives, if this user may.
+    $share = "\\localhost\$($root[0])`$$($root.Substring(2))"
+    if ($IsWindows -and (Test-Path -LiteralPath $share)) {
+        New-Item -ItemType Directory -Path "$root/far", "$root/none", "$root/linked/sub" | Out-Null
+        [IO.File]::WriteAllText("$root/linked/file.txt", 'text')
+        New-Item -ItemType Junction -Path "$root/linked/sub/link" -Target $mixed | Out-Null
+        foreach ($ext in 'krm','zip','rar','arj') {
+            Invoke-KramTest @('pack', "$share/mixed-entries", "$root/far/mixed-balanced.$ext")
+            Assert-SameFile "$root/mixed-balanced.$ext" "$root/far/mixed-balanced.$ext"
+            foreach ($bad in 'none','linked','missing') {
+                $message = Invoke-KramTest @('pack', "$share/$bad", "$root/far/$bad.$ext") 1
+                if ($message -notmatch "Cannot include input.*$bad" -or (Test-Path "$root/far/$bad.$ext")) {
+                    throw "Expected $bad to be refused. $message"
+                }
+            }
+        }
+    }
+
     # This solid frame is big enough to start checking files during decode.
     # An error in its last block must still fail the entire operation.
     $solid = Join-Path $root 'solid'
@@ -1009,6 +1028,11 @@ try {
             $relative = [IO.Path]::GetRelativePath($folder, $item.FullName)
             Assert-SameFile $item.FullName "$root/folder-$mode/$relative"
         }
+    }
+    # On a share the numeric files are rearranged after everything is read.
+    if (Test-Path -LiteralPath "$root/far") {
+        Invoke-KramTest @('pack', "$share/folder", "$root/far/folder.krm", '--mode', 'fast')
+        Assert-SameFile "$root/folder-fast.krm" "$root/far/folder.krm"
     }
 
     # A large bitmap and a ZIP of 16 others unpack to one block of 120 MB. Each

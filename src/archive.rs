@@ -100,6 +100,7 @@ pub(crate) struct FolderRead {
     large_workers: i32,
     pub(crate) files: *mut FolderFile,
     pub(crate) progress: *mut KramProgSpan,
+    remote: bool,
 }
 
 #[repr(C)]
@@ -998,7 +999,7 @@ unsafe fn pack_direct_file(
             i = next;
         }
     }
-    let fp = kram_open_read(item.full_path);
+    let fp = kram_open_input(item.full_path);
     if fp.is_null() {
         return ptr::null_mut();
     }
@@ -1170,7 +1171,7 @@ unsafe fn pack_stream_blocks(
         let mut small = Vec::new();
         let mut fp: *mut _iobuf = ptr::null_mut();
         if (*item).held.is_null() {
-            fp = kram_open_read((*item).full_path);
+            fp = kram_open_input((*item).full_path);
             if fp.is_null() {
                 lost.check(item);
                 return false;
@@ -1313,7 +1314,7 @@ unsafe extern "C" fn read_folder_file(index: usize, ctx: *mut c_void) {
     let complete = if !(*item).held.is_null() {
         read_held(&*item, (*job).data)
     } else {
-        let fp: *mut _iobuf = kram_open_read((*item).full_path);
+        let fp: *mut _iobuf = kram_open_input((*item).full_path);
         if fp.is_null() {
             lost.check(item);
             return;
@@ -1341,8 +1342,21 @@ unsafe extern "C" fn read_folder_file(index: usize, ctx: *mut c_void) {
     } else {
         kram_blake3((*job).data, n, &raw mut (*(*job).entry).blake3 as *mut u8);
     }
+    (*job).ok = true;
+    if !(*read).remote {
+        split_numbers(index, ctx);
+    }
+    kram_prog_span_add((*read).progress, n as u64 + 4096u64);
+}
+
+// This needs a second buffer as large as the file. The many threads that
+// read from a share leave it for later, so that only a few do it at once.
+unsafe extern "C" fn split_numbers(index: usize, ctx: *mut c_void) {
+    let read: *mut FolderRead = ctx.cast::<FolderRead>();
+    let job: *mut FolderFile = (*read).files.add(index);
+    let n: usize = (*(*job).item).size as usize;
     // Byte planes have exactly the input length, including the trailing bytes.
-    if n >= 65536usize && n <= (8u32 * 1024u32 * 1024u32) as usize {
+    if (*job).ok && n >= 65536usize && n <= (8u32 * 1024u32 * 1024u32) as usize {
         let elem: i32 = if _stricmp((*job).ext, cstr!("f32")) == 0 {
             4
         } else {
@@ -1360,8 +1374,6 @@ unsafe extern "C" fn read_folder_file(index: usize, ctx: *mut c_void) {
             (*root).meta = tx.meta.into_boxed_slice();
         }
     }
-    (*job).ok = true;
-    kram_prog_span_add((*read).progress, n as u64 + 4096u64);
 }
 
 // A recipe can reference a range of an earlier file as well as new bytes.
@@ -1721,13 +1733,23 @@ unsafe fn pack_folder_batches(
             progress: &raw mut (*batch).progress,
             large_index,
             large_workers: available.min(8),
+            remote: (*list).remote,
         };
-        kram_parallel_for(
+        kram_parallel_read(
+            (*list).remote,
             count,
             readers,
-            Some(read_folder_file),
+            read_folder_file,
             &raw mut jobs as *mut c_void,
         );
+        if (*list).remote {
+            kram_parallel_for(
+                count,
+                readers,
+                Some(split_numbers),
+                &raw mut jobs as *mut c_void,
+            );
+        }
         if !layout_folder_batch(files.add(first), count, m, batch, raw) {
             return false;
         }
@@ -2370,10 +2392,11 @@ pub(crate) unsafe fn kram_pack_list(
             span: &mut prep,
             jobs: reads.as_ptr(),
         };
-        kram_parallel_for(
+        kram_parallel_read(
+            (*in_list).remote,
             end - first,
             prep_workers,
-            Some(par_read_hash),
+            par_read_hash,
             (&raw mut ctx).cast(),
         );
         drop(reads);
