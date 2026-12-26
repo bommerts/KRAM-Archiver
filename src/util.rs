@@ -1143,9 +1143,10 @@ pub(crate) unsafe fn kram_work_mib(cap_mib: u32) -> u32 {
 
 // An eighth of a small PC's free memory leaves most cores without work.
 // Packing a .krm reads first and compresses after that. Both count the
-// buffers they need, so each can use half.
-pub(crate) unsafe fn kram_half_mib(cap_mib: u32) -> u32 {
-    memory_share_mib(available_memory(), 2, cap_mib)
+// buffers they need, so each can use half of what is left once the data
+// that has to stay in memory is loaded.
+pub(crate) unsafe fn kram_half_mib(held: u64, cap_mib: u32) -> u32 {
+    memory_share_mib(available_memory().saturating_sub(held), 2, cap_mib)
 }
 
 // Thread-Safe Real-Time Progress Reporting
@@ -1966,6 +1967,8 @@ mod bit_tests {
         assert_eq!(memory_share_mib(8 << 30, 2, 1024), 1024);
         assert_eq!(memory_share_mib(8 << 30, 8, 1024), 1024);
         assert_eq!(memory_share_mib(0, 2, 1024), 32);
+        // Files that fill the free memory leave only the smallest budget.
+        assert_eq!(unsafe { kram_half_mib(u64::MAX, 1024) }, 32);
     }
 
     #[test]

@@ -1710,7 +1710,7 @@ unsafe fn stream_pack(
             _ => 17,
         };
         let worker_mib = if batch.level >= 17 { 32 } else { 24 };
-        batch.workers = worker_limit(kram_half_mib(512), worker_mib, 16);
+        batch.workers = worker_limit(kram_half_mib(0, 512), worker_mib, 16);
         batch.capacity = batch.workers as usize;
     }
     let direct = if folder {
@@ -2244,7 +2244,8 @@ pub(crate) unsafe fn kram_pack_list(
         3 * units,
         cstr!("Reading and transforming files..."),
     );
-    let mut work_mib = kram_half_mib(1024);
+    // Every file stays in memory until it is compressed.
+    let mut work_mib = kram_half_mib(bytes, 1024);
     let prep_bytes = u64::from(work_mib / 8) << 20;
     let extra = if mode == MODE_FAST { 2 } else { 8 };
     let prep_workers = worker_limit(work_mib, 16, 8 + (bytes >> 22).min(extra) as i32);
@@ -2442,7 +2443,7 @@ pub(crate) unsafe fn kram_pack_list(
     );
     // LZMA's search tables use several times the dictionary size. Charge
     // for both candidates while they compete on independent buckets.
-    let compression_mib: u32 = kram_half_mib(1024u32);
+    let compression_mib: u32 = kram_half_mib(0, 1024u32);
     work_mib = if compression_mib > 512u32 {
         512u32
     } else {
