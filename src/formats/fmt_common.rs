@@ -1753,6 +1753,7 @@ pub(crate) unsafe fn kram_arc_pack(
     if fmt == ARC_FMT_AUTO {
         fmt = arc_fmt_from_ext(output_path);
     }
+    kram_output_begin(output_path);
     kram_progress_report(0.0f64, cstr!("Scanning files..."));
     match fmt {
         ARC_FMT_KRM => kram_pack(input_path, output_path, mode, nopts, stats, quiet),
@@ -1771,6 +1772,9 @@ pub(crate) unsafe fn kram_arc_unpack(
 ) -> bool {
     if !stats.is_null() {
         memset(stats.cast::<c_void>(), 0, size_of::<KramUnpackStats>());
+    }
+    if !output_dir_or_null.is_null() {
+        kram_output_begin(output_dir_or_null);
     }
     let start = kram_now_sec();
     let fp = kram_open_read(archive_path);
@@ -1914,6 +1918,7 @@ unsafe fn pack_inputs(
     stats: *mut KramPackStats,
     quiet: bool,
 ) -> bool {
+    kram_output_begin(output_path);
     match fmt {
         ARC_FMT_ZIP => zip_arc_pack_list(fl, output_path, mode, stats, quiet),
         ARC_FMT_RAR => rar_arc_pack_list(fl, output_path, mode, stats, quiet),

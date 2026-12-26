@@ -1134,6 +1134,24 @@ public static extern bool GetProcessIoCounters(IntPtr process, [Out] ulong[] cou
             } finally { $blocked.Dispose() }
         }
         if (Test-Path "$root/busy.krm") { throw 'Unreadable files produced an archive' }
+        # Stop each packer once it writes. Windows then removes what it wrote.
+        $killed = New-Item -ItemType Directory -Path "$root/killed"
+        foreach ($ext in 'krm','zip','rar','arj') {
+            $archive = "$killed/many.$ext"
+            $process = Start-Process $exe 'pack', "`"$many`"", "`"$archive`"", '--mode', 'max' -NoNewWindow -PassThru -RedirectStandardOutput NUL
+            while (!$process.HasExited -and !$killed.GetFiles('.kram-*')) { }
+            $process.Kill()
+            $process.WaitForExit()
+            # A virus scanner can hold on to a deleted file for a moment.
+            foreach ($try in 1..50) {
+                $left = $killed.GetFiles('.kram-*')
+                if (!$left) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($left) { throw "A killed run left $left behind" }
+            # Only a run that was too fast to stop may have an archive.
+            if (Test-Path $archive) { Invoke-KramTest @('verify', $archive) }
+        }
     }
     Invoke-KramTest @('pack', $many, "$root/blocks.krm", '--mode', 'fast')
     Invoke-KramTest @('unpack', "$root/blocks.krm", "$root/blocks")

@@ -1833,14 +1833,12 @@ unsafe fn stream_pack(
     let mut spool: KramOutput = unsafe { core::mem::zeroed() };
     let mut dest: KramOutput = unsafe { core::mem::zeroed() };
     let mut source = ptr::null_mut::<_iobuf>();
-    if !kram_output_open(
-        if direct {
-            &raw mut dest
-        } else {
-            &raw mut spool
-        },
-        path,
-    ) {
+    let opened = if direct {
+        kram_output_open(&raw mut dest, path)
+    } else {
+        kram_spool_open(&raw mut spool, path)
+    };
+    if !opened {
         return false;
     }
     let mut man = KramManifest::new(mode, total);
@@ -2106,7 +2104,7 @@ unsafe fn stage_completed(cpu: *mut BktCompCtx, n: usize, path: *mut i8) -> bool
     if total < (4u32 * 1024u32 * 1024u32) as usize {
         return true;
     }
-    if !kram_output_open(&raw mut (*cpu).spool, path) {
+    if !kram_spool_open(&raw mut (*cpu).spool, path) {
         return false;
     }
     let fp: *mut _iobuf = (*cpu).spool.fp;

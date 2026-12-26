@@ -2765,7 +2765,7 @@ unsafe fn rar_copy_entry(
     let plausible = (*e).unp_size / 1024 < (*e).comp_size;
     let size = if plausible { (*e).unp_size } else { 0 };
     let mut file: KramOutput = unsafe { core::mem::zeroed() };
-    if !path.is_null() && !kram_output_open_guarded(&raw mut file, path, size) {
+    if !path.is_null() && !kram_output_open_sized(&raw mut file, path, size) {
         return false;
     }
     'fail: {
@@ -3003,9 +3003,6 @@ pub(crate) unsafe fn rar_arc_unpack(
     stats: *mut KramUnpackStats,
     quiet: bool,
 ) -> bool {
-    // The last archive may have gone to another drive.
-    #[cfg(windows)]
-    NO_GUARD.store(false, core::sync::atomic::Ordering::Relaxed);
     let t0: f64 = kram_now_sec();
     let mut r: RarReader = unsafe { core::mem::zeroed() };
     if !rar_open(&raw mut r, archive_path) {
