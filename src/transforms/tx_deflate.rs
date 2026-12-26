@@ -962,8 +962,7 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
     if data.len() < 32 || !data.starts_with(b"%PDF-") {
         return None;
     }
-    let mut parts = Parts::default();
-    let mut text = Vec::new();
+    let mut spans = Vec::new();
     let mut pos = 0;
     while pos + 16 < data.len() {
         let Some(jump) = find_byte(&data[pos..data.len() - 15], b's') else {
@@ -1019,10 +1018,46 @@ fn pdf_parts(data: &[u8]) -> Option<(Parts, Vec<u8>)> {
         {
             continue;
         }
-        let span = start + 2..end - 4;
-        if let Some((plain, recipe)) = unwrap_stream(&data[span.clone()]) {
-            if !parts.push(data, span, recipe, plain.len(), true) {
-                break;
+        spans.push(start + 2..end - 4);
+    }
+    // A PDF does not say how much a stream expands. The team stops at eight
+    // times its size. The few that need more are read again one by one.
+    let room = |span: &core::ops::Range<usize>| 8 * span.len() + 4096;
+    let team = if spans.len() >= 4 {
+        ZipWorkers::acquire(data.len())
+    } else {
+        None
+    };
+    let mut parts = Parts::default();
+    let mut text = Vec::new();
+    let mut next = spans.as_slice();
+    let mut prepared = Vec::new();
+    'batches: while !next.is_empty() {
+        let width = if team.is_some() {
+            window_len(next, room)
+        } else {
+            1
+        };
+        let (batch, rest) = next.split_at(width);
+        next = rest;
+        if let (Some(workers), 2..) = (&team, width) {
+            prepared.resize_with(width, || Trial::Retry);
+            parallel_items(&mut prepared, workers.0, |i, result| {
+                *result = try_stream(&data[batch[i].clone()], room(&batch[i]));
+            });
+        }
+        let mut trials = prepared.drain(..);
+        for span in batch {
+            let found = match trials.next() {
+                Some(Trial::Accepted(plain, recipe)) => Some((plain, recipe)),
+                Some(Trial::Declined) => None,
+                _ => unwrap_stream(&data[span.clone()]),
+            };
+            let Some((plain, recipe)) = found else {
+                continue;
+            };
+            if !parts.push(data, span.clone(), recipe, plain.len(), true) {
+                break 'batches;
             }
             if text.is_empty() {
                 text = plain;
@@ -1047,102 +1082,69 @@ pub(crate) unsafe fn tx_pdf_forward(data: *const u8, len: usize, out: *mut KramT
     true
 }
 
-fn restore<'a>(
-    mut header: Decoder<'_>,
-    count: u64,
-    skeleton: &[u8],
-    recipes: &[u8],
-    mut part: impl FnMut(&mut Decoder<'_>) -> Option<&'a [u8]>,
-    out: &mut Vec<u8>,
-) -> Option<()> {
-    let mut literals = Decoder::new(skeleton);
-    let mut codes = Decoder::new(recipes);
-    for _ in 0..count {
-        let gap = literals.read(usize::try_from(header.varint()?).ok()?)?;
-        let data = part(&mut header)?;
-        let correction = codes.read(usize::try_from(header.varint()?).ok()?)?;
-        out.extend_from_slice(gap);
-        recreate_stream(data, correction, out)?;
-    }
-    out.extend_from_slice(literals.read(usize::try_from(header.varint()?).ok()?)?);
-    (literals.remaining() == 0 && codes.remaining() == 0).then_some(())
-}
-
 struct Member<'a> {
     data: &'a [u8],
     gap: &'a [u8],
     recipe: &'a [u8],
 }
 
-// Only use parallel reconstruction after checking the entire layout and
-// every recipe. Otherwise the sequential reader handles it as usual.
-unsafe fn restore_zip_parallel(
-    header: &[u8],
+// Rebuild the streams of a ZIP or PDF file in their order. With a team, the
+// workers share out one window at a time.
+fn restore<'a>(
+    mut header: Decoder<'_>,
+    count: u64,
     skeleton: &[u8],
     recipes: &[u8],
-    files: &[KramBuf],
-    result: &mut Vec<u8>,
-) -> Option<bool> {
-    if !(4..=65535).contains(&files.len()) || recipes.len() != 3 * files.len() {
-        return None;
-    }
-    let bytes = files.iter().try_fold(0usize, |n, f| n.checked_add(f.len))?;
-    let workers = ZipWorkers::acquire(bytes)?;
-    let mut meta = Decoder::new(header);
-    if meta.varint()? != files.len() as u64 {
-        return None;
-    }
+    bytes: usize,
+    mut part: impl FnMut(&mut Decoder<'_>) -> Option<&'a [u8]>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let mut literals = Decoder::new(skeleton);
-    let mut members = Vec::with_capacity(files.len());
-    for (file, recipe) in files.iter().zip(recipes.as_chunks::<3>().0) {
-        let gap = literals.read(usize::try_from(meta.varint()?).ok()?)?;
-        if meta.varint()? != 3
-            || recipe[0] != 1
-            || recipe[1] > 9
-            || recipe[2] & 15 > 4
-            || !(8..=9).contains(&(recipe[2] >> 4))
-        {
-            return None;
+    let mut codes = Decoder::new(recipes);
+    let team = if count >= 4 {
+        ZipWorkers::acquire(bytes)
+    } else {
+        None
+    };
+    let (mut batch, mut left) = (Vec::new(), 0);
+    for _ in 0..count {
+        let gap = literals.read(usize::try_from(header.varint()?).ok()?)?;
+        let data = part(&mut header)?;
+        let recipe = codes.read(usize::try_from(header.varint()?).ok()?)?;
+        let size = data.len().max(4096);
+        if team.is_none() || size > left {
+            restore_batch(&mut batch, &team, out)?;
+            left = ZIP_WINDOW;
         }
-        // Child storage stays pinned through the join, and the worker
-        // receives just a shared slice, never the owning buffer.
-        let data = unsafe { file.bytes() };
-        members.push(Member { data, gap, recipe });
+        left = left.saturating_sub(size);
+        batch.push(Member { data, gap, recipe });
     }
-    let tail = literals.read(usize::try_from(meta.varint()?).ok()?)?;
-    if literals.remaining() != 0 || meta.remaining() != 0 {
-        return None;
-    }
+    restore_batch(&mut batch, &team, out)?;
+    out.extend_from_slice(literals.read(usize::try_from(header.varint()?).ok()?)?);
+    (literals.remaining() == 0 && codes.remaining() == 0).then_some(())
+}
 
-    let mut parts = members.as_slice();
+fn restore_batch(
+    batch: &mut Vec<Member<'_>>,
+    team: &Option<ZipWorkers>,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     let mut rebuilt = Vec::new();
-    while !parts.is_empty() {
-        let width = window_len(parts, |m| m.data.len());
-        let (batch, rest) = parts.split_at(width);
-        parts = rest;
-        if let [one] = batch {
-            result.extend_from_slice(one.gap);
-            if recreate_stream(one.data, one.recipe, result).is_none() {
-                return Some(false);
-            }
-            continue;
-        }
-        rebuilt.resize_with(width, || (Vec::new(), false));
+    if let (Some(workers), 2..) = (team, batch.len()) {
+        rebuilt.resize_with(batch.len(), || (Vec::new(), false));
         parallel_items(&mut rebuilt, workers.0, |i, (buf, ok)| {
-            let entry = &batch[i];
-            *ok = recreate_stream(entry.data, entry.recipe, buf).is_some();
+            *ok = recreate_stream(batch[i].data, batch[i].recipe, buf).is_some();
         });
-        for (item, (buf, ok)) in batch.iter().zip(rebuilt.drain(..)) {
-            result.extend_from_slice(item.gap);
-            if ok {
-                result.extend_from_slice(&buf);
-            } else if recreate_stream(item.data, item.recipe, result).is_none() {
-                return Some(false);
-            }
+    }
+    let mut rebuilt = rebuilt.into_iter();
+    for item in batch.drain(..) {
+        out.extend_from_slice(item.gap);
+        match rebuilt.next() {
+            Some((buf, true)) => out.extend_from_slice(&buf),
+            _ => recreate_stream(item.data, item.recipe, out)?,
         }
     }
-    result.extend_from_slice(tail);
-    Some(true)
+    Some(())
 }
 
 pub(crate) unsafe fn tx_zip_inverse(
@@ -1157,37 +1159,21 @@ pub(crate) unsafe fn tx_zip_inverse(
     if ns != 2 || len == 0 {
         return false;
     }
-    let meta = core::slice::from_raw_parts(meta, len);
-    let mut header = Decoder::new(meta);
+    let mut header = Decoder::new(core::slice::from_raw_parts(meta, len));
     if header.varint() != Some(nc as u64) {
         return false;
     }
     let mut result = (*out).take_vec();
     let skeleton = (*streams).bytes();
     let recipes = (*streams.add(1)).bytes();
-    if nc >= 4 {
-        if let Some(ok) = restore_zip_parallel(
-            meta,
-            skeleton,
-            recipes,
-            core::slice::from_raw_parts(children, nc),
-            &mut result,
-        ) {
-            *out = KramBuf::from_vec(result);
-            return ok;
-        }
-    }
-    let mut i = 0;
+    let mut files = core::slice::from_raw_parts(children, nc).iter();
     let ok = restore(
         header,
         nc as u64,
         skeleton,
         recipes,
-        |_| {
-            let plain = (*children.add(i)).bytes();
-            i += 1;
-            Some(plain)
-        },
+        files.clone().map(|file| file.len).sum(),
+        |_| files.next().map(|file| file.bytes()),
         &mut result,
     );
     *out = KramBuf::from_vec(result);
@@ -1246,6 +1232,7 @@ pub(crate) unsafe fn tx_pdf_inverse(
         count,
         (*streams).bytes(),
         (*streams.add(2)).bytes(),
+        text.remaining(),
         |fields| text.read(usize::try_from(fields.varint()?).ok()?),
         &mut result,
     );
@@ -1491,6 +1478,64 @@ mod tests {
         // The rule is needed: one step that ends in between does change it.
         let expected = packed(&plain, &RECIPES[0]);
         assert!(unsafe { in_steps(&RECIPES[0], &plain, 65280) } != expected);
+    }
+
+    #[test]
+    fn a_team_changes_nothing_about_a_large_pdf() {
+        let mut noise = Noise(7);
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for i in 0..48 {
+            let plain = match i % 4 {
+                0 => noise.words(90000),
+                // Expands far more than the team allows for.
+                1 => noise.rows(300000),
+                2 => noise.bytes(90000),
+                _ => noise.words(30),
+            };
+            let mut stream = packed(&plain, &RECIPES[i % 16]);
+            if i % 11 == 10 {
+                let middle = stream.len() / 2;
+                stream[middle] ^= 16;
+            }
+            pdf.extend_from_slice(b"1 0 obj\nstream\r\n\x78\x9c");
+            pdf.extend_from_slice(&stream);
+            pdf.extend_from_slice(b"sum.\nendstream\nendobj\n");
+        }
+        let restore = |meta: &[u8], streams: &[Vec<u8>]| unsafe {
+            let inputs: Vec<_> = streams
+                .iter()
+                .map(|s| KramBuf::from_vec(s.clone()))
+                .collect();
+            let mut out = KramBuf::EMPTY;
+            let ok = tx_pdf_inverse(
+                meta.as_ptr(),
+                meta.len(),
+                inputs.as_ptr(),
+                inputs.len(),
+                &mut out,
+            );
+            inputs
+                .into_iter()
+                .for_each(|mut input| buf_free(&mut input));
+            (ok, out.take_vec())
+        };
+        let round_trip = || {
+            let mut out = KramTxOut::default();
+            assert!(unsafe { tx_pdf_forward(pdf.as_ptr(), pdf.len(), &mut out) });
+            let mut streams: Vec<_> = out.streams.into_iter().map(|s| s.data).collect();
+            assert!(restore(&out.meta, &streams) == (true, pdf.clone()));
+            // A recipe that zlib refuses.
+            let level = streams[2][31 * 3 + 1];
+            streams[2][31 * 3 + 1] = 12;
+            assert!(!restore(&out.meta, &streams).0);
+            streams[2][31 * 3 + 1] = level;
+            (out.meta, streams)
+        };
+        // There is only one team. While it is taken, one thread does the work.
+        let slot = ZipWorkers::acquire(1 << 20);
+        let alone = round_trip();
+        drop(slot);
+        assert!(round_trip() == alone);
     }
 
     #[test]

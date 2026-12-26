@@ -321,6 +321,27 @@ try {
         Assert-SameFile "$root/$name.zip" "$root/$name-out/$name.zip"
     }
 
+    # The streams of a large PDF go through the same team. One of them has
+    # damage and must stay as it is.
+    $pdf = [IO.MemoryStream]::new()
+    $pdf.Write([Text.Encoding]::ASCII.GetBytes("%PDF-1.4`n"))
+    $stream = [byte[]]$entry[$start..($start + $compressed - 1)]
+    foreach ($i in 0..([int](2MB / $compressed))) {
+        $pdf.Write([Text.Encoding]::ASCII.GetBytes("$i 0 obj`nstream`n"))
+        $pdf.Write([byte[]](0x78, 0x9c))
+        if ($i -eq 5) { $stream[99] = $stream[99] -bxor 1 }
+        $pdf.Write($stream)
+        if ($i -eq 5) { $stream[99] = $stream[99] -bxor 1 }
+        $pdf.Write([Text.Encoding]::ASCII.GetBytes("sum.`nendstream`nendobj`n"))
+    }
+    [IO.File]::WriteAllBytes("$root/manual.pdf", $pdf.ToArray())
+    Invoke-KramTest @('pack', "$root/manual.pdf", "$root/manual.krm", '--mode', 'fast')
+    if ((Invoke-KramTest @('info', "$root/manual.krm")) -notmatch 'PreflateCorr') {
+        throw 'Skipped the streams of a PDF'
+    }
+    Invoke-KramTest @('unpack', "$root/manual.krm", "$root/manual-out")
+    Assert-SameFile "$root/manual.pdf" "$root/manual-out/manual.pdf"
+
     # Identical transforms may be shared, including between a duplicate
     # and a later delta base. Every path must still get its own checked output.
     $copySet = "$root/copies"
