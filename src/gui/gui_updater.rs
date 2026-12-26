@@ -43,9 +43,10 @@ unsafe fn get_optional_github_token(out: *mut u16, cap: usize) -> bool {
     false
 }
 
-// The update worker passes the signed record to the UI by value. Never trust
-// a digest or installer path read back from a temporary sidecar file.
-#[derive(Clone, Copy)]
+// The signed record goes to the window by value and also stays beside the download
+// for the next start. A copy read back proves nothing by itself: `digest` checks its
+// signature, version and size each time, and the installer must match before every use.
+#[derive(Clone, Copy, PartialEq)]
 struct ReleaseProof {
     record: [u8; update_manifest::MAX_MANIFEST],
     len: usize,
@@ -61,7 +62,7 @@ impl ReleaseProof {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct PendingInstaller {
     pub(crate) path: [u16; 520],
     proof: ReleaseProof,
@@ -82,14 +83,17 @@ impl PendingInstaller {
         self.path[0] == 0
     }
 
+    /// This window no longer offers the file. The next start can still use it, unless
+    /// automatic updates are off. Another window may have switched them off.
     pub(crate) unsafe fn discard(&self) {
-        if !self.is_empty() {
-            DeleteFileW(self.path.as_ptr().cast_mut());
+        if !self.is_empty() && !gui_pref_load_auto_update() {
+            gui_updater_forget();
         }
     }
 }
 
 pub(crate) struct GuiUpdateInfo {
+    automatic: bool,
     pub(crate) update_available: bool,
     pub(crate) has_installer_asset: bool,
     pub(crate) latest_version: [i8; 64],
@@ -560,13 +564,70 @@ unsafe fn winhttp_get_to_buf(
     ok
 }
 
+/// Opens the partial download for this window alone. Its name is known in advance, so
+/// a link in its place could send the data elsewhere. Such a link is removed instead.
+unsafe fn open_partial(path: *mut u16, len: &mut u64) -> *mut c_void {
+    let file = CreateFileW(
+        path,
+        0x40000000,
+        0,
+        ptr::null_mut(),
+        4,
+        0x00200080,
+        ptr::null_mut(),
+    );
+    if file == INVALID_FILE {
+        return INVALID_FILE;
+    }
+    let mut meta: _BY_HANDLE_FILE_INFORMATION = core::mem::zeroed();
+    if GetFileInformationByHandle(file, &mut meta) == 0
+        || meta.dwFileAttributes & (0x400 | 0x10) != 0 // reparse point or directory
+        || meta.nNumberOfLinks != 1
+    {
+        CloseHandle(file);
+        DeleteFileW(path);
+        return INVALID_FILE;
+    }
+    *len = (u64::from(meta.nFileSizeHigh) << 32) | u64::from(meta.nFileSizeLow);
+    file
+}
+
+/// Where the body of the server's answer goes in a file that already has `have` bytes.
+/// None is an answer that must not touch the file, such as a Wi-Fi sign-in page.
+unsafe fn body_offset(
+    status: u32,
+    length: Option<u32>,
+    range: &[u16; 96],
+    have: u64,
+    size: u64,
+) -> Option<u64> {
+    let mut rest = [0u16; 96];
+    let _ = swprintf!(
+        rest.as_mut_ptr(),
+        rest.len(),
+        wide!("bytes %llu-%llu/%llu"),
+        have,
+        size - 1,
+        size
+    );
+    match (status, length) {
+        (206, _) if have != 0 && *range == rest => Some(have),
+        (200, Some(length)) if u64::from(length) == size => Some(0),
+        // Some proxies leave the length out. Do not risk an earlier part for that.
+        (200, None) if have == 0 => Some(0),
+        _ => None,
+    }
+}
+
+/// Downloads the installer, or the rest of it when an earlier start got a part.
 unsafe fn winhttp_download_file(
     url: *mut u16,
     dst_path: *mut u16,
-    expected_size: u64,
+    info: &GuiUpdateInfo,
     err_buf: *mut i8,
     err_cap: usize,
 ) -> bool {
+    let expected_size = info.proof.size;
     let mut uc: _WINHTTP_URL_COMPONENTS = unsafe { core::mem::zeroed() };
     memset(
         &raw mut uc as *mut c_void,
@@ -646,10 +707,38 @@ unsafe fn winhttp_download_file(
         return false;
     }
     let mut ok: bool = false;
-    let mut hf: *mut c_void = -1isize as *mut c_void;
     let mut chunk: *mut u8 = ptr::null_mut::<u8>();
     let mut total: u64 = 0;
+    let mut keep_part: bool = true;
+    let hf: *mut c_void = open_partial(dst_path, &mut total);
     'cleanup: {
+        if hf == INVALID_FILE {
+            if !err_buf.is_null() {
+                snprintf!(
+                    err_buf,
+                    err_cap,
+                    cstr!("Failed to create temporary update file.")
+                );
+            }
+            break 'cleanup;
+        }
+        if total == expected_size {
+            ok = true; // complete, but KRAM was closed before it was verified
+            break 'cleanup;
+        }
+        if total > expected_size {
+            total = 0;
+        }
+        if total != 0 {
+            let mut range = [0u16; 64];
+            let _ = swprintf!(
+                range.as_mut_ptr(),
+                range.len(),
+                wide!("Range: bytes=%llu-\r\n"),
+                total
+            );
+            WinHttpAddRequestHeaders(hReq, range.as_mut_ptr(), u32::MAX, 536870912u32);
+        }
         if WinHttpSendRequest(
             hReq,
             ptr::null_mut::<u16>(),
@@ -682,7 +771,30 @@ unsafe fn winhttp_download_file(
             &raw mut st_sz,
             ptr::null_mut::<u32>(),
         );
-        if status != 200 {
+        let mut length: u32 = 0;
+        st_sz = size_of::<u32>() as u32;
+        let has_length: bool = WinHttpQueryHeaders(
+            hReq,
+            (5 | 536870912) as u32,
+            ptr::null_mut::<u16>(),
+            &raw mut length as *mut c_void,
+            &raw mut st_sz,
+            ptr::null_mut::<u32>(),
+        ) != 0;
+        let mut range = [0u16; 96];
+        st_sz = size_of::<[u16; 95]>() as u32;
+        WinHttpQueryHeaders(
+            hReq,
+            53u32,
+            ptr::null_mut::<u16>(),
+            range.as_mut_ptr().cast::<c_void>(),
+            &raw mut st_sz,
+            ptr::null_mut::<u32>(),
+        );
+        let length = has_length.then_some(length);
+        let Some(offset) = body_offset(status, length, &range, total, expected_size) else {
+            // The server cannot go on from this part, so start over next time.
+            keep_part = status != 206 && status != 416;
             if !err_buf.is_null() {
                 snprintf!(
                     err_buf,
@@ -692,22 +804,14 @@ unsafe fn winhttp_download_file(
                 );
             }
             break 'cleanup;
-        }
-        hf = CreateFileW(
-            dst_path,
-            1073741824u32,
-            0u32,
-            ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
-            1u32,
-            128u32,
-            ptr::null_mut::<c_void>(),
-        );
-        if hf == -1isize as *mut c_void {
+        };
+        total = offset;
+        if SetFilePointerEx(hf, total as i64, ptr::null_mut(), 0) == 0 || SetEndOfFile(hf) == 0 {
             if !err_buf.is_null() {
                 snprintf!(
                     err_buf,
                     err_cap,
-                    cstr!("Failed to create temporary update file.")
+                    cstr!("Disk write error saving update installer.")
                 );
             }
             break 'cleanup;
@@ -726,6 +830,9 @@ unsafe fn winhttp_download_file(
 
         let (mut mark, mut mark_time) = (total, GetTickCount64());
         'cycle1: loop {
+            if info.automatic && !startup_update_allowed() {
+                break 'cleanup; // switched off, or a manual check wants to go on with this file
+            }
             // A server that sends a few bytes now and then never runs into the timeout.
             let now: u64 = GetTickCount64();
             if now - mark_time >= 30000 {
@@ -780,6 +887,7 @@ unsafe fn winhttp_download_file(
                         cstr!("Update file exceeds safety size limit.")
                     );
                 }
+                keep_part = false;
                 break 'cleanup;
             }
             let mut written: u32 = 0;
@@ -799,6 +907,7 @@ unsafe fn winhttp_download_file(
                         cstr!("Disk write error saving update installer.")
                     );
                 }
+                keep_part = false; // the disk may be full
                 break 'cleanup;
             }
             total += got as u64;
@@ -808,7 +917,7 @@ unsafe fn winhttp_download_file(
                 snprintf!(
                     err_buf,
                     err_cap,
-                    cstr!("The installer length differs from its signed manifest.")
+                    cstr!("Connection interrupted during update download.")
                 );
             }
             break 'cleanup;
@@ -816,11 +925,11 @@ unsafe fn winhttp_download_file(
         ok = true;
     }
     free(chunk.cast::<c_void>());
-    if hf != -1isize as *mut c_void {
+    if hf != INVALID_FILE {
         if CloseHandle(hf) == 0 {
             ok = false;
         }
-        if !ok {
+        if !ok && (!keep_part || total == 0) {
             DeleteFileW(dst_path);
         }
     }
@@ -830,72 +939,216 @@ unsafe fn winhttp_download_file(
     ok
 }
 
-fn is_download_name(name: &[u16]) -> bool {
+const INVALID_FILE: *mut c_void = -1isize as *mut c_void;
+const DAY: u64 = 86_400 * 10_000_000; // in steps of Windows file times
+
+fn ticks(time: _FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+unsafe fn now_ticks() -> u64 {
+    let mut now = core::mem::zeroed();
+    GetSystemTimeAsFileTime(&mut now);
+    ticks(now)
+}
+
+/// The update kept in the temporary folder between starts: one signed record, and one
+/// installer or the first part of it. The names are fixed, so there is never a second.
+struct SavedUpdate {
+    dir: [u16; 260],
+}
+
+/// Held by the one window that works on the saved update. Windows closes the file, and
+/// removes it, even when KRAM ends in the middle.
+struct UpdateTurn(*mut c_void);
+
+impl Drop for UpdateTurn {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl SavedUpdate {
+    unsafe fn open() -> Option<Self> {
+        let mut dir = [0u16; 260];
+        let n = GetTempPathW(dir.len() as u32, dir.as_mut_ptr()) as usize;
+        (n != 0 && n < dir.len()).then_some(Self { dir })
+    }
+
+    unsafe fn path(&self, suffix: *mut u16) -> [u16; 520] {
+        let mut path = [0u16; 520];
+        let _ = swprintf!(
+            path.as_mut_ptr(),
+            path.len(),
+            wide!("%sKRAM-Update-x64%s"),
+            self.dir.as_ptr().cast_mut(),
+            suffix
+        );
+        path
+    }
+
+    unsafe fn take_turn(&self, wait_ms: u64) -> Option<UpdateTurn> {
+        let mut path = self.path(wide!(".lock"));
+        let start = GetTickCount64();
+        loop {
+            // Nothing is shared, so a second window cannot open it.
+            let file = CreateFileW(
+                path.as_mut_ptr(),
+                0x40000000,
+                0,
+                ptr::null_mut(),
+                4,
+                0x04200000, // delete on close, do not follow links
+                ptr::null_mut(),
+            );
+            if file != INVALID_FILE {
+                return Some(UpdateTurn(file));
+            }
+            if GetTickCount64() - start >= wait_ms {
+                return None;
+            }
+            Sleep(100);
+        }
+    }
+
+    /// The record an earlier start saved, if this KRAM would accept it from GitHub too.
+    unsafe fn record(&self) -> Option<ReleaseProof> {
+        let file = CreateFileW(
+            self.path(wide!(".txt")).as_mut_ptr(),
+            0x80000000,
+            1,
+            ptr::null_mut(),
+            3,
+            0x00200000,
+            ptr::null_mut(),
+        );
+        if file == INVALID_FILE {
+            return None;
+        }
+        let mut proof = PendingInstaller::EMPTY.proof;
+        let mut len = 0u32;
+        let ok = ReadFile(
+            file,
+            proof.record.as_mut_ptr().cast(),
+            proof.record.len() as u32,
+            &mut len,
+            ptr::null_mut(),
+        );
+        CloseHandle(file);
+        if ok == 0 {
+            return None;
+        }
+        proof.len = len as usize;
+        let (version, size) = update_manifest::claims(&proof.record[..proof.len])?;
+        if version.len() >= proof.version.len() {
+            return None;
+        }
+        for (to, &from) in proof.version.iter_mut().zip(version) {
+            *to = from as i8;
+        }
+        proof.size = size;
+        proof.digest().is_some().then_some(proof)
+    }
+
+    /// Saves the record of the release to download. Files of any other release go. It is
+    /// written anew each time, so that it never gets older than the files it belongs to.
+    unsafe fn save_record(&self, proof: &ReleaseProof) {
+        if self.record() != Some(*proof) {
+            self.remove();
+        }
+        let mut path = self.path(wide!(".txt"));
+        DeleteFileW(path.as_mut_ptr());
+        let file = CreateFileW(
+            path.as_mut_ptr(),
+            0x40000000,
+            0,
+            ptr::null_mut(),
+            1,
+            128,
+            ptr::null_mut(),
+        );
+        if file != INVALID_FILE {
+            let mut written = 0u32;
+            WriteFile(
+                file,
+                proof.record.as_ptr().cast_mut().cast(),
+                proof.len as u32,
+                &mut written,
+                ptr::null_mut(),
+            );
+            CloseHandle(file);
+        }
+    }
+
+    unsafe fn remove(&self) {
+        for suffix in [wide!(".txt"), wide!(".exe"), wide!(".exe.part")] {
+            DeleteFileW(self.path(suffix).as_mut_ptr());
+        }
+    }
+}
+
+/// Deletes the saved update. A download that is still running keeps its own file open
+/// and cleans up when it ends.
+pub(crate) unsafe fn gui_updater_forget() {
+    if let Some(saved) = SavedUpdate::open() {
+        saved.remove();
+    }
+}
+
+/// True when an earlier start already finished the download of this release.
+pub(crate) unsafe fn gui_updater_has_installer(info: &GuiUpdateInfo) -> bool {
+    SavedUpdate::open().is_some_and(|saved| {
+        saved.record() == Some(info.proof)
+            && GetFileAttributesW(saved.path(wide!(".exe")).as_mut_ptr()) != u32::MAX
+    })
+}
+
+/// How many days an update file may stay. None is a file that is not ours.
+fn days_to_keep(name: &[u16]) -> Option<u64> {
     let mut ascii = [0u8; 56];
     if name.len() > ascii.len() {
-        return false;
+        return None;
     }
     for (out, &ch) in ascii.iter_mut().zip(name) {
-        let Ok(ch) = u8::try_from(ch) else {
-            return false;
-        };
-        *out = ch;
+        *out = u8::try_from(ch).ok()?;
     }
-    let Some(rest) = ascii[..name.len()].strip_prefix(b"KRAM-Update-x64-") else {
-        return false;
-    };
-    let Some(ids) = rest
+    let rest = ascii[..name.len()].strip_prefix(b"KRAM-Update-x64")?;
+    if matches!(rest, b".txt" | b".exe" | b".exe.part") {
+        return Some(14);
+    }
+    // KRAM 1.3.3 and older gave every download a new name.
+    let rest = rest.strip_prefix(b"-")?;
+    let ids = rest
         .strip_suffix(b".exe.part")
-        .or_else(|| rest.strip_suffix(b".exe"))
-    else {
-        return false;
-    };
+        .or_else(|| rest.strip_suffix(b".exe"))?;
     let mut parts = ids.split(|&b| b == b'-');
-    [10, 20].into_iter().all(|limit| {
+    let ours = [10, 20].into_iter().all(|limit| {
         parts
             .next()
             .is_some_and(|p| !p.is_empty() && p.len() <= limit && p.iter().all(u8::is_ascii_digit))
-    }) && parts.next().is_none()
+    }) && parts.next().is_none();
+    ours.then_some(1)
 }
 
-// Dismissal removes the pending download immediately. Reclaim leftovers from
-// crashes and completed installs on the next update check after one day.
-unsafe fn prune_downloads() {
-    unsafe extern "system" {
-        fn GetSystemTimeAsFileTime(time: *mut _FILETIME);
-    }
-    fn ticks(time: _FILETIME) -> u64 {
-        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
-    }
-    let mut dir = [0u16; 260];
-    let n = GetTempPathW(dir.len() as u32, dir.as_mut_ptr()) as usize;
-    if n == 0 || n >= dir.len() {
-        return;
-    }
-    let mut path = [0u16; 520];
-    let _ = swprintf!(
-        path.as_mut_ptr(),
-        path.len(),
-        wide!("%sKRAM-Update-x64-*.exe*"),
-        dir.as_mut_ptr()
-    );
+// Reclaim a saved update nobody installs, and leftovers from crashes.
+unsafe fn prune_downloads(saved: &SavedUpdate) {
+    let n = wcslen(saved.dir.as_ptr().cast_mut());
+    let mut path = saved.path(wide!("*"));
     let mut entry: _WIN32_FIND_DATAW = core::mem::zeroed();
     let search = FindFirstFileW(path.as_mut_ptr(), &mut entry);
-    if search == -1isize as *mut c_void {
+    if search == INVALID_FILE {
         return;
     }
-    let mut now = core::mem::zeroed();
-    GetSystemTimeAsFileTime(&mut now);
-    let cutoff = ticks(now).saturating_sub(86_400 * 10_000_000);
+    let now = now_ticks();
     loop {
         let name = entry
             .cFileName
             .split(|&ch| ch == 0)
             .next()
             .unwrap_or_default();
+        let age = now.abs_diff(ticks(entry.ftLastWriteTime));
         if entry.dwFileAttributes & 0x410 == 0
-            && ticks(entry.ftLastWriteTime) < cutoff
-            && is_download_name(name)
+            && days_to_keep(name).is_some_and(|days| age > days * DAY)
         {
             path[n..n + name.len()].copy_from_slice(name);
             path[n + name.len()] = 0;
@@ -908,12 +1161,46 @@ unsafe fn prune_downloads() {
     FindClose(search);
 }
 
+/// What a new window should offer. Does nothing while another window is busy with the
+/// same update.
+pub(crate) unsafe fn gui_updater_startup(info: &mut GuiUpdateInfo) -> bool {
+    let Some(saved) = SavedUpdate::open() else {
+        return false;
+    };
+    let Some(_turn) = saved.take_turn(0) else {
+        return false;
+    };
+    prune_downloads(&saved);
+    let record = saved.record();
+    if record.is_none() {
+        saved.remove(); // installed by now, or damaged
+    }
+    // With automatic updates off, a start only clears away what is left.
+    if !startup_update_allowed() {
+        return false;
+    }
+    if gui_updater_check(info) {
+        info.automatic = true;
+        return true;
+    }
+    // Offline. Go on with the update from an earlier start.
+    let Some(proof) = record else {
+        return false;
+    };
+    *info = core::mem::zeroed();
+    info.automatic = true;
+    info.update_available = true;
+    info.has_installer_asset = true;
+    info.latest_version = proof.version;
+    info.proof = proof;
+    true
+}
+
 pub(crate) unsafe fn gui_updater_check(out: *mut GuiUpdateInfo) -> bool {
     if out.is_null() {
         return false;
     }
     memset(out.cast::<c_void>(), 0, size_of::<GuiUpdateInfo>());
-    prune_downloads();
     let mut wrepo: [u16; 128] = [0; 128];
     let mut url: [u16; 512] = [0; 512];
     gui_a2w(cstr!("bommerts/KRAM-Archiver"), wrepo.as_mut_ptr(), 128);
@@ -991,6 +1278,8 @@ pub(crate) unsafe fn gui_updater_check(out: *mut GuiUpdateInfo) -> bool {
     let info = &mut *out;
     if !info.update_available || !info.has_installer_asset || info.manifest.id == 0 {
         // A release without a signed record can only open the official release page.
+        // GitHub no longer offers the saved update, so KRAM must not either.
+        gui_updater_forget();
         return true;
     }
     if !fetch_manifest(info) {
@@ -1068,12 +1357,13 @@ unsafe fn read_release(json: *mut i8, info: &mut GuiUpdateInfo) -> bool {
 
 unsafe fn asset_url(info: &GuiUpdateInfo, manifest: bool, url: &mut [u16; 2048]) {
     let mut tok = [0u16; 256];
-    if get_optional_github_token(tok.as_mut_ptr(), tok.len()) {
-        let asset = if manifest {
-            info.manifest
-        } else {
-            info.installer
-        };
+    let asset = if manifest {
+        info.manifest
+    } else {
+        info.installer
+    };
+    // A saved record has no asset number. The public address works without one.
+    if asset.id != 0 && get_optional_github_token(tok.as_mut_ptr(), tok.len()) {
         let mut api = [0u16; 256];
         let mut headers = [0u16; 512];
         let _ = swprintf!(
@@ -1276,54 +1566,71 @@ pub(crate) unsafe fn gui_updater_download(
         }
         return false;
     }
-    let mut tmp_dir = [0u16; 260];
-    let n = GetTempPathW(tmp_dir.len() as u32, tmp_dir.as_mut_ptr()) as usize;
-    if n == 0 || n >= tmp_dir.len() {
+    let Some(saved) = SavedUpdate::open() else {
         return false;
-    }
-    let mut final_path = [0u16; 520];
-    let mut part_path = [0u16; 520];
-    let _ = swprintf!(
-        final_path.as_mut_ptr(),
-        final_path.len(),
-        wide!("%sKRAM-Update-x64-%lu-%llu.exe"),
-        tmp_dir.as_mut_ptr(),
-        GetCurrentProcessId(),
-        GetTickCount64()
-    );
-    let _ = swprintf!(
-        part_path.as_mut_ptr(),
-        part_path.len(),
-        wide!("%s.part"),
-        final_path.as_mut_ptr()
-    );
-
-    let mut url = [0u16; 2048];
-    asset_url(info, false, &mut url);
-    if !winhttp_download_file(
-        url.as_mut_ptr(),
-        part_path.as_mut_ptr(),
-        info.proof.size,
-        err_buf,
-        err_cap,
-    ) {
-        return false;
-    }
-    let verified = lock_trusted_installer(part_path.as_mut_ptr(), &info.proof);
-    if verified == -1isize as *mut c_void {
-        DeleteFileW(part_path.as_mut_ptr());
+    };
+    // The automatic download leaves the work to a window that is busy with it, but not to
+    // one that only looks for a moment while it starts. A manual one waits longer, because
+    // the automatic one it replaces may need 30 seconds to notice.
+    let Some(_turn) = saved.take_turn(if info.automatic { 2_000 } else { 35_000 }) else {
         if !err_buf.is_null() {
             snprintf!(
                 err_buf,
                 err_cap,
-                cstr!("The installer failed its KRAM update verification.")
+                cstr!("Another KRAM window is downloading this update.")
             );
         }
         return false;
+    };
+    saved.save_record(&info.proof);
+    let mut final_path = saved.path(wide!(".exe"));
+    let mut part_path = saved.path(wide!(".exe.part"));
+    let ready = lock_trusted_installer(final_path.as_mut_ptr(), &info.proof);
+    if ready != INVALID_FILE {
+        CloseHandle(ready);
+        *out = PendingInstaller {
+            path: final_path,
+            proof: info.proof,
+        };
+        return true;
     }
+    DeleteFileW(final_path.as_mut_ptr());
+
+    let mut url = [0u16; 2048];
+    asset_url(info, false, &mut url);
+    // A damaged part from an earlier start costs one more download, not the update.
+    let mut again = GetFileAttributesW(part_path.as_mut_ptr()) != u32::MAX;
+    let verified = loop {
+        if !winhttp_download_file(
+            url.as_mut_ptr(),
+            part_path.as_mut_ptr(),
+            info,
+            err_buf,
+            err_cap,
+        ) {
+            return false;
+        }
+        let file = lock_trusted_installer(part_path.as_mut_ptr(), &info.proof);
+        if file != INVALID_FILE {
+            break file;
+        }
+        DeleteFileW(part_path.as_mut_ptr());
+        if !again {
+            // Without the record, the next try waits for the next check.
+            saved.remove();
+            if !err_buf.is_null() {
+                snprintf!(
+                    err_buf,
+                    err_cap,
+                    cstr!("The installer failed its KRAM update verification.")
+                );
+            }
+            return false;
+        }
+        again = false;
+    };
     CloseHandle(verified);
     if MoveFileExW(part_path.as_mut_ptr(), final_path.as_mut_ptr(), 8) == 0 {
-        DeleteFileW(part_path.as_mut_ptr());
         if !err_buf.is_null() {
             snprintf!(
                 err_buf,
@@ -1420,6 +1727,31 @@ pub(crate) unsafe fn gui_updater_launch_installer(
 #[cfg(test)]
 mod updater_tests {
     use super::*;
+    use std::fs;
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use std::path::PathBuf;
+
+    // A folder of its own for each test. The real temporary folder stays out of it.
+    fn saved_in(test: &str) -> (PathBuf, SavedUpdate) {
+        let dir = std::env::temp_dir().join(format!("kram-{test}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut saved = SavedUpdate { dir: [0; 260] };
+        let text = dir.join(""); // ends in a backslash, like GetTempPathW
+        for (to, from) in saved.dir.iter_mut().zip(text.as_os_str().encode_wide()) {
+            *to = from;
+        }
+        (dir, saved)
+    }
+
+    fn names(dir: &PathBuf) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     fn release(json: &core::ffi::CStr) -> Option<GuiUpdateInfo> {
         let mut info: GuiUpdateInfo = unsafe { core::mem::zeroed() };
         unsafe { read_release(json.as_ptr().cast_mut(), &mut info) }.then_some(info)
@@ -1461,20 +1793,154 @@ mod updater_tests {
     }
 
     #[test]
-    fn cleanup_only_matches_generated_downloads() {
-        let matches = |s: &str| is_download_name(&s.encode_utf16().collect::<Vec<_>>());
-        assert!(matches("KRAM-Update-x64-456-123.exe"));
-        assert!(matches(
-            "KRAM-Update-x64-4294967295-18446744073709551615.exe.part"
-        ));
+    fn one_window_at_a_time_works_on_the_update() {
+        let (dir, saved) = saved_in("turn");
+        let first = unsafe { saved.take_turn(0) };
+        assert!(first.is_some());
+        assert!(unsafe { saved.take_turn(150) }.is_none());
+        drop(first);
+        assert!(unsafe { saved.take_turn(0) }.is_some());
+        assert!(names(&dir).is_empty());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_record_must_pass_the_signature_check_again() {
+        let (dir, saved) = saved_in("record");
+        let forged = format!(
+            "KRAM-UPDATE-V1\n999999.3.2\nKRAM-Setup-999999.3.2-x64.exe\n85000\n{}\n{}\n",
+            "ab".repeat(32),
+            "cd".repeat(64)
+        );
+        let (version, size) = update_manifest::claims(forged.as_bytes()).unwrap();
+        assert_eq!((version, size), (&b"999999.3.2"[..], 85000));
+        // A real record of this version or an older one is as useless as a forged one.
+        let installed = include_str!("../../dist/KRAM-Update-x64.txt");
+        for record in [installed, &forged, "", "KRAM-UPDATE-V1\n", &"9".repeat(600)] {
+            fs::write(dir.join("KRAM-Update-x64.txt"), record).unwrap();
+            assert!(unsafe { saved.record() }.is_none(), "{record}");
+        }
+        for name in ["KRAM-Update-x64.exe", "KRAM-Update-x64.exe.part", "other"] {
+            fs::write(dir.join(name), "MZ").unwrap();
+        }
+        unsafe { saved.remove() };
+        assert_eq!(names(&dir), ["other"]);
+        assert!(unsafe { saved.record() }.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_partial_download_never_writes_through_a_link() {
+        let (dir, saved) = saved_in("part");
+        let victim = dir.join("victim");
+        fs::write(&victim, "keep me").unwrap();
+        fs::hard_link(&victim, dir.join("KRAM-Update-x64.exe.part")).unwrap();
+        let mut path = unsafe { saved.path(wide!(".exe.part")) };
+        let mut len = 0;
+        let file = unsafe { open_partial(path.as_mut_ptr(), &mut len) };
+        assert_eq!((file, len), (INVALID_FILE, 0));
+        assert_eq!(names(&dir), ["victim"]);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        // A file of our own keeps what an earlier start wrote, for one writer at a time.
+        fs::write(dir.join("KRAM-Update-x64.exe.part"), "first").unwrap();
+        let file = unsafe { open_partial(path.as_mut_ptr(), &mut len) };
+        assert_ne!(file, INVALID_FILE);
+        assert_eq!(len, 5);
+        let file = unsafe { fs::File::from_raw_handle(file) };
+        let second = unsafe { open_partial(path.as_mut_ptr(), &mut len) };
+        assert_eq!(second, INVALID_FILE);
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_missing_bytes_are_added_to_a_partial_download() {
+        let offset = |status, length, range: &str, have| {
+            let mut text = [0u16; 96];
+            for (to, from) in text.iter_mut().zip(range.encode_utf16()) {
+                *to = from;
+            }
+            unsafe { body_offset(status, length, &text, have, 3000) }
+        };
+        let rest = "bytes 1000-2999/3000";
+        assert_eq!(offset(206, Some(2000), rest, 1000), Some(1000));
+        assert_eq!(offset(206, None, rest, 1000), Some(1000));
+        // A server without resume support sends the whole file.
+        assert_eq!(offset(200, Some(3000), "", 1000), Some(0));
+        assert_eq!(offset(200, Some(3000), "", 0), Some(0));
+        assert_eq!(offset(200, None, "", 0), Some(0));
+        // Any other range, a sign-in page and errors leave the file alone.
+        for range in [
+            "",
+            "bytes 0-2999/3000",
+            "bytes 1000-2999/4000",
+            "bytes 1000-2999/30001",
+        ] {
+            assert_eq!(offset(206, Some(2000), range, 1000), None, "{range}");
+        }
+        assert_eq!(offset(206, Some(3000), "bytes 0-2999/3000", 0), None);
+        assert_eq!(offset(200, Some(4147), "", 1000), None);
+        assert_eq!(offset(200, Some(4147), "", 0), None);
+        assert_eq!(offset(200, None, "", 1000), None);
+        for status in [204, 302, 403, 404, 416, 429, 503] {
+            assert_eq!(offset(status, Some(3000), rest, 1000), None);
+        }
+    }
+
+    #[test]
+    fn saved_files_go_after_two_weeks() {
+        let (dir, saved) = saved_in("age");
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(86_400);
+        for (name, time) in [
+            ("KRAM-Update-x64.txt", now - day * 13),
+            ("KRAM-Update-x64.exe", now - day * 15),
+            ("KRAM-Update-x64.exe.part", now + day * 15), // the clock was wrong
+            ("KRAM-Update-x64-1-2.exe", now - day * 2),
+            ("KRAM-Update-x64-1-3.exe.part", now),
+            ("KRAM-Update-x64.zip", now - day * 99),
+        ] {
+            let file = fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        unsafe { prune_downloads(&saved) };
+        assert_eq!(
+            names(&dir),
+            [
+                "KRAM-Update-x64-1-3.exe.part",
+                "KRAM-Update-x64.txt",
+                "KRAM-Update-x64.zip"
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_only_matches_update_files() {
+        let days = |s: &str| days_to_keep(&s.encode_utf16().collect::<Vec<_>>());
+        for saved in [
+            "KRAM-Update-x64.txt",
+            "KRAM-Update-x64.exe",
+            "KRAM-Update-x64.exe.part",
+        ] {
+            assert_eq!(days(saved), Some(14));
+        }
+        assert_eq!(days("KRAM-Update-x64-456-123.exe"), Some(1));
+        assert_eq!(
+            days("KRAM-Update-x64-4294967295-18446744073709551615.exe.part"),
+            Some(1)
+        );
         for other in [
+            "KRAM-Update-x64",
+            "KRAM-Update-x64.exe.bak",
+            "KRAM-Update-x64.txt.part",
             "KRAM-Update-x64--123.exe",
             "KRAM-Update-x64-3-4-5.exe",
             "KRAM-Update-x64-1-20.exe.bak",
             "KRAM-Update-x64-copy.exe",
             "KRAM-Setup-1.3.1-x64.exe",
         ] {
-            assert!(!matches(other));
+            assert_eq!(days(other), None, "{other}");
         }
     }
 }

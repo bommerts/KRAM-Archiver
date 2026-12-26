@@ -266,7 +266,7 @@ unsafe extern "C" fn main_shell_worker(arg: *mut c_void) -> u32 {
 static STARTUP_CANCELLED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-fn startup_update_allowed() -> bool {
+pub(crate) fn startup_update_allowed() -> bool {
     auto_update_enabled() && !STARTUP_CANCELLED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
@@ -274,16 +274,20 @@ unsafe extern "C" fn startup_update_worker(arg: *mut c_void) -> u32 {
     let main_hwnd: *mut HWND__ = arg.cast::<HWND__>();
     // Brief delay so initial window paint & folder scan stay instant
     Sleep(1200u32);
-    if IsWindow(main_hwnd) == 0 || !startup_update_allowed() {
+    if IsWindow(main_hwnd) == 0 {
         return 0u32;
     }
     let mut info: GuiUpdateInfo = unsafe { core::mem::zeroed() };
-    if !gui_updater_check(&raw mut info) || !info.update_available || !startup_update_allowed() {
+    if !gui_updater_startup(&mut info) || !info.update_available || !startup_update_allowed() {
         return 0u32;
     }
     let can_install = gui_updates_can_install(&info);
-    let found: *mut StartupUpdReady =
-        calloc(1usize, size_of::<StartupUpdReady>()).cast::<StartupUpdReady>();
+    // A finished download goes straight to the offer, without the download banner.
+    let found: *mut StartupUpdReady = if can_install && gui_updater_has_installer(&info) {
+        ptr::null_mut()
+    } else {
+        calloc(1usize, size_of::<StartupUpdReady>()).cast::<StartupUpdReady>()
+    };
     if !found.is_null() {
         (*found).automatic = true;
         gui_a2w(
@@ -322,6 +326,9 @@ unsafe extern "C" fn startup_update_worker(arg: *mut c_void) -> u32 {
     {
         (*ev).installer.discard();
         free(ev.cast());
+        if !auto_update_enabled() {
+            gui_updater_forget(); // switched off during the download
+        }
         if startup_update_allowed() && IsWindow(main_hwnd) != 0 {
             PostMessageW(main_hwnd, WM_KRAM_UPDATE_FOUND, 0, 0);
         }
@@ -5339,6 +5346,15 @@ pub(crate) unsafe fn gui_cancel_startup_update() {
     }
 }
 
+// Automatic updates were switched off. Nothing stays in the temporary folder, except
+// an update the user asked for while this window still offers it.
+pub(crate) unsafe fn gui_forget_automatic_updates() {
+    gui_cancel_startup_update();
+    if g_main.is_null() || (*g_main).pending_upd_installer.is_empty() {
+        gui_updater_forget();
+    }
+}
+
 // An empty installer is a release link. Only a verified download can prompt.
 pub(crate) unsafe fn gui_main_notify_update_ready(
     main_hwnd: *mut HWND__,
@@ -5355,6 +5371,8 @@ pub(crate) unsafe fn gui_main_notify_update_ready(
         installer.discard();
         return;
     }
+    // The new offer uses the same file, so the old one must not delete it.
+    (*g_main).pending_upd_installer = PendingInstaller::EMPTY;
     clear_pending_update(g_main);
     (*g_main).pending_upd_installer = installer;
     (*g_main).upd_state = 2;
@@ -5624,18 +5642,17 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 ptr::null_mut::<c_void>(),
             );
             gui_main_refresh_theme(hwnd);
-            if auto_update_enabled() {
-                let hupd: *mut c_void = CreateThread(
-                    ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
-                    0usize,
-                    Some(startup_update_worker),
-                    hwnd.cast::<c_void>(),
-                    0u32,
-                    ptr::null_mut::<u32>(),
-                );
-                if !hupd.is_null() {
-                    CloseHandle(hupd);
-                }
+            // With automatic updates off this only clears away old update files.
+            let hupd: *mut c_void = CreateThread(
+                ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
+                0usize,
+                Some(startup_update_worker),
+                hwnd.cast::<c_void>(),
+                0u32,
+                ptr::null_mut::<u32>(),
+            );
+            if !hupd.is_null() {
+                CloseHandle(hupd);
             }
             return 0isize;
         }
@@ -5688,9 +5705,9 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 (*st).upd_prompt_pending = false;
                 (*st).upd_prompt_shown = true;
                 // The modal loop also dispatches worker results. Only launch the file offered.
-                let offered = (*st).pending_upd_installer.path;
+                let offered = (*st).pending_upd_installer;
                 if gui_show_update_prompt_dialog(hwnd, &raw mut (*st).upd_version as *mut u16)
-                    && (*st).pending_upd_installer.path == offered
+                    && (*st).pending_upd_installer == offered
                 {
                     main_launch_pending_update(st);
                 }

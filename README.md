@@ -28,7 +28,7 @@ kram --version
 
 Open Settings with `Ctrl+,` to change the theme, default archive extension, update checks and Explorer options. Preferences are stored under `HKCU\Software\KRAM`. Use **Help > Check for Updates** to check manually even when automatic updates are off.
 
-With **Automatic updates** on, KRAM checks at startup, downloads a verified new installer and asks before installing and restarting. You can defer the update or dismiss it. The installer updates the installed desktop app. It leaves any standalone copy in place. Versions through 1.3.1 require a manual upgrade to 1.3.2 or later.
+With **Automatic updates** on, KRAM checks at startup, downloads a verified new installer and asks before installing and restarting. You can defer the update or dismiss it. An interrupted download continues at the next start. KRAM keeps one installer (about 3 MB) in your temporary folder for up to 14 days, and deletes it when a newer version replaces it or when you turn automatic updates off. The installer updates the installed desktop app. It leaves any standalone copy in place. Versions through 1.3.1 require a manual upgrade to 1.3.2 or later.
 
 KRAM checks the release manifest against its built-in public key, then checks the x64 installer's name, version, length and SHA-256 hash. It checks the file again when you choose **Install Now**. A missing manifest leaves only **View release**. Verification failures block installation. If KRAM itself has a trusted Windows publisher signature, the installer must also match that publisher. A signed manifest does not remove Windows' unknown publisher warning.
 
