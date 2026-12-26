@@ -1389,6 +1389,9 @@ unsafe fn update_address_bar(st: *mut MainState) {
 }
 
 unsafe fn reload_view(st: *mut MainState) {
+    // Also when the list cannot be loaded: the open folder or archive has changed
+    InvalidateRect((*st).hwnd, &raw mut (*st).rc_sidebar, 0);
+    InvalidateRect((*st).hwnd, &raw mut (*st).rc_nav, 0);
     rows_clear(st);
     'list_error: {
         if (*st).in_archive {
@@ -1669,8 +1672,6 @@ unsafe fn reload_view(st: *mut MainState) {
         populate_sidebar(st);
         update_address_bar(st);
         refresh_listview_ui(st);
-        InvalidateRect((*st).hwnd, &raw mut (*st).rc_sidebar, 0);
-        InvalidateRect((*st).hwnd, &raw mut (*st).rc_nav, 0);
         return;
     }
     rows_clear(st);
@@ -1890,6 +1891,7 @@ unsafe fn preview_failed(st: *mut MainState) {
     (*st).popout_pending = false;
     if inspector_visible(st) {
         SetWindowTextW((*st).h_preview, wide!("(Unable to preview file)"));
+        InvalidateRect((*st).hwnd, &raw mut (*st).rc_inspector, 0);
     }
     if popout {
         gui_msgbox(
@@ -3117,24 +3119,111 @@ unsafe fn layout_main(st: *mut MainState, cw: i32, ch: i32) {
     }
 }
 
+// Where paint_sidebar draws an item: the rows are stacked, and headings are shorter.
+unsafe fn sidebar_row(st: *mut MainState, item: i32) -> tagRECT {
+    let mut y: i32 = (*st).rc_sidebar.top + gui_dpi(8);
+    for i in 0..item {
+        if !(*st).sb_items[i as usize].is_header {
+            y += gui_dpi(28) + gui_dpi(2);
+        } else if i > 0 {
+            y += gui_dpi(8) + gui_dpi(20);
+        } else {
+            y += gui_dpi(20);
+        }
+    }
+    tagRECT {
+        left: gui_dpi(8),
+        top: y,
+        right: (*st).rc_sidebar.right - gui_dpi(8),
+        bottom: y + gui_dpi(28),
+    }
+}
+
+// The buttons that are lit because the mouse is on them. Unlit ones are empty (-1 is
+// past the end of every list).
+unsafe fn hover_rects(st: *mut MainState) -> [tagRECT; 6] {
+    let s: &MainState = &*st;
+    let none: tagRECT = unsafe { core::mem::zeroed() };
+    let banner: [tagRECT; 2] = [s.rc_upd_btn_install, s.rc_upd_btn_dismiss];
+    let quick = s.insp_quick_rc.get(s.insp_quick_hover as usize);
+    [
+        s.menu_tabs
+            .get(s.menu_hover as usize)
+            .map_or(none, |tab| tab.rc),
+        s.tb_btns.get(s.tb_hover as usize).map_or(none, |btn| btn.rc),
+        *s.nav_rects.get(s.nav_hover as usize).unwrap_or(&none),
+        if s.sb_hover >= 0 {
+            sidebar_row(st, s.sb_hover)
+        } else {
+            none
+        },
+        *quick.unwrap_or(&none),
+        *banner.get(s.upd_hover as usize).unwrap_or(&none),
+    ]
+}
+
+// Moving the mouse redraws two buttons, so the others need not be drawn at all.
+fn overlaps(a: &tagRECT, b: &tagRECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
 // Custom Painting (Menu Bar, Toolbar, Nav, Sidebar, Inspector, Status Bar)
-unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i32) {
-    let mem: *mut HDC__ = CreateCompatibleDC(hdc);
-    let bmp: *mut HBITMAP__ = CreateCompatibleBitmap(hdc, cw, ch);
-    let ob: *mut c_void = SelectObject(mem, bmp.cast::<c_void>());
-    let mut full: tagRECT = tagRECT {
-        left: 0,
-        top: 0,
-        right: cw,
-        bottom: ch,
-    };
-    FillRect(mem, &raw mut full, g_theme.br_window);
-    SetBkMode(mem, 1);
-    let p_brd: *mut HPEN__ = CreatePen(0, 1, g_theme.border);
-    let op: *mut c_void = SelectObject(mem, p_brd.cast::<c_void>());
+// Each strip gets its own picture, no larger than the part Windows wants redrawn,
+// so pointing at a button does not redraw the whole window.
+unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, dirty: *mut tagRECT) {
+    let strips: [(tagRECT, unsafe fn(*mut MainState, *mut HDC__, &tagRECT)); 7] = [
+        ((*st).rc_menubar, paint_menu_bar),
+        ((*st).rc_toolbar, paint_toolbar),
+        ((*st).rc_nav, paint_nav_strip),
+        ((*st).rc_upd_banner, paint_update_banner),
+        ((*st).rc_sidebar, paint_sidebar),
+        ((*st).rc_inspector, paint_inspector),
+        ((*st).rc_status, paint_status_bar),
+    ];
+    for (mut strip, paint) in strips {
+        let mut part: tagRECT = unsafe { core::mem::zeroed() };
+        if IntersectRect(&raw mut part, &raw mut strip, dirty) == 0
+            || RectVisible(hdc, &raw mut strip) == 0
+        {
+            continue;
+        }
+        let w: i32 = part.right - part.left;
+        let h: i32 = part.bottom - part.top;
+        let mem: *mut HDC__ = CreateCompatibleDC(hdc);
+        let bmp: *mut HBITMAP__ = CreateCompatibleBitmap(hdc, w, h);
+        let ob: *mut c_void = SelectObject(mem, bmp.cast::<c_void>());
+        // The strips draw at their place in the window
+        SetViewportOrgEx(mem, -part.left, -part.top, ptr::null_mut::<tagPOINT>());
+        FillRect(mem, &raw mut part, g_theme.br_window);
+        SetBkMode(mem, 1);
+        let p_brd: *mut HPEN__ = CreatePen(0, 1, g_theme.border);
+        let op: *mut c_void = SelectObject(mem, p_brd.cast::<c_void>());
+        let of: *mut c_void = SelectObject(mem, g_theme.font_ui.cast::<c_void>());
+        paint(st, mem, &part);
+        SelectObject(mem, of);
+        SelectObject(mem, op);
+        DeleteObject(p_brd.cast::<c_void>());
+        BitBlt(
+            hdc,
+            part.left,
+            part.top,
+            w,
+            h,
+            mem,
+            part.left,
+            part.top,
+            13369376u32,
+        );
+        SelectObject(mem, ob);
+        DeleteObject(bmp.cast::<c_void>());
+        DeleteDC(mem);
+    }
+}
+
+unsafe fn paint_menu_bar(st: *mut MainState, mem: *mut HDC__, _part: &tagRECT) {
+    let cw: i32 = (*st).rc_menubar.right;
     // 1. Custom Slim Menu Bar
     FillRect(mem, &raw mut (*st).rc_menubar, g_theme.br_surface);
-    let of: *mut c_void = SelectObject(mem, g_theme.font_ui.cast::<c_void>());
     for i in 0..5 {
         if i == (*st).menu_hover {
             gui_fill_round_rect(
@@ -3204,12 +3293,20 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
         ptr::null_mut::<tagPOINT>(),
     );
     LineTo(mem, cw, (*st).rc_menubar.bottom - 1);
+}
+
+unsafe fn paint_toolbar(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
+    let cw: i32 = (*st).rc_toolbar.right;
     // 2. Action Toolbar
     FillRect(mem, &raw mut (*st).rc_toolbar, g_theme.br_surface);
     {
         let mut i: i32 = 0;
         while i < (*st).tb_count {
             let b: *mut TbBtn = (&raw mut (*st).tb_btns as *mut TbBtn).wrapping_offset(i as isize);
+            if !overlaps(&(*b).rc, part) {
+                i += 1;
+                continue;
+            }
             let hov: bool = i == (*st).tb_hover;
             let active_toggle: bool = (*b).id == IDM_TOGGLE_INSPECTOR && (*st).show_inspector;
             if hov || active_toggle {
@@ -3311,10 +3408,17 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
         ptr::null_mut::<tagPOINT>(),
     );
     LineTo(mem, cw, (*st).rc_toolbar.bottom - 1);
+}
+
+unsafe fn paint_nav_strip(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
+    let cw: i32 = (*st).rc_nav.right;
     // 3. Navigation Strip + Styled Search Filter Box
     FillRect(mem, &raw mut (*st).rc_nav, g_theme.br_window);
     let mut nav_ic: [i32; 4] = [VICON_BACK, VICON_UP, VICON_HOME, VICON_REFRESH];
     for i in 0..4 {
+        if !overlaps(&(*st).nav_rects[i as usize], part) {
+            continue;
+        }
         gui_fill_round_rect(
             mem,
             (&raw mut (*st).nav_rects as *mut tagRECT).wrapping_offset(i as isize),
@@ -3385,6 +3489,10 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
     );
     MoveToEx(mem, 0, (*st).rc_nav.bottom - 1, ptr::null_mut::<tagPOINT>());
     LineTo(mem, cw, (*st).rc_nav.bottom - 1);
+}
+
+unsafe fn paint_update_banner(st: *mut MainState, mem: *mut HDC__, _part: &tagRECT) {
+    let cw: i32 = (*st).rc_upd_banner.right;
     // 3b. Update Available Notification Banner (when a newer release is detected)
     if (*st).upd_state > 0 && IsRectEmpty(&raw mut (*st).rc_upd_banner) == 0 {
         let br_ub: *mut HBRUSH__ = CreateSolidBrush(g_theme.bg_selected);
@@ -3541,6 +3649,9 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
         );
         LineTo(mem, cw, (*st).rc_upd_banner.bottom - 1);
     }
+}
+
+unsafe fn paint_sidebar(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
     // 4. Left Sidebar
     if (*st).show_sidebar {
         FillRect(mem, &raw mut (*st).rc_sidebar, g_theme.br_surface);
@@ -3574,6 +3685,11 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
                         right: (*st).rc_sidebar.right - gui_dpi(8),
                         bottom: y + item_h,
                     };
+                    if !overlaps(&ir, part) {
+                        y += item_h + gui_dpi(2);
+                        i += 1;
+                        continue;
+                    }
                     let active: bool = !(*it).is_vdir
                         && !(*st).in_archive
                         && _stricmp(
@@ -3666,6 +3782,9 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
         );
         LineTo(mem, (*st).rc_sidebar.right - 1, (*st).rc_sidebar.bottom);
     }
+}
+
+unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
     // 5. Right Live Inspector & Preview Header
     if IsRectEmpty(&raw mut (*st).rc_inspector) == 0 {
         FillRect(mem, &raw mut (*st).rc_inspector, g_theme.br_surface);
@@ -3969,6 +4088,9 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
                     rx + bw,
                     ry + bh,
                 );
+                if !overlaps(&(*st).insp_quick_rc[k as usize], part) {
+                    continue;
+                }
                 gui_fill_round_rect(
                     mem,
                     (&raw mut (*st).insp_quick_rc as *mut tagRECT).wrapping_offset(k as isize),
@@ -4057,6 +4179,10 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
             (4 | 32 | 32768) as u32,
         );
     }
+}
+
+unsafe fn paint_status_bar(st: *mut MainState, mem: *mut HDC__, _part: &tagRECT) {
+    let cw: i32 = (*st).rc_status.right;
     // 6. Bottom Status Bar
     FillRect(mem, &raw mut (*st).rc_status, g_theme.br_surface);
     MoveToEx(mem, 0, (*st).rc_status.top, ptr::null_mut::<tagPOINT>());
@@ -4152,13 +4278,6 @@ unsafe fn paint_main_chrome(st: *mut MainState, hdc: *mut HDC__, cw: i32, ch: i3
         &raw mut srr,
         (2 | 4 | 32 | 2048) as u32,
     );
-    SelectObject(mem, of);
-    SelectObject(mem, op);
-    DeleteObject(p_brd.cast::<c_void>());
-    BitBlt(hdc, 0, 0, cw, ch, mem, 0, 0, 13369376u32);
-    SelectObject(mem, ob);
-    DeleteObject(bmp.cast::<c_void>());
-    DeleteDC(mem);
 }
 
 // Custom-Drawn ListView Rows (Icons + Inline Visual Compression Ratio Bars!)
@@ -5858,9 +5977,7 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
         WM_PAINT => {
             let mut ps: tagPAINTSTRUCT = unsafe { core::mem::zeroed() };
             let hdc: *mut HDC__ = BeginPaint(hwnd, &raw mut ps);
-            let mut rc: tagRECT = unsafe { core::mem::zeroed() };
-            GetClientRect(hwnd, &raw mut rc);
-            paint_main_chrome(st, hdc, rc.right, rc.bottom);
+            paint_main_chrome(st, hdc, &raw mut ps.rcPaint);
             EndPaint(hwnd, &raw mut ps);
             return 0isize;
         }
@@ -5889,12 +6006,7 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 x: (lp as usize & 65535usize) as u16 as i16 as i32,
                 y: (lp as usize >> 16 & 65535usize) as u16 as i16 as i32,
             };
-            let om: i32 = (*st).menu_hover;
-            let ot: i32 = (*st).tb_hover;
-            let on: i32 = (*st).nav_hover;
-            let os: i32 = (*st).sb_hover;
-            let oq: i32 = (*st).insp_quick_hover;
-            let ou: i32 = (*st).upd_hover;
+            let before: [tagRECT; 6] = hover_rects(st);
             (*st).menu_hover = {
                 let slot = &raw mut (*st).tb_hover;
                 *slot = {
@@ -5969,38 +6081,20 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 }
             }
             if (*st).show_sidebar && PtInRect(&raw mut (*st).rc_sidebar, pt) != 0 {
-                let mut y: i32 = (*st).rc_sidebar.top + gui_dpi(8);
-                let ih: i32 = gui_dpi(28);
-                {
-                    let mut i: i32 = 0;
-                    'cycle6: while i < (*st).sb_count {
-                        if (*(&raw mut (*st).sb_items as *mut SidebarItem)
-                            .wrapping_offset(i as isize))
-                        .is_header
-                        {
-                            if i > 0 {
-                                y += gui_dpi(8);
-                            }
-                            y += gui_dpi(20);
-                        } else {
-                            if pt.y >= y && pt.y < y + ih {
-                                (*st).sb_hover = i;
-                                break 'cycle6;
-                            }
-                            y += ih + gui_dpi(2);
-                        }
-                        i += 1;
+                for i in 0..(*st).sb_count {
+                    let row: tagRECT = sidebar_row(st, i);
+                    if !(*st).sb_items[i as usize].is_header && pt.y >= row.top && pt.y < row.bottom
+                    {
+                        (*st).sb_hover = i;
                     }
                 }
             }
-            if om != (*st).menu_hover
-                || ot != (*st).tb_hover
-                || on != (*st).nav_hover
-                || os != (*st).sb_hover
-                || oq != (*st).insp_quick_hover
-                || ou != (*st).upd_hover
-            {
-                InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 0);
+            // Redraw only the button the mouse left and the one it is on now
+            for (mut old, mut new) in before.into_iter().zip(hover_rects(st)) {
+                if old.left != new.left || old.top != new.top {
+                    InvalidateRect(hwnd, &raw mut old, 0);
+                    InvalidateRect(hwnd, &raw mut new, 0);
+                }
             }
             return 0isize;
         }
@@ -6724,4 +6818,139 @@ pub(crate) unsafe fn run_desktop(
     gui_theme_shutdown();
     CoUninitialize();
     0
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+    const W: i32 = 1100;
+    const H: i32 = 640;
+    // Not a color of either theme: marks pixels that the painting left alone.
+    const UNTOUCHED: u32 = 0x00FE01FD;
+
+    // The painting needs a layout and some contents, but no window.
+    unsafe fn sample_window() -> *mut MainState {
+        let st = calloc(1, size_of::<MainState>()).cast::<MainState>();
+        (*st).show_sidebar = true;
+        (*st).show_inspector = true;
+        (*st).upd_state = 2;
+        // Do not depend on the Explorer menus of the computer that runs the test.
+        (*st).shell_busy = true;
+        for tab in &mut (*st).menu_tabs {
+            tab.label = wide!("Menu");
+        }
+        (*st).tb_count = 9;
+        for (i, btn) in (*st).tb_btns.iter_mut().enumerate() {
+            btn.id = IDM_ADD_ARCHIVE;
+            btn.icon = VICON_ADD;
+            btn.label = wide!("Button");
+            btn.right_align = i > 5;
+        }
+        (*st).sb_count = 7;
+        for i in 0..7 {
+            (*st).sb_items[i].is_header = i == 0 || i == 3;
+            (*st).sb_items[i].icon = VICON_FOLDER;
+            strcpy(&raw mut (*st).sb_items[i].label as *mut i8, cstr!("Place"));
+            // The first folder is the open one.
+            (*st).sb_items[i].path[0] = (b'0' + i as u8) as i8;
+        }
+        (*st).cur_dir[0] = b'1' as i8;
+        hover_nothing(st);
+        layout_main(st, W, H);
+        st
+    }
+
+    unsafe fn hover_nothing(st: *mut MainState) {
+        (*st).menu_hover = -1;
+        (*st).tb_hover = -1;
+        (*st).nav_hover = -1;
+        (*st).sb_hover = -1;
+        (*st).insp_quick_hover = -1;
+        (*st).upd_hover = -1;
+    }
+
+    // The window's pixels after a repaint of one part.
+    unsafe fn painted(st: *mut MainState, mut part: tagRECT) -> Vec<u32> {
+        let mut info: tagBITMAPINFO = core::mem::zeroed();
+        info.bmiHeader.biSize = size_of::<tagBITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = W;
+        info.bmiHeader.biHeight = -H;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits: *mut c_void = ptr::null_mut();
+        let dc = CreateCompatibleDC(ptr::null_mut());
+        let bmp = CreateDIBSection(dc, &raw mut info, 0, &raw mut bits, ptr::null_mut(), 0);
+        assert!(!bits.is_null());
+        let old = SelectObject(dc, bmp.cast());
+        let pixels = core::slice::from_raw_parts_mut(bits.cast::<u32>(), (W * H) as usize);
+        pixels.fill(UNTOUCHED);
+        paint_main_chrome(st, dc, &raw mut part);
+        SelectObject(dc, old);
+        let out = pixels.iter().map(|p| p & 0x00FF_FFFF).collect();
+        DeleteObject(bmp.cast());
+        DeleteDC(dc);
+        out
+    }
+
+    fn inside(rc: &tagRECT, at: usize) -> bool {
+        let (x, y) = (at as i32 % W, at as i32 / W);
+        x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+    }
+
+    #[test]
+    fn a_partial_repaint_looks_like_a_full_one() {
+        unsafe {
+            gui_icons_init();
+            let whole = tagRECT {
+                left: 0,
+                top: 0,
+                right: W,
+                bottom: H,
+            };
+            for mode in [GUI_THEME_DARK, GUI_THEME_LIGHT] {
+                gui_theme_apply_mode(mode, 96);
+                let st = sample_window();
+                let plain = painted(st, whole);
+                // Everything around the file list is covered, and nothing inside it.
+                let list = tagRECT {
+                    left: (*st).rc_sidebar.right,
+                    top: (*st).rc_sidebar.top,
+                    right: (*st).rc_inspector.left,
+                    bottom: (*st).rc_sidebar.bottom,
+                };
+                assert!((0..plain.len()).all(|i| (plain[i] == UNTOUCHED) == inside(&list, i)));
+
+                // Each button lights up only inside the part that a mouse move redraws.
+                let places: [(*mut i32, i32); 6] = [
+                    (&raw mut (*st).menu_hover, 5),
+                    (&raw mut (*st).tb_hover, 9),
+                    (&raw mut (*st).nav_hover, 4),
+                    (&raw mut (*st).sb_hover, 7),
+                    (&raw mut (*st).insp_quick_hover, 4),
+                    (&raw mut (*st).upd_hover, 2),
+                ];
+                for (kind, (hover, count)) in places.into_iter().enumerate() {
+                    for i in 0..count {
+                        // Headings and the open folder do not light up.
+                        if kind == 3 && matches!(i, 0 | 1 | 3) {
+                            continue;
+                        }
+                        *hover = i;
+                        let part = hover_rects(st)[kind];
+                        let lit = painted(st, whole);
+                        let mut changed = (0..lit.len()).filter(|&i| lit[i] != plain[i]).peekable();
+                        assert!(changed.peek().is_some(), "{kind} {i} does not light up");
+                        assert!(changed.all(|at| inside(&part, at)), "{kind} {i}");
+                        // Painting that part alone gives the same pixels and touches no others.
+                        let alone = painted(st, part);
+                        assert!((0..lit.len()).all(|at| {
+                            alone[at] == if inside(&part, at) { lit[at] } else { UNTOUCHED }
+                        }));
+                        hover_nothing(st);
+                    }
+                }
+                free(st.cast());
+            }
+        }
+    }
 }
