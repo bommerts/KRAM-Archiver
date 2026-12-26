@@ -241,8 +241,8 @@ unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
     arc_fmt_from_ext(path)
 }
 
-// Big files get a quick look before the slow compressors start on them.
-// Smaller files are done before that pays off.
+// Big files get a quick look before the slow compressors start on them, and
+// ZIP packs them in pieces. Smaller files are done before that pays off.
 pub(crate) const KRAM_BIG_FILE: u64 = 4 << 20;
 // Compression has to save at least one byte in this many to be worth it.
 pub(crate) const KRAM_WORTHWHILE: usize = 1000;

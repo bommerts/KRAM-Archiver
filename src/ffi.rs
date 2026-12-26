@@ -327,6 +327,11 @@ extern "C" {
     pub(crate) fn lzma_crc32(data: *const u8, len: usize, crc: u32) -> u32;
     #[cfg(test)]
     pub(crate) fn crc32(arg0: core::ffi::c_ulong, arg1: *mut u8, arg2: u32) -> core::ffi::c_ulong;
+    pub(crate) fn crc32_combine(
+        first: core::ffi::c_ulong,
+        second: core::ffi::c_ulong,
+        second_len: core::ffi::c_long,
+    ) -> core::ffi::c_ulong;
     pub(crate) fn deflate(arg0: *mut z_stream_s, arg1: i32) -> i32;
     pub(crate) fn deflateEnd(arg0: *mut z_stream_s) -> i32;
     pub(crate) fn deflateInit2_(
@@ -339,6 +344,7 @@ extern "C" {
         arg6: *mut i8,
         arg7: i32,
     ) -> i32;
+    pub(crate) fn deflateSetDictionary(stream: *mut z_stream_s, data: *const u8, len: u32) -> i32;
     pub(crate) fn exit(arg0: i32) -> !;
     pub(crate) fn fclose(arg0: *mut _iobuf) -> i32;
     pub(crate) fn ferror(arg0: *mut _iobuf) -> i32;

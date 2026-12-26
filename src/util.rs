@@ -1012,12 +1012,21 @@ pub(crate) unsafe fn kram_output_finish_checked(
 }
 
 unsafe extern "C" fn check_archive(path: *mut i8, ctx: *mut c_void) -> bool {
-    let expected: *mut OutputExpected = ctx.cast::<OutputExpected>();
     let mut stats: KramUnpackStats = unsafe { core::mem::zeroed() };
-    let ok: bool = kram_arc_unpack(path, ptr::null_mut::<i8>(), &raw mut stats, true)
-        && stats.file_count == (*expected).files
-        && stats.verified_ok == (*expected).files
-        && stats.total_raw_bytes == (*expected).bytes;
+    let ok: bool = kram_arc_unpack(path, ptr::null_mut::<i8>(), &raw mut stats, true);
+    output_matches(ok, &stats, &*ctx.cast::<OutputExpected>())
+}
+
+// Everything that went into the archive has to come back out of it.
+pub(crate) unsafe fn output_matches(
+    ok: bool,
+    seen: &KramUnpackStats,
+    expected: &OutputExpected,
+) -> bool {
+    let ok = ok
+        && seen.file_count == expected.files
+        && seen.verified_ok == expected.files
+        && seen.total_raw_bytes == expected.bytes;
     if !ok {
         fprintf!(
             error_stream(),

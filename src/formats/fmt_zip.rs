@@ -6,6 +6,8 @@ const ZIP_READ_BATCH: i32 = 1024;
 #[derive(Clone, Copy)]
 pub(crate) struct ZipPackWork {
     pub(crate) comp: KramBuf,
+    // One piece of a big file, after room for the end of the piece before.
+    pub(crate) raw: KramBuf,
     pub(crate) raw_size: u64,
     pub(crate) crc: u32,
     pub(crate) method: u16,
@@ -24,6 +26,8 @@ pub(crate) struct ZipPackCtx {
     pub(crate) out_off: u64,
     pub(crate) total_raw: u64,
     pub(crate) need_zip64: bool,
+    pub(crate) plan: *mut ZipPlan,
+    pub(crate) now: ZipBigNow,
 }
 
 #[repr(C)]
@@ -37,6 +41,8 @@ pub(crate) struct ZipEntry {
     pub(crate) uncomp_size: u64,
     pub(crate) lfh_offset: u64,
     pub(crate) is_dir: bool,
+    // Only one run of a big entry. The Deflate stream goes on after it.
+    pub(crate) goes_on: bool,
 }
 
 #[repr(C)]
@@ -57,9 +63,12 @@ pub(crate) struct ZipUnpackCtx {
     pub(crate) dir: *mut i8,
     pub(crate) entries: [ZipEntry; 1024],
     pub(crate) ok: [bool; 1024],
+    // Only for the check after packing. See fmt_zip_big.rs.
+    pub(crate) runs: *mut ZipRun,
+    pub(crate) run_count: usize,
 }
 
-unsafe fn zip_write_bytes(
+pub(crate) unsafe fn zip_write_bytes(
     fp: *mut _iobuf,
     data: *mut c_void,
     len: usize,
@@ -80,6 +89,10 @@ unsafe extern "C" fn pipe_zip_compress(
 ) -> bool {
     let ctx: *mut ZipPackCtx = arg.cast::<ZipPackCtx>();
     let w: *mut ZipPackWork = slot.cast::<ZipPackWork>();
+    let i = match (&(*(*ctx).plan).jobs)[i] {
+        ZipJob::File(index) => index as usize,
+        ZipJob::Piece { big, piece } => return zip_piece(ctx, big, piece, w, held_bytes),
+    };
     buf_init(&raw mut (*w).comp);
     let mut raw = KramBuf::EMPTY;
     if !read_input(&*(*(*ctx).list).items.add(i), &mut raw) {
@@ -191,7 +204,7 @@ unsafe fn zip_put_u64le(p: &mut *mut u8, v: u64) {
 // Unified LFH and CD header serializer writing directly into a caller-owned
 // KramBuf with a single upfront reserve (74 + name.len() max bytes).
 #[allow(clippy::too_many_arguments)]
-unsafe fn zip_append_record(
+pub(crate) unsafe fn zip_append_record(
     out: &mut KramBuf,
     name: &[u8],
     method: u16,
@@ -291,6 +304,10 @@ unsafe fn zip_append_end(
 unsafe extern "C" fn pipe_zip_emit(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
     let ctx: *mut ZipPackCtx = arg.cast::<ZipPackCtx>();
     let w: *mut ZipPackWork = slot.cast::<ZipPackWork>();
+    let i = match (&(*(*ctx).plan).jobs)[i] {
+        ZipJob::File(index) => index as usize,
+        ZipJob::Piece { big, piece } => return zip_add_piece(ctx, big, piece, w),
+    };
     let item: *mut KramInFile = (*(*ctx).list).items.wrapping_add(i);
     let name: *mut i8 = (*item).rel_path;
     let nlen: usize = strlen(name);
@@ -350,6 +367,20 @@ unsafe extern "C" fn pipe_zip_emit(i: usize, slot: *mut c_void, arg: *mut c_void
 unsafe extern "C" fn pipe_zip_free(slot: *mut c_void) {
     let w: *mut ZipPackWork = slot.cast::<ZipPackWork>();
     buf_free(&raw mut (*w).comp);
+    buf_free(&raw mut (*w).raw);
+}
+
+// Read the finished archive back from the disk and decode all of it.
+unsafe extern "C" fn zip_check(path: *mut i8, arg: *mut c_void) -> bool {
+    let ctx: *mut ZipPackCtx = arg.cast::<ZipPackCtx>();
+    let mut stats: KramUnpackStats = unsafe { core::mem::zeroed() };
+    let runs = &mut (*(*ctx).plan).runs;
+    let ok = zip_unpack_runs(path, ptr::null_mut(), &raw mut stats, true, runs);
+    let expected = OutputExpected {
+        files: (*(*ctx).list).count,
+        bytes: (*ctx).total_raw,
+    };
+    output_matches(ok, &stats, &expected)
 }
 
 pub(crate) unsafe fn zip_arc_pack_list(
@@ -369,20 +400,14 @@ pub(crate) unsafe fn zip_arc_pack_list(
         return false;
     }
     setvbuf(out_file.fp, ptr::null_mut::<i8>(), 0, 262144usize);
-    let costs: *mut u64 =
-        malloc((fl.count as u64 * size_of::<u64>() as u64) as usize).cast::<u64>();
-    if costs.is_null() {
-        kram_output_abort(&raw mut out_file);
-        return false;
-    }
+    let mut plan = ZipPlan::default();
     let mut total_units: u64 = 0;
-    {
-        let mut i: usize = 0;
-        while i < fl.count {
-            let sz: u64 = (*fl.items.wrapping_add(i)).size;
-            total_units += sz + 4096u64;
-            *costs.wrapping_add(i) = sz + (sz >> 1) + (if sz != 0 { 262144u64 } else { 16384u64 });
-            i += 1usize;
+    for i in 0..fl.count {
+        let item = fl.items.add(i);
+        total_units += (*item).size + 4096;
+        if !plan.add(item, i) {
+            kram_output_abort(&raw mut out_file);
+            return false;
         }
     }
     let level: i32 = if mode == MODE_FAST {
@@ -409,13 +434,14 @@ pub(crate) unsafe fn zip_arc_pack_list(
     ctx.span = &raw mut span;
     ctx.fp = out_file.fp;
     ctx.need_zip64 = fl.count >= 65535usize;
+    ctx.plan = &raw mut plan;
     buf_init_cap(&raw mut ctx.lfh, 256usize);
     buf_init_cap(&raw mut ctx.cd, fl.count * 96usize);
     let ok: bool = kram_ordered_pipeline(
-        fl.count,
+        plan.jobs.len(),
         total_units,
         size_of::<ZipPackWork>(),
-        costs,
+        plan.costs.as_mut_ptr(),
         kram_format_budget(192u32),
         SlotOps {
             produce: pipe_zip_compress,
@@ -424,7 +450,6 @@ pub(crate) unsafe fn zip_arc_pack_list(
         },
         &raw mut ctx as *mut c_void,
     );
-    free(costs.cast::<c_void>());
     'fail: {
         if !ok {
             break 'fail;
@@ -462,7 +487,8 @@ pub(crate) unsafe fn zip_arc_pack_list(
             break 'fail;
         }
         buf_free(&raw mut ctx.lfh);
-        let wrote: bool = kram_output_finish(&raw mut out_file, fl.count, ctx.total_raw);
+        let wrote: bool =
+            kram_output_finish_checked(&raw mut out_file, Some(zip_check), (&raw mut ctx).cast());
         let elapsed: f64 = kram_now_sec() - t0;
         if !stats.is_null() {
             (*stats).file_count = fl.count;
@@ -864,7 +890,7 @@ unsafe fn zip_payload(z: *mut ZipReader, e: *mut ZipEntry, offset: *mut usize) -
 
 // One streaming path for verify, extraction and preview. The output count
 // is 64-bit even when zlib's total_out wraps at 4 GiB on Windows.
-unsafe fn zip_stream(
+pub(crate) unsafe fn zip_stream(
     z: *mut ZipReader,
     e: *mut ZipEntry,
     mut pos: usize,
@@ -876,7 +902,9 @@ unsafe fn zip_stream(
     // their input with the checksum and file writer.
     let deflated = (*e).method == 8;
     let mut left = (*e).comp_size as usize;
-    let in_size = left.clamp(1, 65536);
+    // Runs of a big file are read side by side. Bigger reads keep a hard
+    // disk from jumping between them all the time.
+    let in_size = left.clamp(1, if (*e).name.is_null() { 1 << 20 } else { 65536 });
     let out_size = if deflated {
         (*e).uncomp_size.clamp(1, 65536) as usize
     } else {
@@ -927,6 +955,14 @@ unsafe fn zip_stream(
                 break 'cycle1;
             }
             done = ret == 1;
+            if (*e).goes_on {
+                if done {
+                    break 'cycle1;
+                }
+                // The next run can start here only if this one used all its
+                // bytes and stopped between two blocks, on a whole byte.
+                done = left == 0 && zs.avail_in == 0 && zs.data_type == 128;
+            }
             bytes = output;
             n = out_size - zs.avail_out as usize;
         } else {
@@ -952,6 +988,11 @@ unsafe fn zip_stream(
     }
     if deflated {
         inflateEnd(&raw mut zs);
+    }
+    if (*e).name.is_null() {
+        // Only a run. If something is wrong with it, the whole entry is
+        // decoded as well, and that decides and tells the user.
+        return ok && crc == (*e).crc32;
     }
     if !ok {
         fprintf!(
@@ -997,6 +1038,11 @@ unsafe extern "C" fn par_zip_unpack(i: usize, arg: *mut c_void) {
     if !zip_payload((*ctx).reader, e, &raw mut pos) {
         return;
     }
+    let runs = core::slice::from_raw_parts((*ctx).runs, (*ctx).run_count);
+    if zip_runs_prove(runs, &*e, pos) {
+        *ok = true;
+        return;
+    }
     #[cfg(windows)]
     if !(*ctx).dir.is_null() && (*e).uncomp_size <= BUFFERED_ENTRY_LIMIT {
         let mut data = alloc::vec::Vec::new();
@@ -1027,6 +1073,18 @@ pub(crate) unsafe fn zip_arc_unpack(
     stats: *mut KramUnpackStats,
     quiet: bool,
 ) -> bool {
+    zip_unpack_runs(archive_path, output_dir_or_null, stats, quiet, &mut [])
+}
+
+// Big entries that were just packed come with their runs. Those are decoded
+// first, side by side, so that no entry has to wait for a single thread.
+pub(crate) unsafe fn zip_unpack_runs(
+    archive_path: *mut i8,
+    output_dir_or_null: *mut i8,
+    stats: *mut KramUnpackStats,
+    quiet: bool,
+    runs: &mut [ZipRun],
+) -> bool {
     let t0: f64 = kram_now_sec();
     let mut z: ZipReader = unsafe { core::mem::zeroed() };
     if !zip_open(
@@ -1038,10 +1096,13 @@ pub(crate) unsafe fn zip_arc_unpack(
     ) {
         return false;
     }
-    kram_input_prefetch(&raw mut z.r#in, z.count);
+    kram_input_prefetch(&raw mut z.r#in, z.count.max(runs.len()));
     let mut ctx: ZipUnpackCtx = unsafe { core::mem::zeroed() };
     ctx.reader = &raw mut z;
     ctx.dir = output_dir_or_null;
+    ctx.runs = runs.as_mut_ptr();
+    ctx.run_count = runs.len();
+    parallel_entries(ctx.run_count, 32, false, par_zip_run, (&raw mut ctx).cast());
     let mut pos: usize = z.start;
     let mut files_ok: usize = 0;
     let mut remaining: usize = z.count;

@@ -201,7 +201,7 @@ type Mutex = pthread_mutex_t;
 #[cfg(target_os = "linux")]
 type Condition = pthread_cond_t;
 
-struct Gate<T = Queue> {
+pub(crate) struct Gate<T = Queue> {
     mutex: UnsafeCell<Mutex>,
     space: UnsafeCell<Condition>,
     ready: UnsafeCell<Condition>,
@@ -215,7 +215,7 @@ enum Event {
 }
 
 impl<T> Gate<T> {
-    fn new(state: T) -> Self {
+    pub(crate) fn new(state: T) -> Self {
         unsafe {
             Self {
                 mutex: UnsafeCell::new(core::mem::zeroed()),
@@ -227,7 +227,7 @@ impl<T> Gate<T> {
     }
 
     // Initialize in place, after the pipeline has reached its final address.
-    unsafe fn initialize(&self) -> bool {
+    pub(crate) unsafe fn initialize(&self) -> bool {
         #[cfg(windows)]
         {
             InitializeCriticalSection(self.mutex.get());
@@ -252,7 +252,7 @@ impl<T> Gate<T> {
         true
     }
 
-    unsafe fn destroy(&self) {
+    pub(crate) unsafe fn destroy(&self) {
         #[cfg(windows)]
         DeleteCriticalSection(self.mutex.get());
         #[cfg(target_os = "linux")]
@@ -263,7 +263,7 @@ impl<T> Gate<T> {
         }
     }
 
-    fn lock(&self) -> Locked<'_, T> {
+    pub(crate) fn lock(&self) -> Locked<'_, T> {
         unsafe {
             #[cfg(windows)]
             EnterCriticalSection(self.mutex.get());
@@ -285,10 +285,10 @@ impl<T> Gate<T> {
 
 // Waiting needs an exclusive borrow of the guard. Rust therefore cannot
 // keep a borrow of the queue across a wait that releases the lock.
-struct Locked<'a, T>(&'a Gate<T>);
+pub(crate) struct Locked<'a, T>(&'a Gate<T>);
 
 impl<T> Locked<'_, T> {
-    fn queue(&mut self) -> &mut T {
+    pub(crate) fn queue(&mut self) -> &mut T {
         unsafe { &mut *self.0.state.get() }
     }
 
@@ -385,7 +385,7 @@ type Produce = unsafe extern "C" fn(usize, *mut c_void, *mut u64, *mut c_void) -
 type Emit = unsafe extern "C" fn(usize, *mut c_void, *mut c_void) -> bool;
 type Cleanup = unsafe extern "C" fn(*mut c_void);
 
-struct Queue {
+pub(crate) struct Queue {
     next: usize,
     emitted: usize,
     bytes: u64,
