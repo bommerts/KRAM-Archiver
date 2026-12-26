@@ -3,6 +3,15 @@ const KRAM_MAX_FILES: u32 = 500000;
 const RAR5_BLOCK_TOKENS: u32 = 65536;
 const RAR5_HASH_BITS: i32 = 16;
 const RAR5_MAX_FILTERS: usize = 1024;
+// Longest RAR5 match, with the three bytes added for far distances.
+const RAR5_MAX_MATCH: usize = 4100;
+// Decoded bytes that may wait for a filter. A filter block is 4 MiB at most,
+// and the page it starts in waits as well.
+const RAR5_MAX_HELD: usize = (4 << 20) + 4096;
+// How much of a big entry is read, decoded and moved at a time.
+const RAR5_READ: usize = 2 << 20;
+const RAR5_STEP: usize = 512 << 10;
+const RAR5_SLIDE: usize = 2 << 20;
 const RAR4_WIN_SIZE: usize = 4_194_304;
 
 // Fast 64-bit MSB-first register-buffered bit reader. Valid unread bits live
@@ -203,6 +212,16 @@ impl RarBr {
         br
     }
 
+    // Bit position at which to fetch more bytes if the block goes on after
+    // the buffered ones. A symbol takes up to 12 bytes, a refill 8 more.
+    fn pause(&self) -> usize {
+        if self.start + self.bit_limit.div_ceil(8) <= self.end_pos {
+            self.bit_limit
+        } else {
+            (self.end_pos - self.start - 32) * 8
+        }
+    }
+
     #[inline(always)]
     fn refill(&mut self, src: &[u8]) {
         let byte = self.start + (self.bit_pos >> 3);
@@ -360,16 +379,18 @@ fn rar5_dist_to_slot(dist: u32) -> Rar5Slot {
     }
 }
 
-unsafe fn rar5_apply_filter(f: &Rar5Filter, buf: *mut u8, buf_len: usize) {
-    if f.block_start >= buf_len as u64 || f.block_len == 0u32 {
+// `buf` holds the bytes of the file from position `from` on.
+unsafe fn rar5_apply_filter(f: &Rar5Filter, buf: *mut u8, from: usize, buf_len: usize) {
+    let end: usize = from + buf_len;
+    if f.block_start >= end as u64 || f.block_len == 0u32 {
         return;
     }
     let start: usize = f.block_start as usize;
     let mut flen: usize = f.block_len as usize;
-    if start + flen > buf_len {
-        flen = buf_len - start;
+    if start + flen > end {
+        flen = end - start;
     }
-    let data: *mut u8 = buf.wrapping_add(start);
+    let data: *mut u8 = buf.wrapping_add(start - from);
     if f.r#type == 0 {
         // FILTER_DELTA
         let ch: usize = f.channels as usize;
@@ -545,6 +566,227 @@ fn rar5_read_filter_val(br: &mut RarBr, src: &[u8]) -> u32 {
     v
 }
 
+// Packed bytes of one entry. A small entry is in memory as a whole. A big one
+// passes through a fixed buffer, if need be in the middle of a block, because
+// a single block can hold 16 MiB.
+struct RarPacked {
+    buf: KramBuf,
+    input: *mut KramInput,
+    next: usize, // archive position of the first byte not read yet
+    left: usize, // bytes not read yet
+}
+
+impl RarPacked {
+    // Drop the bytes before `pos` and fill the buffer up again.
+    #[cold]
+    #[inline(never)]
+    unsafe fn refill(&mut self, pos: usize) -> bool {
+        let kept = self.buf.len - pos;
+        let mut n = self.buf.cap - kept;
+        // A file stream would read anything but whole pages in two parts.
+        n = if self.left > n { n & !4095 } else { self.left };
+        ptr::copy(self.buf.data.add(pos), self.buf.data, kept);
+        if !kram_input_read(self.input, self.next, self.buf.data.add(kept).cast(), n) {
+            return false;
+        }
+        self.next += n;
+        self.left -= n;
+        self.buf.len = kept + n;
+        true
+    }
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn VirtualAlloc(addr: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+    fn VirtualFree(addr: *mut u8, size: usize, kind: u32) -> i32;
+}
+
+// Address space for the largest window an entry may need. It gets memory only
+// as the window fills, so a header that claims a huge dictionary costs nothing.
+struct RarSpace(*mut u8);
+
+impl RarSpace {
+    unsafe fn reserve(size: usize) -> Self {
+        #[cfg(windows)]
+        {
+            const RESERVE: u32 = 0x2000;
+            const READ_WRITE: u32 = 4;
+            Self(VirtualAlloc(ptr::null_mut(), size, RESERVE, READ_WRITE))
+        }
+        // Linux adds the memory on first use.
+        #[cfg(target_os = "linux")]
+        Self(malloc(size).cast())
+    }
+
+    unsafe fn commit(&self, _from: usize, _to: usize) -> bool {
+        if self.0.is_null() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            const COMMIT: u32 = 0x1000;
+            const READ_WRITE: u32 = 4;
+            !VirtualAlloc(self.0.add(_from), _to - _from, COMMIT, READ_WRITE).is_null()
+        }
+        #[cfg(target_os = "linux")]
+        true
+    }
+}
+
+impl Drop for RarSpace {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.0.is_null() {
+            const RELEASE: u32 = 0x8000;
+            unsafe { VirtualFree(self.0, 0, RELEASE) };
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            free(self.0.cast());
+        }
+    }
+}
+
+// Where an entry is decoded to. Small entries, previews and solid archives
+// have a buffer for the whole file. A big entry has a window that moves along
+// the file: bytes are checked and written once they are final, and dropped
+// once no match can copy from them any more.
+struct Rar5Out {
+    data: *mut u8,
+    base: usize,  // where data starts in the file
+    limit: usize, // where the file ends in data
+    stop: usize,  // where decoding has to call advance
+    filters: alloc::vec::Vec<Rar5Filter>,
+    // Only windows use the rest.
+    space: RarSpace,
+    size: usize,  // bytes reserved
+    cap: usize,   // bytes with memory
+    saved: usize, // bytes checked and written
+    dict: usize,
+    copy: alloc::vec::Vec<u8>,
+    crc: u32,
+    fp: *mut _iobuf,
+}
+
+// Room for one dictionary and for new bytes behind it. Half a dictionary of
+// those keeps the moving cheap.
+fn rar5_window_size(entry: &RarEntry) -> usize {
+    let kept = entry.dict_size + (entry.dict_size / 2).max(RAR5_SLIDE);
+    (kept.max(RAR5_MAX_HELD) + RAR5_STEP + RAR5_MAX_MATCH).min(entry.unp_size as usize)
+}
+
+// The most memory one big entry can take: its window, the packed bytes, a
+// copy of the bytes that waited for a filter, and what a delta filter adds.
+fn rar5_big_cost(entry: &RarEntry) -> u64 {
+    let filtering = 2 * (RAR5_MAX_HELD + RAR5_STEP + RAR5_MAX_MATCH);
+    (rar5_window_size(entry) + RAR5_READ + filtering) as u64
+}
+
+impl Rar5Out {
+    fn whole(data: *mut u8, size: usize) -> Self {
+        Self {
+            data,
+            base: 0,
+            limit: size,
+            stop: size,
+            filters: alloc::vec::Vec::new(),
+            space: RarSpace(ptr::null_mut()),
+            size: 0,
+            cap: 0,
+            saved: 0,
+            dict: 0,
+            copy: alloc::vec::Vec::new(),
+            crc: 0,
+            fp: ptr::null_mut(),
+        }
+    }
+
+    unsafe fn window(entry: &RarEntry, fp: *mut _iobuf) -> Option<Self> {
+        let size = rar5_window_size(entry);
+        let space = RarSpace::reserve(size);
+        let mut out = Self {
+            space,
+            size,
+            dict: entry.dict_size,
+            fp,
+            ..Self::whole(ptr::null_mut(), entry.unp_size as usize)
+        };
+        out.data = out.space.0;
+        out.advance(0)?;
+        Some(out)
+    }
+
+    // Decoding got to `pos`. Check and write the bytes that are final.
+    unsafe fn save(&mut self, pos: usize) -> bool {
+        let mut end = pos;
+        if pos != self.limit {
+            // Whole pages keep the writes cheap.
+            end -= (self.base + pos) % 4096;
+            // A filter needs its whole block, and filters that overlap have
+            // to run together.
+            while let Some(f) = self.filters.iter().find(|f| {
+                let start = f.block_start as usize - self.base;
+                start < end && end < start + f.block_len as usize
+            }) {
+                end = f.block_start as usize - self.base;
+            }
+            if pos - end > RAR5_MAX_HELD {
+                return false;
+            }
+        }
+        let from = self.base + self.saved;
+        let len = end - self.saved;
+        let mut bytes = self.data.add(self.saved);
+        if self.filters.iter().any(|f| f.block_start < (from + len) as u64) {
+            // Later matches copy what was there before the filter.
+            self.copy.clear();
+            if self.copy.try_reserve_exact(len).is_err() {
+                return false;
+            }
+            ptr::copy_nonoverlapping(bytes, self.copy.as_mut_ptr(), len);
+            bytes = self.copy.as_mut_ptr();
+            for f in &self.filters {
+                rar5_apply_filter(f, bytes, from, len);
+            }
+            self.filters
+                .retain(|f| f.block_start >= (from + len) as u64);
+        }
+        self.saved = end;
+        self.crc = kram_crc32_update(self.crc, bytes, len);
+        self.fp.is_null() || len == 0 || fwrite(bytes.cast(), 1, len, self.fp) == len
+    }
+
+    // Make room for the next step and return the position it starts at.
+    #[cold]
+    #[inline(never)]
+    unsafe fn advance(&mut self, mut pos: usize) -> Option<usize> {
+        const ROOM: usize = RAR5_STEP + RAR5_MAX_MATCH;
+        if !self.save(pos) {
+            return None;
+        }
+        // Matches reach back one dictionary at most. Drop older bytes when
+        // there are enough of them to be worth the move, or no room is left.
+        let old = self.saved.min(pos.saturating_sub(self.dict));
+        if old >= (self.dict / 2).max(RAR5_SLIDE) || self.limit.min(pos + ROOM) > self.size {
+            ptr::copy(self.data.add(old), self.data, pos - old);
+            self.base += old;
+            self.limit -= old;
+            self.saved -= old;
+            pos -= old;
+        }
+        let need = self.limit.min(pos + ROOM);
+        if need > self.cap {
+            if need > self.size || !self.space.commit(self.cap, need) {
+                return None;
+            }
+            self.cap = need;
+        }
+        self.stop = self.limit.min(pos + RAR5_STEP);
+        Some(pos)
+    }
+}
+
 unsafe fn rar5_decompress(
     st: &mut Rar5DecState,
     packed: &KramBuf,
@@ -552,8 +794,61 @@ unsafe fn rar5_decompress(
     keep_history: bool,
     out: *mut KramBuf,
 ) -> bool {
-    let (src_ptr, src_len) = (packed.data, packed.len);
-    let (unp_size, dict_size, solid) = (entry.unp_size as usize, entry.dict_size, entry.is_solid);
+    let size = entry.unp_size as usize;
+    buf_reserve(out, size);
+    let mut packed = RarPacked {
+        buf: *packed,
+        input: ptr::null_mut(),
+        next: 0,
+        left: 0,
+    };
+    let mut whole = Rar5Out::whole((*out).data, size);
+    if !rar5_decode(st, &mut packed, entry, keep_history, &mut whole) {
+        return false;
+    }
+    for f in &whole.filters {
+        rar5_apply_filter(f, (*out).data, 0, size);
+    }
+    (*out).len = size;
+    true
+}
+
+// Decode a big entry through a window and return the checksum of the file.
+unsafe fn rar5_decompress_big(
+    st: &mut Rar5DecState,
+    input: *mut KramInput,
+    entry: &RarEntry,
+    fp: *mut _iobuf,
+) -> Option<u32> {
+    if entry.unp_size > isize::MAX as u64 {
+        return None;
+    }
+    let left = entry.comp_size as usize;
+    let cap = left.min(RAR5_READ);
+    let mut piece = alloc::vec::Vec::<u8>::new();
+    piece.try_reserve_exact(cap).ok()?;
+    let mut packed = RarPacked {
+        buf: KramBuf {
+            data: piece.as_mut_ptr(),
+            len: 0,
+            cap,
+        },
+        input,
+        next: entry.data_offset,
+        left,
+    };
+    let mut out = Rar5Out::window(entry, fp)?;
+    (rar5_decode(st, &mut packed, entry, false, &mut out) && out.save(out.limit)).then_some(out.crc)
+}
+
+unsafe fn rar5_decode(
+    st: &mut Rar5DecState,
+    packed: &mut RarPacked,
+    entry: &RarEntry,
+    keep_history: bool,
+    out: &mut Rar5Out,
+) -> bool {
+    let (dict_size, solid) = (entry.dict_size, entry.is_solid);
     if dict_size == 0 {
         return false;
     }
@@ -568,29 +863,27 @@ unsafe fn rar5_decompress(
         // Fresh state per independent entry. Filters run after match expansion.
         st.win_size = dict_size;
     }
-    buf_reserve(out, unp_size);
     let win_size = st.win_size;
     let win_mask = win_size - 1;
-    let src_slice = if src_len == 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(src_ptr, src_len)
-    };
-    let dst = core::slice::from_raw_parts_mut(
-        if unp_size == 0 {
-            core::ptr::NonNull::<core::mem::MaybeUninit<u8>>::dangling().as_ptr()
-        } else {
-            (*out).data.cast::<core::mem::MaybeUninit<u8>>()
-        },
-        unp_size,
-    );
+    let mut src_slice = packed.buf.bytes();
+    // Below `stop` there is room in `dst` for the longest match.
+    let dst = out.data;
+    let (mut limit, mut stop) = (out.limit, out.stop);
     let mut out_pos: usize = 0;
     let mut old_dist = if keep_history { st.old_dist } else { [0u32; 4] };
     let mut last_len = if keep_history { st.last_len } else { 0u32 };
     let mut win_pos = if keep_history { st.win_pos } else { 0usize };
-    let mut filters = alloc::vec::Vec::<Rar5Filter>::new();
     let mut pos: usize = 0;
-    while out_pos < unp_size && pos < src_len {
+    while out_pos < limit && (pos < src_slice.len() || packed.left != 0) {
+        // The header and the tables of a block fit in 4 KiB.
+        if packed.left != 0 && src_slice.len() - pos < 4096 {
+            if !packed.refill(pos) {
+                return false;
+            }
+            src_slice = packed.buf.bytes();
+            pos = 0;
+        }
+        let src_len = src_slice.len();
         if pos + 2usize > src_len {
             return false;
         }
@@ -616,7 +909,7 @@ unsafe fn rar5_decompress(
             return false;
         }
         pos += 2 + byte_cnt;
-        if bsize == 0 || bsize > src_len - pos {
+        if bsize == 0 || bsize > src_len - pos + packed.left {
             return false;
         }
         let last_block = (bflags & 64) != 0;
@@ -634,14 +927,38 @@ unsafe fn rar5_decompress(
         let ldd = st.ldd.assume_init_ref();
         let rd = st.rd.assume_init_ref();
         let win = st.win;
-        while br.bit_pos < br.bit_limit && out_pos < unp_size {
+        let mut pause = br.pause();
+        loop {
+            if br.bit_pos >= pause || out_pos >= stop {
+                if br.bit_pos >= br.bit_limit || out_pos >= limit {
+                    break;
+                }
+                if out_pos >= stop {
+                    let Some(moved) = out.advance(out_pos) else {
+                        return false;
+                    };
+                    (out_pos, limit, stop) = (moved, out.limit, out.stop);
+                }
+                if br.bit_pos >= pause {
+                    let (used, bits) = (br.bit_pos / 8, br.bit_pos % 8);
+                    if !packed.refill(pos + used) {
+                        return false;
+                    }
+                    src_slice = packed.buf.bytes();
+                    pos = 0;
+                    bsize -= used;
+                    br = RarBr::new(src_slice, pos, bsize, br.bit_limit - used * 8);
+                    br.consume(bits as u32);
+                    pause = br.pause();
+                }
+            }
             let sym = br.huff_decode(src_slice, ld);
             if sym < 0 || br.bit_pos > br.bit_limit {
                 return false;
             }
             if sym < 256 {
                 let b = sym as u8;
-                dst[out_pos].write(b);
+                *dst.add(out_pos) = b;
                 out_pos += 1;
                 if keep_history {
                     *win.add(win_pos) = b;
@@ -657,11 +974,11 @@ unsafe fn rar5_decompress(
                 } else {
                     0
                 };
-                if br.bit_pos > br.bit_limit || filters.len() >= RAR5_MAX_FILTERS {
+                if br.bit_pos > br.bit_limit || out.filters.len() >= RAR5_MAX_FILTERS {
                     return false;
                 }
-                filters.push(Rar5Filter {
-                    block_start: (out_pos + fstart as usize) as u64,
+                out.filters.push(Rar5Filter {
+                    block_start: (out.base + out_pos + fstart as usize) as u64,
                     block_len: flen,
                     r#type: ftype,
                     channels: fch,
@@ -742,17 +1059,17 @@ unsafe fn rar5_decompress(
                 if dist == 0 || dist as usize > win_size || mlen == 0 {
                     return false;
                 }
-                let length = (mlen as usize).min(unp_size - out_pos);
+                let length = (mlen as usize).min(limit - out_pos);
                 if keep_history {
                     for _ in 0..length {
                         let byte = *win.add(win_pos.wrapping_sub(dist as usize) & win_mask);
-                        dst[out_pos].write(byte);
+                        *dst.add(out_pos) = byte;
                         out_pos += 1;
                         *win.add(win_pos) = byte;
                         win_pos = (win_pos + 1) & win_mask;
                     }
                 } else {
-                    copy_match_raw(dst.as_mut_ptr().cast::<u8>(), out_pos, dist as usize, length);
+                    copy_match_raw(dst, out_pos, dist as usize, length);
                     out_pos += length;
                 }
             }
@@ -767,14 +1084,7 @@ unsafe fn rar5_decompress(
         st.old_dist = old_dist;
         st.last_len = last_len;
     }
-    (*out).len = out_pos;
-    if out_pos != unp_size {
-        return false;
-    }
-    for f in &filters {
-        rar5_apply_filter(f, (*out).data, out_pos);
-    }
-    true
+    out_pos == limit
 }
 
 #[inline(always)]
@@ -2405,8 +2715,21 @@ unsafe fn rar_crc_matches(ver: i32, e: *mut RarEntry, crc: u32) -> bool {
     false
 }
 
-unsafe fn rar_copy_stored(r#in: *mut KramInput, ver: i32, e: *mut RarEntry, path: *mut i8) -> bool {
-    if (*e).comp_size != (*e).unp_size {
+// An entry is big if a window takes less memory than the whole file would.
+fn rar5_is_big(e: &RarEntry) -> bool {
+    e.method != 0 && e.comp_size.saturating_add(e.unp_size) > rar5_big_cost(e)
+}
+
+// Write a stored entry, or a big compressed one, while reading it. The file
+// gets its name only after the checksum matched.
+unsafe fn rar_copy_entry(
+    r#in: *mut KramInput,
+    ver: i32,
+    e: *mut RarEntry,
+    big: Option<&mut Rar5DecState>,
+    path: *mut i8,
+) -> bool {
+    if big.is_none() && (*e).comp_size != (*e).unp_size {
         return false;
     }
     if !(*e).has_crc && path.is_null() {
@@ -2427,13 +2750,17 @@ unsafe fn rar_copy_stored(r#in: *mut KramInput, ver: i32, e: *mut RarEntry, path
         } else {
             file.fp
         };
-        let Some(crc) = read_stored(
-            r#in,
-            (*e).data_offset,
-            (*e).unp_size as usize,
-            fp,
-            (*e).has_crc,
-        ) else {
+        let crc = match big {
+            Some(st) => rar5_decompress_big(st, r#in, &*e, fp),
+            None => read_stored(
+                r#in,
+                (*e).data_offset,
+                (*e).unp_size as usize,
+                fp,
+                (*e).has_crc,
+            ),
+        };
+        let Some(crc) = crc else {
             break 'fail;
         };
         if !rar_crc_matches(ver, e, crc) {
@@ -2489,11 +2816,17 @@ unsafe fn rar_read_entry(
         && !dir.is_null()
         && (*e).unp_size <= BUFFERED_ENTRY_LIMIT
         && (*e).unp_size == (*e).comp_size;
-    if (*e).method == 0 && preview.is_null() && !buffered {
-        return rar_copy_stored(
+    // Solid entries need the history of the ones before them.
+    let big = ver == 5 && !keep_history && rar5_is_big(&*e);
+    if preview.is_null() && (big || (*e).method == 0 && !buffered) {
+        return rar_copy_entry(
             r#in,
             ver,
             e,
+            match decoder {
+                RarDecoder::V5(st5) if big => Some(st5),
+                _ => None,
+            },
             if !dir.is_null() {
                 dst.as_mut_ptr()
             } else {
@@ -2622,6 +2955,26 @@ unsafe extern "C" fn par_rar_unpack(i: usize, arg: *mut c_void) {
     *(*ctx).ok.add(i) = rc;
 }
 
+// How many of the next entries to work on together. A small entry counts with
+// all its bytes. A big one has a fixed cost, and never more of those are open
+// than there are workers. An entry over the budget runs by itself.
+fn rar_next_batch(entries: &[RarEntry], ver: i32, workers: u64, budget: u64) -> usize {
+    let (mut whole, mut big, mut most) = (0u64, 0u64, 0u64);
+    for (i, e) in entries.iter().enumerate() {
+        if ver == 5 && rar5_is_big(e) {
+            let cost = rar5_big_cost(e);
+            big += cost;
+            most = most.max(cost);
+        } else if e.method != 0 {
+            whole = whole.saturating_add(e.comp_size.saturating_add(e.unp_size));
+        }
+        if i != 0 && whole.saturating_add(big.min(most * workers)) > budget {
+            return i;
+        }
+    }
+    entries.len()
+}
+
 pub(crate) unsafe fn rar_arc_unpack(
     archive_path: *mut i8,
     output_dir_or_null: *mut i8,
@@ -2694,25 +3047,14 @@ pub(crate) unsafe fn rar_arc_unpack(
             return false;
         }
         // Non-solid entries can decode in memory-budgeted parallel batches.
+        const WORKERS: i32 = 12;
+        let workers = kram_cpu_count().clamp(1, WORKERS) as u64;
         let budget: u64 = kram_format_budget(192u32);
         {
             let mut first: usize = 0;
             while first < r.count {
-                let mut end: usize = first;
-                let mut bytes: u64 = 0;
-                'cycle4: while end < r.count {
-                    let e: *mut RarEntry = r.entries.wrapping_add(end);
-                    let cost = if (*e).method != 0 {
-                        (*e).comp_size.saturating_add((*e).unp_size)
-                    } else {
-                        0
-                    };
-                    if end != first && (bytes >= budget || cost > budget - bytes) {
-                        break 'cycle4;
-                    }
-                    bytes += cost;
-                    end += 1usize;
-                }
+                let rest = core::slice::from_raw_parts(r.entries.add(first), r.count - first);
+                let end: usize = first + rar_next_batch(rest, r.ver, workers, budget);
                 let mut ctx: RarUnpackCtx = RarUnpackCtx {
                     input: &raw mut r.input,
                     ver: r.ver,
@@ -2722,7 +3064,7 @@ pub(crate) unsafe fn rar_arc_unpack(
                 };
                 parallel_entries(
                     end - first,
-                    12,
+                    WORKERS,
                     !output_dir_or_null.is_null(),
                     par_rar_unpack,
                     ptr::from_mut(&mut ctx).cast(),
@@ -3139,6 +3481,214 @@ mod table_tests {
             let mut table = [7; 8];
             assert!(!decode(&[first, 0], &mut table).0);
             assert_eq!(table, [7; 8]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    fn noise(len: usize, mut seed: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(0x0019_660d).wrapping_add(0x3c6e_f35f);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn entry(comp_size: u64, unp_size: u64, dict_size: usize) -> RarEntry {
+        RarEntry {
+            comp_size,
+            unp_size,
+            dict_size,
+            method: 3,
+            ..unsafe { core::mem::zeroed() }
+        }
+    }
+
+    unsafe fn through_window(packed: &mut [u8], e: &RarEntry) -> Option<u32> {
+        let mut input: KramInput = core::mem::zeroed();
+        input.cache = packed.as_mut_ptr();
+        input.len = packed.len();
+        input.end = packed.len();
+        rar5_decompress_big(&mut Rar5DecState::new(), &mut input, e, ptr::null_mut())
+    }
+
+    unsafe fn as_a_whole(packed: &mut [u8], e: &RarEntry) -> Option<u32> {
+        let input = KramBuf {
+            data: packed.as_mut_ptr(),
+            len: packed.len(),
+            cap: packed.len(),
+        };
+        let mut out = KramBuf::EMPTY;
+        let ok = rar5_decompress(&mut Rar5DecState::new(), &input, e, false, &mut out);
+        let crc = ok.then(|| kram_crc32(out.data, out.len));
+        buf_free(&mut out);
+        crc
+    }
+
+    #[test]
+    fn window_and_whole_file_agree() {
+        // Copy from the far end of the dictionary. The content is longer than
+        // the window and its packed bytes take several reads.
+        const DICT: usize = 128 << 10;
+        let mut data = noise((11 << 20) + 5, 1);
+        for at in (DICT..data.len() - 5000).step_by(9001) {
+            let from = at - DICT + at % 3;
+            data.copy_within(from..from + 4000 + at % 1000, at);
+        }
+        let mut packed = Vec::new();
+        unsafe {
+            assert!(rar5_compress(
+                data.as_mut_ptr(),
+                data.len(),
+                0,
+                32,
+                0,
+                &mut packed,
+                ptr::null_mut(),
+            ));
+            assert!(packed.len() > 2 * RAR5_READ && packed.len() < data.len() / 3 * 2);
+            let e = entry(packed.len() as u64, data.len() as u64, DICT);
+            assert!(rar5_window_size(&e) < data.len());
+            let crc = Some(kram_crc32(data.as_mut_ptr(), data.len()));
+            assert_eq!(as_a_whole(&mut packed, &e), crc);
+            assert_eq!(through_window(&mut packed, &e), crc);
+            // Damage must have the same outcome too.
+            for i in 0..40 {
+                let at = packed.len() / 41 * (i + 1) + i;
+                packed[at] ^= 1 << (i % 8);
+                let found = through_window(&mut packed, &e);
+                assert_ne!(found, crc);
+                assert_eq!(found, as_a_whole(&mut packed, &e));
+                packed[at] ^= 1 << (i % 8);
+            }
+            for cut in [1, 2, 700_000, packed.len() - 1] {
+                let len = packed.len() - cut;
+                let short = entry(len as u64, data.len() as u64, DICT);
+                assert_eq!(through_window(&mut packed[..len], &short), None);
+            }
+        }
+    }
+
+    #[test]
+    fn filters_reach_across_steps() {
+        // Every other byte may start an x86 or an ARM call.
+        let mut raw = noise((13 << 20) + 77, 2);
+        for i in (0..raw.len()).step_by(2) {
+            raw[i] = 0xe8 + raw[i] % 4;
+        }
+        const MIB: u64 = 1 << 20;
+        let filters: Vec<Rar5Filter> = [
+            // The longest block, one right behind it, and tiny ones.
+            (0, 4 * MIB, 0, 3),
+            (4 * MIB, 65536, 1, 0),
+            (4 * MIB + 65536, 5, 2, 0),
+            (4 * MIB + 65541, 1, 0, 1),
+            // Unaligned, and longer than a step.
+            (5 * MIB + 4095, 4 * MIB, 2, 0),
+            // Two on the same bytes, a nested one and two that overlap.
+            (10 * MIB, 99_999, 3, 0),
+            (10 * MIB, 99_999, 0, 32),
+            (10 * MIB + 5, 77, 1, 0),
+            (11 * MIB + 1, 1_000_000, 0, 2),
+            (11 * MIB + 700_000, 1_000_000, 1, 0),
+            // Past the end of the file.
+            (13 * MIB, 4 * MIB, 0, 4),
+            (14 * MIB, 65536, 0, 1),
+        ]
+        .map(|(block_start, len, r#type, channels)| Rar5Filter {
+            block_start,
+            block_len: len as u32,
+            r#type,
+            channels,
+        })
+        .into();
+        let e = entry(1, raw.len() as u64, 128 << 10);
+        unsafe {
+            let mut expected = raw.clone();
+            for f in &filters {
+                rar5_apply_filter(f, expected.as_mut_ptr(), 0, expected.len());
+            }
+            let mut out = Rar5Out::window(&e, ptr::null_mut()).unwrap();
+            let (mut pos, mut declared) = (0, 0);
+            loop {
+                let (from, to) = (out.base + pos, out.base + out.stop);
+                while declared < filters.len() && filters[declared].block_start < to as u64 {
+                    out.filters.push(filters[declared]);
+                    declared += 1;
+                }
+                ptr::copy_nonoverlapping(raw[from..to].as_ptr(), out.data.add(pos), to - from);
+                pos = out.stop;
+                if pos == out.limit {
+                    break;
+                }
+                pos = out.advance(pos).unwrap();
+                // Matches need the bytes from before the filters.
+                let kept = core::slice::from_raw_parts(out.data, pos);
+                assert!(pos >= e.dict_size && kept == &raw[out.base..out.base + pos]);
+            }
+            assert!(out.base != 0 && out.cap <= rar5_window_size(&e));
+            assert!(out.save(pos));
+            assert_eq!(out.crc, kram_crc32(expected.as_mut_ptr(), expected.len()));
+
+            // No real filter holds back more than 4 MiB.
+            let mut out = Rar5Out::window(&e, ptr::null_mut()).unwrap();
+            out.filters.push(Rar5Filter {
+                block_start: 0,
+                block_len: 5 << 20,
+                r#type: 1,
+                channels: 0,
+            });
+            let mut pos = 0;
+            while let Some(next) = out.advance(pos) {
+                pos = out.stop.max(next);
+                assert!(pos < 5 << 20);
+            }
+        }
+    }
+
+    #[test]
+    fn huge_claims_take_no_memory() {
+        let mut packed = noise(5000, 3);
+        let e = entry(packed.len() as u64, 1 << 40, 2 << 30);
+        unsafe {
+            let out = Rar5Out::window(&e, ptr::null_mut()).unwrap();
+            assert!(out.size > 2 << 30 && out.cap == RAR5_STEP + RAR5_MAX_MATCH);
+            drop(out);
+            assert_eq!(through_window(&mut packed, &e), None);
+            let e = entry(packed.len() as u64, u64::MAX, 2 << 30);
+            assert_eq!(through_window(&mut packed, &e), None);
+        }
+    }
+
+    #[test]
+    fn batches_stay_in_the_memory_budget() {
+        const MIB: u64 = 1 << 20;
+        let next = |list: &[RarEntry], ver| rar_next_batch(list, ver, 12, 192 * MIB);
+        // A window for every worker fits, so there is no need to stop.
+        let big = entry(100 * MIB, 128 * MIB, 2 << 20);
+        assert!(12 * rar5_big_cost(&big) <= 192 * MIB);
+        assert_eq!(next(&[big; 40], 5), 40);
+        assert_eq!(rar_next_batch(&[big; 40], 5, 12, 32 * MIB), 2);
+        // RAR4 has no windows, and one entry always runs.
+        assert_eq!(next(&[big; 40], 4), 1);
+        assert_eq!(next(&[entry(MIB, 1 << 40, 1 << 30); 40], 5), 1);
+        let small = entry(MIB, 2 * MIB, 2 << 20);
+        assert_eq!(next(&[small; 100], 5), 64);
+        let rest = (192 * MIB - rar5_big_cost(&big)) / (3 * MIB);
+        let mixed = [[big; 1].as_slice(), &[small; 100]].concat();
+        assert_eq!(next(&mixed, 5), 1 + rest as usize);
+        // No batch is shorter than with whole files in memory.
+        for dict in 17..32 {
+            for size in 1..200 {
+                let e = entry(size * MIB / 2, size * MIB, 1 << dict);
+                let whole = 192 * MIB / (e.comp_size + e.unp_size);
+                assert!(next(&[e; 50], 5) as u64 >= whole.clamp(1, 50));
+            }
         }
     }
 }

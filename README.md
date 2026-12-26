@@ -54,6 +54,8 @@ Kram limits how much work it queues based on available memory. Large jobs switch
 
 A large single file that fits in one batch is written directly. For multi-batch jobs, leave room beside the output for up to twice the compressed size. Conversion also needs temporary room for the extracted files. The verification and comparison scripts use unique temporary directories and remove them when finished.
 
+Big files in RAR archives are checked and written while they are decoded, so each needs one and a half dictionaries plus up to 16 MiB of memory instead of room for the whole file. Files in solid RAR archives are still held whole.
+
 ## Optional NVIDIA support
 
 Kram dynamically loads the NVIDIA driver, NVRTC 12 with its built-ins, and cuBLASLt 12. On Windows the optional libraries can be placed in cuda_rt beside the executable. CPU operations work without them. Kram looks for a local snapshot of Qwen/Qwen2.5-0.5B by default. Install the matching model separately in the usual Hugging Face cache. No model or GPU library is included in the application binaries.
