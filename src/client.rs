@@ -24,11 +24,6 @@ macro_rules! engine_api {
 }
 include!("engine_api.rs");
 
-type Reader = c_void;
-use kram_reader_close as kram_preview_close;
-use kram_reader_current as kram_preview_current;
-use kram_reader_preview as kram_preview_krm;
-
 unsafe fn kram_arc_pack_multi(
     paths: &[*mut i8],
     output: *mut i8,

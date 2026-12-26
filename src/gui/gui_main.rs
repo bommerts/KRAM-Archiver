@@ -19,6 +19,7 @@ const LVN_ITEMCHANGED: u32 = (-101i32) as u32;
 const LVN_KEYDOWN: u32 = (-155i32) as u32;
 const KRAM_PATH_CAP: i32 = 4096;
 const MAX_PATH: i32 = 260;
+const PREVIEW_TIMER: usize = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -30,7 +31,7 @@ pub(crate) struct ViewRow {
     pub(crate) type_str: [i8; 24],
     // Only archive files borrow strings from the current listing. Disk
     // rows and synthesized folders own their name and full path together.
-    method: *mut i8,
+    entry: *mut KramListEntry,
     pub(crate) raw_size: u64,
     pub(crate) packed_size: u64,
     pub(crate) checksum: u32,
@@ -65,15 +66,19 @@ pub(crate) struct MenuTab {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct KrmPreview {
+pub(crate) struct ArchivePreview {
     pub(crate) archive: [i8; 4096],
     pub(crate) entry: [i8; 4096],
-    pub(crate) size: u64,
-    pub(crate) checksum: u32,
-    pub(crate) reader: *mut Reader,
+    pub(crate) at: KramPreviewAt,
+    pub(crate) session: *mut c_void,
     pub(crate) data: KramBuf,
     pub(crate) window: *mut HWND__,
-    pub(crate) ready: i32,
+    // The window signals wake to start a preview. The worker signals done
+    // once and then leaves everything above to the window again.
+    pub(crate) wake: *mut c_void,
+    pub(crate) done: *mut c_void,
+    pub(crate) clock: *mut c_void,
+    pub(crate) stop: i32,
     pub(crate) ok: bool,
 }
 
@@ -129,8 +134,9 @@ pub(crate) struct MainState {
     pub(crate) rc_insp_card: tagRECT,
     pub(crate) rc_status: tagRECT,
     pub(crate) preview_name: [i8; 1024],
-    pub(crate) preview: KrmPreview,
+    pub(crate) preview: ArchivePreview,
     pub(crate) preview_thread: *mut c_void,
+    pub(crate) preview_busy: bool,
     pub(crate) preview_timer: bool,
     pub(crate) discard_preview: bool,
     pub(crate) popout_pending: bool,
@@ -581,14 +587,14 @@ unsafe fn parent_dir_copy(path: *mut i8, out: *mut i8, cap: usize) {
 unsafe fn rows_clear(st: *mut MainState) {
     for i in 0..(*st).n_rows {
         let row = &*(*st).rows.add(i);
-        if row.method.is_null() {
+        if row.entry.is_null() {
             free(row.name.cast());
         }
     }
     (*st).n_rows = 0usize;
 }
 
-// A non-null method points into an entry owned by the archive listing.
+// A non-null entry is owned by the archive listing.
 unsafe fn rows_push(st: *mut MainState, r: *mut ViewRow) -> bool {
     if (*st).n_rows == (*st).cap_rows {
         let cap: usize = if (*st).cap_rows != 0 {
@@ -607,7 +613,7 @@ unsafe fn rows_push(st: *mut MainState, r: *mut ViewRow) -> bool {
         (*st).rows = rows;
         (*st).cap_rows = cap;
     }
-    if !(*r).method.is_null() {
+    if !(*r).entry.is_null() {
         *(*st).rows.add((*st).n_rows) = *r;
         (*st).n_rows += 1;
         return true;
@@ -681,10 +687,10 @@ unsafe fn sort_rows(st: *mut MainState, reverse_current: bool) {
         }
     };
     let method = |row: &ViewRow| {
-        if row.method.is_null() {
+        if row.entry.is_null() {
             cstr!("")
         } else {
-            row.method
+            (*row.entry).method.as_mut_ptr()
         }
     };
     // Sorting in place needs no temporary array and handles ordered lists
@@ -1199,8 +1205,10 @@ unsafe fn list_cell(st: *mut MainState, item: &mut tagLVITEMW) {
             };
             let _ = swprintf!(p, cap, wide!("%.1f%%"), pct);
         }
-        5 if !(*row).method.is_null() => gui_a2w((*row).method, p, cap as i32),
-        6 if !(*row).method.is_null() => {
+        5 if !(*row).entry.is_null() => {
+            gui_a2w((*(*row).entry).method.as_mut_ptr(), p, cap as i32)
+        }
+        6 if !(*row).entry.is_null() => {
             let _ = swprintf!(p, cap, wide!("%08X"), (*row).checksum);
         }
         _ => (),
@@ -1482,7 +1490,7 @@ unsafe fn reload_view(st: *mut MainState) {
                             } else {
                                 strcpy(&raw mut fr.type_str as *mut i8, cstr!("File"));
                             }
-                            fr.method = (*e).method.as_mut_ptr();
+                            fr.entry = e;
                             fr.raw_size = (*e).raw_size;
                             fr.packed_size = (*e).packed_size;
                             fr.checksum = (*e).checksum;
@@ -1688,7 +1696,7 @@ unsafe fn push_history(st: *mut MainState) {
     (*st).hist_len += 1;
 }
 
-unsafe fn clear_preview_file(p: *mut KrmPreview) {
+unsafe fn clear_preview_file(p: *mut ArchivePreview) {
     buf_free(&raw mut (*p).data);
     (*p).entry[0] = 0i8;
     (*p).ok = false;
@@ -1696,21 +1704,22 @@ unsafe fn clear_preview_file(p: *mut KrmPreview) {
 
 unsafe fn stop_preview_timer(st: *mut MainState) {
     if (*st).preview_timer {
-        KillTimer((*st).hwnd, 1usize);
+        KillTimer((*st).hwnd, PREVIEW_TIMER);
     }
     (*st).preview_timer = false;
 }
 
 unsafe fn close_archive_preview(st: *mut MainState) {
     (*st).popout_pending = false;
-    if !(*st).preview_thread.is_null() {
+    if (*st).preview_busy {
         (*st).discard_preview = true;
+        cancel_preview(st);
         return;
     }
     stop_preview_timer(st);
     (*st).discard_preview = false;
     clear_preview_file(&raw mut (*st).preview);
-    kram_preview_close(&raw mut (*st).preview.reader);
+    kram_preview_close(&raw mut (*st).preview.session);
 }
 
 unsafe fn nav_open_dir(st: *mut MainState, dir: *mut i8, record_hist: bool) {
@@ -1841,23 +1850,119 @@ unsafe fn inspector_visible(st: *mut MainState) -> bool {
     (*st).show_inspector && IsRectEmpty(&raw mut (*st).rc_inspector) == 0
 }
 
-unsafe extern "C" fn krm_preview_worker(arg: *mut c_void) -> u32 {
-    let p: *mut KrmPreview = arg.cast::<KrmPreview>();
-    let window: *mut HWND__ = (*p).window;
-    if !(*p).ok || !kram_preview_current((*p).reader, &raw mut (*p).archive as *mut i8) {
-        buf_free(&raw mut (*p).data);
-        (*p).ok = kram_preview_krm(
-            &raw mut (*p).reader,
+// One thread serves all previews. Starting a thread takes longer than most
+// previews do. The window waits for done, or gets the message later.
+unsafe extern "C" fn preview_worker(arg: *mut c_void) -> u32 {
+    let p: *mut ArchivePreview = arg.cast::<ArchivePreview>();
+    while WaitForSingleObject((*p).wake, u32::MAX) == 0 {
+        (*p).ok = kram_preview_read(
+            &raw mut (*p).session,
             &raw mut (*p).archive as *mut i8,
-            &raw mut (*p).entry as *mut i8,
-            (*p).size,
-            (*p).checksum,
+            &raw const (*p).at,
+            (*p).ok,
+            &raw const (*p).stop,
             &raw mut (*p).data,
         );
+        SetEvent((*p).done);
+        PostMessageW((*p).window, WM_KRAM_PREVIEW_READY, 0usize, 0isize);
     }
-    _InterlockedExchange(&raw mut (*p).ready, 1);
-    PostMessageW(window, WM_KRAM_PREVIEW_READY, 0usize, 0isize);
     0u32
+}
+
+// Hand the worker its own copy of everything about a row. The window can
+// replace the rows and the listing at any time.
+unsafe fn start_preview(st: *mut MainState, r: *mut ViewRow) -> bool {
+    let p: *mut ArchivePreview = &raw mut (*st).preview;
+    if (*st).preview_thread.is_null() {
+        (*p).window = (*st).hwnd;
+        for event in [&raw mut (*p).wake, &raw mut (*p).done] {
+            if (*event).is_null() {
+                *event = CreateEventW(ptr::null_mut(), 0, 0, ptr::null_mut());
+            }
+            if (*event).is_null() {
+                return false;
+            }
+        }
+        if (*p).clock.is_null() {
+            // High resolution, all access. Windows before 1803 has no such
+            // timer. Previews then work without the short wait.
+            (*p).clock =
+                CreateWaitableTimerExW(ptr::null_mut(), ptr::null_mut(), 2u32, 0x1f0003u32);
+        }
+        (*st).preview_thread = CreateThread(
+            ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
+            0usize,
+            Some(preview_worker),
+            p.cast::<c_void>(),
+            0u32,
+            ptr::null_mut::<u32>(),
+        );
+    }
+    if (*st).preview_thread.is_null() || strlen((*r).full_path) >= size_of::<[i8; 4096]>() {
+        return false;
+    }
+    strcpy(
+        &raw mut (*p).archive as *mut i8,
+        &raw mut (*st).arc_path as *mut i8,
+    );
+    strcpy(&raw mut (*p).entry as *mut i8, (*r).full_path);
+    (*p).at = KramPreviewAt {
+        fmt: (*st).listing.fmt,
+        stamp: (*st).listing.stamp,
+        data_end: (*st).listing.data_end,
+        entry: *(*r).entry,
+    };
+    (*p).at.entry.path = &raw mut (*p).entry as *mut i8;
+    (*p).stop = 0;
+    (*st).preview_busy = true;
+    SetEvent((*p).wake);
+    true
+}
+
+// Is the worker done? With wait it gets 8 ms to finish. A plain wait of 8 ms
+// ends at the next tick of the Windows clock, up to 16 ms later.
+unsafe fn preview_done(p: *mut ArchivePreview, wait: bool) -> bool {
+    let mut due: _LARGE_INTEGER = unsafe { core::mem::zeroed() };
+    due.QuadPart = -80_000i64; // from now, in units of 100 ns
+    if wait
+        && SetWaitableTimer((*p).clock, &raw mut due, 0, None, ptr::null_mut::<c_void>(), 0) != 0
+    {
+        let mut either: [*mut c_void; 2] = [(*p).done, (*p).clock];
+        return WaitForMultipleObjects(2u32, either.as_mut_ptr(), 0, u32::MAX) == 0;
+    }
+    WaitForSingleObject((*p).done, 0) == 0
+}
+
+// Nobody waits for this archive any more. The flag works between two reads.
+// The call also ends a read from a share that does not answer.
+unsafe fn cancel_preview(st: *mut MainState) {
+    _InterlockedExchange(&raw mut (*st).preview.stop, 1);
+    CancelSynchronousIo((*st).preview_thread);
+}
+
+// Is this the row that the worker got last? Names can repeat in an archive,
+// so the place of the entry has to match as well.
+unsafe fn is_previewed(st: *mut MainState, r: *mut ViewRow) -> bool {
+    let p: *mut ArchivePreview = &raw mut (*st).preview;
+    let (last, e) = (&raw const (*p).at.entry, (*r).entry);
+    !e.is_null()
+        && (*last).offset == (*e).offset
+        && (*last).raw_size == (*e).raw_size
+        && (*last).checksum == (*e).checksum
+        && strcmp(&raw mut (*p).entry as *mut i8, (*r).full_path) == 0
+        && strcmp(
+            &raw mut (*p).archive as *mut i8,
+            &raw mut (*st).arc_path as *mut i8,
+        ) == 0
+}
+
+// Only View reads a file of this size.
+unsafe fn show_large_file(st: *mut MainState) {
+    SetWindowTextW(
+        (*st).h_preview,
+        wide!("File is larger than 16 MB.\r\nClick 'View' to inspect on demand."),
+    );
+    InvalidateRect((*st).hwnd, &raw mut (*st).rc_inspector, 0);
 }
 
 unsafe fn preview_failed(st: *mut MainState) {
@@ -1865,6 +1970,7 @@ unsafe fn preview_failed(st: *mut MainState) {
     (*st).popout_pending = false;
     if inspector_visible(st) {
         SetWindowTextW((*st).h_preview, wide!("(Unable to preview file)"));
+        InvalidateRect((*st).hwnd, &raw mut (*st).rc_inspector, 0);
     }
     if popout {
         gui_msgbox(
@@ -1876,131 +1982,117 @@ unsafe fn preview_failed(st: *mut MainState) {
     }
 }
 
-// Only the current selection is pending. A short timer merges initial selection
-// changes and also covers completion messages missed during a modal dialog.
-unsafe fn service_krm_preview(st: *mut MainState) {
+// Only the current selection is pending. The timer covers completion messages
+// missed during a modal dialog.
+unsafe fn service_preview(st: *mut MainState) {
     // Already queued timer messages can arrive after KillTimer.
     if !(*st).preview_timer || IsWindowEnabled((*st).hwnd) == 0 {
         return;
     }
-    let p: *mut KrmPreview = &raw mut (*st).preview;
-    let mut finished: bool = false;
-    if !(*st).preview_thread.is_null() {
-        if _InterlockedCompareExchange(&raw mut (*p).ready, 0, 0) == 0 {
+    let p: *mut ArchivePreview = &raw mut (*st).preview;
+    let mut wait: bool = false;
+    let (r, valid) = loop {
+        let mut finished: bool = false;
+        if (*st).preview_busy {
+            if !preview_done(p, wait) {
+                if (*st).discard_preview {
+                    cancel_preview(st);
+                }
+                return;
+            }
+            (*st).preview_busy = false;
+            if (*st).discard_preview {
+                clear_preview_file(p);
+                kram_preview_close(&raw mut (*p).session);
+                (*st).discard_preview = false;
+            } else {
+                // A stopped preview says nothing about its entry.
+                finished = (*p).ok || (*p).stop == 0;
+            }
+        }
+        let sel: i32 =
+            SendMessageW((*st).h_list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED) as i32;
+        let r: *mut ViewRow = if sel >= 0 && (sel as usize) < (*st).n_rows {
+            (*st).rows.wrapping_offset(sel as isize)
+        } else {
+            ptr::null_mut::<ViewRow>()
+        };
+        if r.is_null()
+            || (*r).entry.is_null()
+            || (*r).raw_size > (256u32 * 1024u32 * 1024u32) as u64
+            || !(*st).popout_pending
+                && (!inspector_visible(st)
+                    || (*r).raw_size > (16u32 * 1024u32 * 1024u32) as u64)
+        {
+            stop_preview_timer(st);
+            (*st).popout_pending = false;
+            clear_preview_file(p);
             return;
         }
-        CloseHandle((*st).preview_thread);
-        (*st).preview_thread = ptr::null_mut::<c_void>();
-        if (*st).discard_preview {
-            clear_preview_file(p);
-            kram_preview_close(&raw mut (*p).reader);
-            (*st).discard_preview = false;
-        } else {
-            finished = true;
+        // A failed decode for this selection must not automatically retry.
+        let same: bool = is_previewed(st, r);
+        if same && finished {
+            break (r, (*p).ok);
         }
-    }
-    let sel: i32 = SendMessageW((*st).h_list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED) as i32;
-    let r: *mut ViewRow = if sel >= 0 && (sel as usize) < (*st).n_rows {
-        (*st).rows.wrapping_offset(sel as isize)
-    } else {
-        ptr::null_mut::<ViewRow>()
-    };
-    let popout: bool = (*st).popout_pending;
-    if r.is_null()
-        || !(*r).is_archive_entry
-        || (*st).listing.fmt != ARC_FMT_KRM
-        || (*r).kind == ROW_DIR
-        || (*r).kind == ROW_PARENT
-        || (*r).raw_size > (256u32 * 1024u32 * 1024u32) as u64
-        || !popout && (!inspector_visible(st) || (*r).raw_size > (16u32 * 1024u32 * 1024u32) as u64)
-    {
-        stop_preview_timer(st);
-        (*st).popout_pending = false;
-        clear_preview_file(p);
-        return;
-    }
-    let same: bool = strcmp(&raw mut (*p).entry as *mut i8, (*r).full_path) == 0
-        && strcmp(
-            &raw mut (*p).archive as *mut i8,
-            &raw mut (*st).arc_path as *mut i8,
-        ) == 0
-        && (*p).size == (*r).raw_size
-        && (*p).checksum == (*r).checksum;
-    let valid: bool = finished && same && (*p).ok && (*p).data.len == (*r).raw_size as usize;
-    // A failed decode for this selection must not automatically retry.
-    if !same || !finished {
         if !same {
             clear_preview_file(p);
         }
-        strcpy(
-            &raw mut (*p).archive as *mut i8,
-            &raw mut (*st).arc_path as *mut i8,
-        );
-        if strlen((*r).full_path) < size_of::<[i8; 4096]>() {
-            strcpy(&raw mut (*p).entry as *mut i8, (*r).full_path);
-            (*p).size = (*r).raw_size;
-            (*p).checksum = (*r).checksum;
-            (*p).window = (*st).hwnd;
-            _InterlockedExchange(&raw mut (*p).ready, 0);
-            (*st).preview_thread = CreateThread(
-                ptr::null_mut::<_SECURITY_ATTRIBUTES>(),
-                0usize,
-                Some(krm_preview_worker),
-                p.cast::<c_void>(),
-                0u32,
-                ptr::null_mut::<u32>(),
-            );
-            if !(*st).preview_thread.is_null() {
-                return;
-            }
+        if !start_preview(st, r) {
+            break (r, false);
         }
-    }
+        // Most previews are ready in a few milliseconds. Wait that long, so
+        // that the pane changes only once. Large files take longer anyway.
+        wait = (*r).raw_size < (4u32 * 1024u32 * 1024u32) as u64;
+    };
     stop_preview_timer(st);
     if !valid {
         clear_preview_file(p);
-        kram_preview_close(&raw mut (*p).reader);
         preview_failed(st);
         return;
     }
+    let popout: bool = (*st).popout_pending;
     (*st).popout_pending = false;
-    if inspector_visible(st) && (*p).data.len <= (16u32 * 1024u32 * 1024u32) as usize {
-        render_live_preview(st, &raw mut (*p).data);
+    if inspector_visible(st) {
+        if (*r).raw_size <= (16u32 * 1024u32 * 1024u32) as u64 {
+            render_live_preview(st, &raw mut (*p).data);
+        } else {
+            show_large_file(st);
+        }
     }
     if popout {
         // Keep the dialog's bytes alive even if its modal message loop
         // processes a navigation or a refresh. Cache only small entries.
         let mut shown: KramBuf = (*p).data;
         buf_init(&raw mut (*p).data);
-        if shown.len > (16u32 * 1024u32 * 1024u32) as usize {
-            clear_preview_file(p);
-        }
+        (*p).ok = false;
         gui_show_preview_dialog((*st).hwnd, (*r).name, shown.data, shown.len);
-        if (*st).preview_thread.is_null() && (*p).ok {
+        if !(*st).preview_busy
+            && !(*p).ok
+            && (*p).entry[0] != 0
+            && shown.len <= (16u32 * 1024u32 * 1024u32) as usize
+        {
             (*p).data = shown;
+            (*p).ok = true;
         } else {
             buf_free(&raw mut shown);
         }
     }
 }
 
-unsafe fn request_krm_preview(st: *mut MainState, r: *mut ViewRow, popout: bool) {
-    let show_loading: bool =
-        inspector_visible(st) && (*r).raw_size <= (16u32 * 1024u32 * 1024u32) as u64;
+unsafe fn request_preview(st: *mut MainState, popout: bool) {
     (*st).popout_pending = popout;
-    if (*st).preview_thread.is_null() {
-        (*st).preview_timer = SetTimer((*st).hwnd, 1usize, 35u32, None) != 0usize;
+    if !(*st).preview_busy {
+        (*st).preview_timer = SetTimer((*st).hwnd, PREVIEW_TIMER, 35u32, None) != 0usize;
         if !(*st).preview_timer {
             preview_failed(st);
             return;
         }
-        if popout || !(*st).preview.reader.is_null() {
-            service_krm_preview(st);
-            if (*st).preview_thread.is_null() {
-                return;
-            }
+        service_preview(st);
+        if !(*st).preview_timer {
+            return;
         }
     }
-    if show_loading {
+    if inspector_visible(st) {
         SetWindowTextW((*st).h_preview, wide!("Loading preview..."));
         InvalidateRect((*st).hwnd, &raw mut (*st).rc_inspector, 0);
     }
@@ -2009,18 +2101,16 @@ unsafe fn request_krm_preview(st: *mut MainState, r: *mut ViewRow, popout: bool)
 unsafe fn update_live_preview(st: *mut MainState) {
     (*st).popout_pending = false;
     let sel: i32 = SendMessageW((*st).h_list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED) as i32;
-    if (*st).preview_thread.is_null() {
+    let same: bool = sel >= 0
+        && (sel as usize) < (*st).n_rows
+        && is_previewed(st, (*st).rows.wrapping_offset(sel as isize));
+    if !(*st).preview_busy {
         stop_preview_timer(st);
-        if (*st).preview.ok
-            && (sel < 0
-                || sel as usize >= (*st).n_rows
-                || strcmp(
-                    &raw mut (*st).preview.entry as *mut i8,
-                    (*(*st).rows.wrapping_offset(sel as isize)).full_path,
-                ) != 0)
-        {
+        if !same {
             clear_preview_file(&raw mut (*st).preview);
         }
+    } else if !same {
+        _InterlockedExchange(&raw mut (*st).preview.stop, 1);
     }
     if !inspector_visible(st) {
         return;
@@ -2052,41 +2142,29 @@ unsafe fn update_live_preview(st: *mut MainState) {
         (*r).name
     );
     if (*r).raw_size > (16u32 * 1024u32 * 1024u32) as u64 {
-        SetWindowTextW(
-            (*st).h_preview,
-            wide!("File is larger than 16 MB.\r\nClick 'View' to inspect on demand."),
-        );
-        InvalidateRect((*st).hwnd, &raw mut (*st).rc_inspector, 0);
+        show_large_file(st);
         return;
     }
-    if (*r).is_archive_entry && (*st).listing.fmt == ARC_FMT_KRM {
-        request_krm_preview(st, r, false);
+    if (*r).is_archive_entry {
+        request_preview(st, false);
         return;
     }
     let mut data: KramBuf = unsafe { core::mem::zeroed() };
     let mut ok: bool = false;
-    if (*r).is_archive_entry {
-        ok = kram_arc_extract_one(
-            &raw mut (*st).arc_path as *mut i8,
-            (*r).full_path,
-            &raw mut data,
-        );
-    } else {
-        // Read first 64 KB directly for instant disk preview
-        let fp: *mut _iobuf = kram_open_read((*r).full_path);
-        if !fp.is_null() {
-            let cap: usize = if (*r).raw_size > 65536u64 {
-                65536usize
-            } else {
-                (*r).raw_size as usize
-            };
-            buf_init_cap(&raw mut data, cap);
-            if cap > 0usize {
-                data.len = fread(data.data.cast::<c_void>(), 1usize, cap, fp);
-            }
-            fclose(fp);
-            ok = true;
+    // Read first 64 KB directly for instant disk preview
+    let fp: *mut _iobuf = kram_open_read((*r).full_path);
+    if !fp.is_null() {
+        let cap: usize = if (*r).raw_size > 65536u64 {
+            65536usize
+        } else {
+            (*r).raw_size as usize
+        };
+        buf_init_cap(&raw mut data, cap);
+        if cap > 0usize {
+            data.len = fread(data.data.cast::<c_void>(), 1usize, cap, fp);
         }
+        fclose(fp);
+        ok = true;
     }
     if ok {
         render_live_preview(st, &raw mut data);
@@ -2674,22 +2752,13 @@ unsafe fn action_quick_view_selected(st: *mut MainState) {
         );
         return;
     }
-    if (*r).is_archive_entry && (*st).listing.fmt == ARC_FMT_KRM {
-        request_krm_preview(st, r, true);
+    if (*r).is_archive_entry {
+        request_preview(st, true);
         return;
     }
     let mut data: KramBuf = unsafe { core::mem::zeroed() };
     buf_init(&raw mut data);
-    let ok: bool = (if (*r).is_archive_entry {
-        kram_arc_extract_one(
-            &raw mut (*st).arc_path as *mut i8,
-            (*r).full_path,
-            &raw mut data,
-        ) as i32
-    } else {
-        kram_read_file((*r).full_path, &raw mut data) as i32
-    }) != 0;
-    if !ok {
+    if !kram_read_file((*r).full_path, &raw mut data) {
         buf_free(&raw mut data);
         gui_msgbox(
             (*st).hwnd,
@@ -5816,14 +5885,14 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             return 0isize;
         }
         WM_KRAM_PREVIEW_READY => {
-            if !(*st).preview_thread.is_null() {
-                service_krm_preview(st);
+            if (*st).preview_busy {
+                service_preview(st);
             }
             return 0isize;
         }
         WM_TIMER => {
-            if wp == 1usize {
-                service_krm_preview(st);
+            if wp == PREVIEW_TIMER {
+                service_preview(st);
             }
         }
         WM_SIZE => {
@@ -6697,10 +6766,18 @@ pub(crate) unsafe fn run_desktop(
         TranslateMessage(&raw mut msg);
         DispatchMessageW(&raw mut msg);
     }
-    if !state.preview_thread.is_null() {
-        WaitForSingleObject(state.preview_thread, u32::MAX);
-        CloseHandle(state.preview_thread);
-        state.preview_thread = ptr::null_mut::<c_void>();
+    // Give a running preview a moment to stop. It can also hang on a share
+    // that is gone, or still decode one large block. End the process then:
+    // the worker is using memory and stdio locks, so a normal exit is unsafe.
+    let mut tries = 0;
+    while state.preview_busy {
+        cancel_preview(&raw mut state);
+        if WaitForSingleObject(state.preview.done, 25) == 0 {
+            state.preview_busy = false;
+        } else if tries == 10 {
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+        tries += 1;
     }
     close_archive_preview(&raw mut state);
     rows_clear(&raw mut state);

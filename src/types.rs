@@ -181,12 +181,28 @@ pub(crate) struct KramInList {
     pub(crate) cap: usize,
 }
 
+// Tells whether an archive is still the file that was read before.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) volume: u64,
+    pub(crate) file: u64,
+    pub(crate) size: u64,
+    pub(crate) modified: u64,
+    pub(crate) changed: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct KramListEntry {
     pub(crate) path: *mut i8,
     pub(crate) raw_size: u64,
     pub(crate) packed_size: u64,
+    // Where the entry is. This is its number in a KRAM manifest, the local
+    // header in a ZIP, and the packed data in a RAR or ARJ.
+    pub(crate) offset: u64,
+    // The remaining header fields of a ZIP, RAR or ARJ entry.
+    pub(crate) how: u32,
     pub(crate) checksum: u32,
     pub(crate) method: [i8; 24],
     pub(crate) is_dir: bool,
@@ -216,6 +232,21 @@ pub(crate) struct KramArcListing {
     pub(crate) n_buckets: usize,
     // When present, all entry names are slices of this one allocation.
     pub(crate) paths: *mut i8,
+    // The listed file. All zero when Windows cannot identify it.
+    pub(crate) stamp: FileStamp,
+    // ZIP entries must end before the central directory starts.
+    pub(crate) data_end: u64,
+}
+
+// One listed entry, copied for the preview thread. The desktop can drop or
+// replace the listing while that thread is still working.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct KramPreviewAt {
+    pub(crate) fmt: i32,
+    pub(crate) stamp: FileStamp,
+    pub(crate) data_end: u64,
+    pub(crate) entry: KramListEntry,
 }
 
 #[repr(C)]
@@ -254,6 +285,8 @@ pub(crate) struct KramInput {
     pub(crate) cache: *mut u8,
     #[cfg(windows)]
     pub(crate) offsets: ReadHandle,
+    // Set for a preview only. Reads fail once the value is not zero.
+    pub(crate) stop: *const i32,
 }
 
 // Wire integers can start at any byte boundary. The caller has already

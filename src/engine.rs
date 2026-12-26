@@ -59,6 +59,8 @@ use fmt_rar::*;
 #[path = "formats/fmt_arj.rs"]
 mod fmt_arj;
 use fmt_arj::*;
+mod preview;
+use preview::*;
 #[path = "neural/neural_internal.rs"]
 mod neural_internal;
 use neural_internal::*;

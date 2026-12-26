@@ -12,8 +12,12 @@ pub(crate) struct HuffNode {
 }
 
 pub(crate) unsafe fn kram_input_open(input: *mut KramInput, path: *mut i8) -> bool {
+    kram_input_open_file(input, kram_open_read(path))
+}
+
+// Takes over the file and closes it on failure.
+pub(crate) unsafe fn kram_input_open_file(input: *mut KramInput, file: *mut _iobuf) -> bool {
     *input = core::mem::zeroed();
-    let file = kram_open_read(path);
     if file.is_null() {
         return false;
     }
@@ -64,6 +68,9 @@ pub(crate) unsafe fn kram_input_read(
         ptr::copy_nonoverlapping(source.cache.add(offset - source.first), dst.cast(), n);
         return true;
     }
+    if !source.stop.is_null() {
+        return read_unless_stopped(source, offset, dst.cast(), n);
+    }
     #[cfg(windows)]
     if !source.offsets.is_null() && read_at(source.offsets, offset as u64, dst.cast(), n) {
         return true;
@@ -77,6 +84,29 @@ pub(crate) unsafe fn kram_input_read(
         && _fread_nolock(dst, 1, n, source.fp) == n;
     _unlock_file(source.fp);
     ok
+}
+
+// The desktop sets this flag when nobody waits for a preview any more.
+pub(crate) unsafe fn kram_stopped(stop: *const i32) -> bool {
+    use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
+    !stop.is_null() && AtomicI32::from_ptr(stop.cast_mut()).load(Relaxed) != 0
+}
+
+// A slow share can need seconds for one large entry. Read it in steps, so
+// that a preview can end between them.
+unsafe fn read_unless_stopped(source: &KramInput, offset: usize, dst: *mut u8, n: usize) -> bool {
+    if _fseeki64(source.fp, offset as i64, 0) != 0 {
+        return false;
+    }
+    let mut done = 0;
+    while done < n {
+        let step = (n - done).min(1 << 20);
+        if kram_stopped(source.stop) || fread(dst.add(done).cast(), 1, step, source.fp) != step {
+            return false;
+        }
+        done += step;
+    }
+    true
 }
 
 pub(crate) unsafe fn kram_input_view(input: *mut KramInput, offset: usize, n: usize) -> *mut u8 {
@@ -1377,14 +1407,24 @@ pub(crate) unsafe fn kram_arc_listing_free(lst: *mut KramArcListing) {
 
 pub(crate) unsafe fn kram_arc_list(archive_path: *mut i8, out: *mut KramArcListing) -> bool {
     memset(out.cast::<c_void>(), 0, size_of::<KramArcListing>());
-    let fmt: i32 = arc_fmt_from_file(archive_path);
-    match fmt {
+    let fp = kram_open_read(archive_path);
+    if fp.is_null() {
+        return false;
+    }
+    let fmt: i32 = detect_format(archive_path, fp);
+    // Identify the file before its directory is read. If it changes in the
+    // meantime, no preview will trust the positions in this listing.
+    let stamp = file_stamp(fp);
+    fclose(fp);
+    let ok = match fmt {
         ARC_FMT_KRM => kram_list_krm(archive_path, out),
         ARC_FMT_ZIP => zip_arc_list(archive_path, out),
         ARC_FMT_RAR => rar_arc_list(archive_path, out),
         ARC_FMT_ARJ => arj_arc_list(archive_path, out),
         _ => false,
-    }
+    };
+    (*out).stamp = stamp.unwrap_or_default();
+    ok
 }
 
 pub(crate) unsafe fn kram_arc_extract_one(

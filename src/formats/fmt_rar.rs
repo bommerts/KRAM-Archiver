@@ -1,4 +1,5 @@
 use crate::*;
+use alloc::boxed::Box;
 const KRAM_MAX_FILES: u32 = 500000;
 const RAR5_BLOCK_TOKENS: u32 = 65536;
 const RAR5_HASH_BITS: i32 = 16;
@@ -2333,6 +2334,19 @@ unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
         );
         return false;
     }
+    if rar_read_headers(r) {
+        return true;
+    }
+    fprintf!(
+        error_stream(),
+        cstr!("Error: invalid RAR archive: %s\n"),
+        path
+    );
+    rar_close(r);
+    false
+}
+
+unsafe fn rar_read_headers(r: *mut RarReader) -> bool {
     let scan: usize = if (*r).input.len > 65536usize {
         65536usize
     } else {
@@ -2381,12 +2395,6 @@ unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
             }
         }
     }
-    fprintf!(
-        error_stream(),
-        cstr!("Error: invalid RAR archive: %s\n"),
-        path
-    );
-    rar_close(r);
     false
 }
 
@@ -2889,6 +2897,9 @@ pub(crate) unsafe fn rar_arc_list(archive_path: *mut i8, out: *mut KramArcListin
                     (*r.entries.wrapping_add(i)).comp_size;
                 (*(*out).entries.wrapping_add(i)).checksum = (*r.entries.wrapping_add(i)).crc32;
                 (*(*out).entries.wrapping_add(i)).is_dir = (*r.entries.wrapping_add(i)).is_dir;
+                (*(*out).entries.wrapping_add(i)).offset =
+                    (*r.entries.wrapping_add(i)).data_offset as u64;
+                (*(*out).entries.wrapping_add(i)).how = rar_how(&*r.entries.wrapping_add(i), r.ver);
                 if (*r.entries.wrapping_add(i)).method == 0 {
                     snprintf!(
                         &raw mut (*(*out).entries.wrapping_add(i)).method as *mut i8,
@@ -2912,6 +2923,193 @@ pub(crate) unsafe fn rar_arc_list(archive_path: *mut i8, out: *mut KramArcListin
     }
     rar_close(&raw mut r);
     true
+}
+
+const RAR_HAS_CRC: u32 = 1 << 21;
+const RAR_SOLID: u32 = 1 << 22;
+const RAR_ENCRYPTED: u32 = 1 << 23;
+const RAR_V5: u32 = 1 << 24;
+
+// The method, version and dictionary size (a power of two) share a word.
+fn rar_how(e: &RarEntry, ver: i32) -> u32 {
+    let flag = |set: bool, bit: u32| if set { bit } else { 0 };
+    u32::from(e.method)
+        | u32::from(e.unp_ver) << 8
+        | e.dict_size.trailing_zeros() << 16
+        | flag(e.has_crc, RAR_HAS_CRC)
+        | flag(e.is_solid, RAR_SOLID)
+        | flag(e.is_encrypted, RAR_ENCRYPTED)
+        | flag(ver == 5, RAR_V5)
+}
+
+// Read a listed file of up to 256 MiB without its header. Only a solid one
+// needs the files before it.
+pub(crate) unsafe fn rar_read_listed(
+    solid: &mut Option<Box<RarSolid>>,
+    input: *mut KramInput,
+    item: &KramListEntry,
+    out: *mut KramBuf,
+) -> bool {
+    if item.how & RAR_SOLID != 0 {
+        return rar_read_solid(solid, input, item, out);
+    }
+    let mut e = RarEntry {
+        name: item.path,
+        comp_size: item.packed_size,
+        unp_size: item.raw_size,
+        crc32: item.checksum,
+        data_offset: item.offset as usize,
+        method: item.how as u8,
+        unp_ver: (item.how >> 8) as u8,
+        dict_size: 1 << (item.how >> 16 & 31),
+        has_crc: item.how & RAR_HAS_CRC != 0,
+        is_dir: false,
+        is_solid: false,
+        is_encrypted: item.how & RAR_ENCRYPTED != 0,
+    };
+    if e.unp_size > 256 << 20 {
+        return false;
+    }
+    let (mut st4, mut st5);
+    let decoder = if item.how & RAR_V5 != 0 {
+        st5 = Rar5DecState::new();
+        RarDecoder::V5(&mut st5)
+    } else {
+        st4 = Rar4DecState::new();
+        RarDecoder::V4(&mut st4)
+    };
+    rar_read_entry(input, &raw mut e, decoder, false, ptr::null_mut(), out)
+}
+
+// The headers and decoder of a solid archive. The next preview goes on from
+// here instead of unpacking everything before its file again.
+pub(crate) struct RarSolid {
+    r: RarReader,
+    st5: Rar5DecState,
+    st4: Rar4DecState,
+    // The dictionary has every file before this one. usize::MAX means that it
+    // cannot be used.
+    next: usize,
+    header_bytes: usize,
+}
+
+impl RarSolid {
+    unsafe fn reset_decoder(&mut self) {
+        free(self.st5.win.cast());
+        free(self.st4.win.cast());
+        self.st5 = Rar5DecState::new();
+        self.st4 = Rar4DecState::new();
+        self.next = usize::MAX;
+    }
+
+    unsafe fn read(&mut self, item: &KramListEntry, stop: *const i32, out: *mut KramBuf) -> bool {
+        let entries = core::slice::from_raw_parts_mut(self.r.entries, self.r.count);
+        let Some(target) = entries
+            .iter()
+            .position(|e| !e.is_dir && e.data_offset as u64 == item.offset)
+        else {
+            return false;
+        };
+        // Rewind to the entry that starts the chain, unless the decoder is
+        // already somewhere between there and the wanted entry.
+        let mut first = target;
+        while first > 0 && (entries[first].is_dir || entries[first].is_solid) {
+            first -= 1;
+        }
+        if self.next > first && self.next <= target {
+            first = self.next;
+        } else {
+            self.reset_decoder();
+        }
+        for (i, e) in entries.iter_mut().enumerate().take(target + 1).skip(first) {
+            if e.is_dir {
+                continue;
+            }
+            // A preview that ends between two entries can be continued.
+            if kram_stopped(stop) {
+                self.next = i;
+                return false;
+            }
+            self.next = usize::MAX;
+            let mut data = KramBuf::EMPTY;
+            let decoder = if self.r.ver == 5 {
+                RarDecoder::V5(&mut self.st5)
+            } else {
+                RarDecoder::V4(&mut self.st4)
+            };
+            if e.unp_size > 256 << 20
+                || !rar_read_entry(
+                    &raw mut self.r.input,
+                    e,
+                    decoder,
+                    true,
+                    ptr::null_mut(),
+                    &raw mut data,
+                )
+            {
+                return false;
+            }
+            self.next = i + 1;
+            if i == target {
+                *out = data;
+                return true;
+            }
+            buf_free(&raw mut data);
+        }
+        false
+    }
+}
+
+impl Drop for RarSolid {
+    fn drop(&mut self) {
+        unsafe {
+            self.reset_decoder();
+            rar_close(&raw mut self.r);
+        }
+    }
+}
+
+unsafe fn rar_read_solid(
+    solid: &mut Option<Box<RarSolid>>,
+    input: *mut KramInput,
+    item: &KramListEntry,
+    out: *mut KramBuf,
+) -> bool {
+    let known = solid.is_some();
+    let s = solid.get_or_insert_with(|| {
+        Box::new(RarSolid {
+            r: core::mem::zeroed(),
+            st5: Rar5DecState::new(),
+            st4: Rar4DecState::new(),
+            next: usize::MAX,
+            header_bytes: 0,
+        })
+    });
+    // Borrow the open file for this call only.
+    s.r.input = *input;
+    let mut ok = known || rar_read_headers(&raw mut s.r) && s.r.count != 0;
+    if ok && !known {
+        s.header_bytes = core::slice::from_raw_parts(s.r.entries, s.r.count)
+            .iter()
+            .map(|e| size_of::<RarEntry>() + strlen(e.name) + 1)
+            .sum();
+    }
+    if ok {
+        // Finish an entry once it is started. Its data is needed for the next
+        // preview as well.
+        s.r.input.stop = ptr::null();
+        ok = s.read(item, (*input).stop, out);
+    }
+    s.r.input = core::mem::zeroed();
+    let window = if s.r.ver == 5 {
+        s.st5.win_size
+    } else {
+        RAR4_WIN_SIZE
+    };
+    if s.next == usize::MAX || (s.header_bytes + window) as u64 > kram_preview_limit() {
+        *solid = None;
+    }
+    ok
 }
 
 pub(crate) unsafe fn rar_arc_extract_one(
@@ -3116,6 +3314,198 @@ mod table_tests {
         let mut over = alloc::vec::Vec::new();
         assert!(!rar5_emit_block(&mut over, exact_size, &toks, true));
         assert!(over.is_empty());
+    }
+
+    // One RAR5 file. Copies can start in the files before it.
+    struct Member {
+        raw: alloc::vec::Vec<u8>,
+        toks: alloc::vec::Vec<Rar5Tok>,
+        flags: u64,
+        dict_bits: u64,
+        extra: &'static [u8],
+    }
+
+    impl Member {
+        fn text(text: &[u8]) -> Self {
+            let toks = text.iter().map(|&b| Rar5Tok {
+                lsym: u16::from(b),
+                len: 0,
+                dist: 0,
+            });
+            Self {
+                raw: text.to_vec(),
+                toks: toks.collect(),
+                flags: 4,
+                dict_bits: 0,
+                extra: &[],
+            }
+        }
+
+        // A solid file: some text, then bytes from the given distance back.
+        fn copy(text: &[u8], before: &[u8], dist: usize, len: usize) -> Self {
+            let mut file = Self::text(text);
+            let mut all = [before, text].concat();
+            for _ in 0..len {
+                all.push(all[all.len() - dist]);
+            }
+            file.raw = all.split_off(before.len());
+            let bonus = usize::from(dist > 256);
+            file.toks.push(Rar5Tok {
+                lsym: 262 + rar5_len_to_slot((len - bonus) as u32).slot as u16,
+                len: (len - bonus) as u16,
+                dist: dist as u32,
+            });
+            file
+        }
+    }
+
+    unsafe fn rar5_archive(files: &[(&str, bool, Member)]) -> alloc::vec::Vec<u8> {
+        let mut out = KramBuf::EMPTY;
+        out.append(b"Rar!\x1a\x07\x01\0");
+        rar5_append_block(&mut out, [1, 0, 0].as_mut_ptr(), 3);
+        for (name, solid, file) in files {
+            let mut packed = alloc::vec::Vec::new();
+            assert!(file.toks.is_empty() || rar5_emit_block(&mut packed, 65536, &file.toks, true));
+            let mut head = KramBuf::EMPTY;
+            for value in [2, 3, file.extra.len(), packed.len()] {
+                head.write_varint(value as u64);
+            }
+            for value in [file.flags, file.raw.len() as u64, 0] {
+                head.write_varint(value);
+            }
+            let crc = kram_crc32(file.raw.as_ptr().cast_mut(), file.raw.len());
+            head.append(&crc.to_le_bytes());
+            let solid = if *solid { 64 } else { 0 };
+            for value in [3 << 7 | solid | file.dict_bits << 10, 0, name.len() as u64] {
+                head.write_varint(value);
+            }
+            head.append(name.as_bytes());
+            head.append(file.extra);
+            rar5_append_block(&mut out, head.data, head.len);
+            buf_free(&mut head);
+            out.append(&packed);
+        }
+        rar5_append_block(&mut out, [5, 0, 0].as_mut_ptr(), 3);
+        out.take_vec()
+    }
+
+    // What the desktop knows about an archive, and what it keeps for it.
+    struct Preview {
+        path: alloc::ffi::CString,
+        listing: KramArcListing,
+        solid: Option<Box<RarSolid>>,
+        stop: i32,
+    }
+
+    impl Preview {
+        unsafe fn new(name: &str, archive: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!("kram-{name}-{}", std::process::id()));
+            std::fs::write(&path, archive).unwrap();
+            let mut preview = Self {
+                path: alloc::ffi::CString::new(path.to_str().unwrap()).unwrap(),
+                listing: core::mem::zeroed(),
+                solid: None,
+                stop: 0,
+            };
+            assert!(rar_arc_list(
+                preview.path.as_ptr().cast_mut(),
+                &mut preview.listing
+            ));
+            preview
+        }
+
+        unsafe fn read(&mut self, i: usize) -> Option<alloc::vec::Vec<u8>> {
+            let mut input = core::mem::zeroed();
+            assert!(kram_input_open(&mut input, self.path.as_ptr().cast_mut()));
+            input.stop = &self.stop;
+            let entry = &*self.listing.entries.add(i);
+            let mut out = KramBuf::EMPTY;
+            let ok = rar_read_listed(&mut self.solid, &mut input, entry, &mut out);
+            kram_input_close(&mut input);
+            ok.then(|| out.take_vec())
+        }
+    }
+
+    impl Drop for Preview {
+        fn drop(&mut self) {
+            unsafe { kram_arc_listing_free(&mut self.listing) };
+            let _ = std::fs::remove_file(self.path.to_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn solid_previews_go_on_where_the_last_one_ended() {
+        // Three files share a dictionary, with a folder between them. Two
+        // more start a new one.
+        let a = Member::text(b"The first file has some words in it.");
+        let b = Member::copy(b"Again: ", &a.raw, a.raw.len() + 7, 30);
+        let before_c = [a.raw.as_slice(), &b.raw].concat();
+        let c = Member::copy(b"", &before_c, before_c.len(), 60);
+        let d = Member::text(b"Nothing before this one is needed.");
+        let e = Member::copy(b"But here: ", &d.raw, d.raw.len() + 10, 20);
+        let texts = [&a, &b, &b, &c, &d, &e].map(|file| file.raw.clone());
+        assert_eq!(texts[1], b"Again: The first file has some words ");
+        assert_eq!(texts[5], b"But here: Nothing before this ");
+        let mut folder = Member::text(b"");
+        folder.flags = 1 | 4;
+        unsafe {
+            let archive = rar5_archive(&[
+                ("a", false, a),
+                ("b", true, b),
+                ("folder", true, folder),
+                ("c", true, c),
+                ("d", false, d),
+                ("e", true, e),
+            ]);
+            let mut preview = Preview::new("solid", &archive);
+            for i in [3, 1, 3, 5, 4, 0, 1, 5, 3] {
+                assert_eq!(preview.read(i).as_ref(), Some(&texts[i]), "file {i}");
+            }
+
+            // Go on after b. A new start would now fail on the first file.
+            assert!(preview.read(1).is_some());
+            let solid = preview.solid.as_mut().unwrap();
+            assert_eq!(solid.next, 2);
+            (*solid.r.entries).crc32 ^= 1;
+            // Stopping keeps the place, too.
+            preview.stop = 1;
+            assert!(preview.read(3).is_none());
+            preview.stop = 0;
+            assert_eq!(preview.read(3).as_ref(), Some(&texts[3]));
+            // After a failure, nothing of the old state is used again.
+            assert!(preview.read(1).is_none());
+            assert!(preview.solid.is_none());
+            assert_eq!(preview.read(1).as_ref(), Some(&texts[1]));
+        }
+    }
+
+    #[test]
+    fn solid_previews_refuse_damage_and_large_dictionaries_are_not_kept() {
+        let mut a = Member::text(b"The first file has some words in it.");
+        let mut b = Member::copy(b"Again: ", &a.raw, a.raw.len() + 7, 30);
+        let text = b.raw.clone();
+        (a.dict_bits, b.dict_bits) = (10, 10); // 128 MiB
+        unsafe {
+            let mut archive = rar5_archive(&[("a", false, a), ("b", true, b)]);
+            let mut preview = Preview::new("large", &archive);
+            assert_eq!(preview.read(1), Some(text));
+            assert!(preview.solid.is_none());
+            // Damage in the first file also makes the second one wrong.
+            let first = &*preview.listing.entries;
+            let end = (first.offset + first.packed_size) as usize;
+            archive[end - 1] ^= 0x80;
+            drop(preview);
+            let mut preview = Preview::new("damaged", &archive);
+            assert!(preview.read(0).is_none());
+            assert!(preview.read(1).is_none());
+
+            // The extra record alone marks a file as encrypted.
+            let mut secret = Member::text(b"secret");
+            secret.extra = &[1, 1];
+            let archive = rar5_archive(&[("a", false, secret)]);
+            let mut preview = Preview::new("secret", &archive);
+            assert!(preview.read(0).is_none());
+        }
     }
 
     #[test]

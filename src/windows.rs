@@ -2258,6 +2258,7 @@ extern "C" {
         arg3: usize,
         arg4: isize,
     ) -> isize;
+    pub(crate) fn CancelSynchronousIo(arg0: *mut c_void) -> i32;
     pub(crate) fn CertComparePublicKeyInfo(
         arg0: u32,
         arg1: *mut _CERT_PUBLIC_KEY_INFO,
@@ -2363,6 +2364,12 @@ extern "C" {
         arg5: *mut u32,
     ) -> *mut c_void;
     pub(crate) fn CreateToolhelp32Snapshot(arg0: u32, arg1: u32) -> *mut c_void;
+    pub(crate) fn CreateWaitableTimerExW(
+        arg0: *mut _SECURITY_ATTRIBUTES,
+        arg1: *mut u16,
+        arg2: u32,
+        arg3: u32,
+    ) -> *mut c_void;
     pub(crate) fn CreateWindowExW(
         arg0: u32,
         arg1: *mut u16,
@@ -2448,6 +2455,7 @@ extern "C" {
     pub(crate) fn GetComboBoxInfo(arg0: *mut HWND__, arg1: *mut tagCOMBOBOXINFO) -> i32;
     pub(crate) fn GetCommandLineW() -> *mut u16;
     pub(crate) fn GetCurrentDirectoryA(arg0: u32, arg1: *mut i8) -> u32;
+    pub(crate) fn GetCurrentProcess() -> *mut c_void;
     pub(crate) fn GetCurrentProcessId() -> u32;
     pub(crate) fn GetCursorPos(arg0: *mut tagPOINT) -> i32;
     pub(crate) fn GetDC(arg0: *mut HWND__) -> *mut HDC__;
@@ -2692,6 +2700,14 @@ extern "C" {
     pub(crate) fn SetRect(arg0: *mut tagRECT, arg1: i32, arg2: i32, arg3: i32, arg4: i32) -> i32;
     pub(crate) fn SetRectEmpty(arg0: *mut tagRECT) -> i32;
     pub(crate) fn SetTextColor(arg0: *mut HDC__, arg1: u32) -> u32;
+    pub(crate) fn SetWaitableTimer(
+        arg0: *mut c_void,
+        arg1: *mut _LARGE_INTEGER,
+        arg2: i32,
+        arg3: Option<unsafe extern "C" fn(*mut c_void, u32, u32)>,
+        arg4: *mut c_void,
+        arg5: i32,
+    ) -> i32;
     pub(crate) fn SetTimer(
         arg0: *mut HWND__,
         arg1: usize,

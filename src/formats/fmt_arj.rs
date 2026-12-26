@@ -2079,6 +2079,8 @@ pub(crate) unsafe fn arj_arc_list(archive_path: *mut i8, out: *mut KramArcListin
             (*item).packed_size = (*e).comp_size as u64;
             (*item).checksum = (*e).crc32;
             (*item).is_dir = (*e).file_type as i32 == 3;
+            (*item).offset = (*e).data_offset as u64;
+            (*item).how = u32::from((*e).method) | u32::from((*e).flags) << 8;
             arj_method_name(
                 (*e).method,
                 &raw mut (*item).method as *mut i8,
@@ -2092,6 +2094,25 @@ pub(crate) unsafe fn arj_arc_list(archive_path: *mut i8, out: *mut KramArcListin
     }
     arj_close(&raw mut r);
     true
+}
+
+// Read a listed file of up to 256 MiB without its header.
+pub(crate) unsafe fn arj_read_listed(
+    input: *mut KramInput,
+    item: &KramListEntry,
+    out: *mut KramBuf,
+) -> bool {
+    let mut e = ArjEntry {
+        name: item.path,
+        method: item.how as u8,
+        flags: (item.how >> 8) as u8,
+        file_type: 0,
+        comp_size: item.packed_size as u32,
+        orig_size: item.raw_size as u32,
+        crc32: item.checksum,
+        data_offset: item.offset as usize,
+    };
+    e.orig_size <= 256 << 20 && arj_read_entry(input, &raw mut e, ptr::null_mut(), out)
 }
 
 pub(crate) unsafe fn arj_arc_extract_one(
