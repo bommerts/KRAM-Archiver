@@ -940,7 +940,8 @@ unsafe fn winhttp_download_file(
 }
 
 const INVALID_FILE: *mut c_void = -1isize as *mut c_void;
-const DAY: u64 = 86_400 * 10_000_000; // in steps of Windows file times
+const HOUR: u64 = 3600 * 10_000_000; // in steps of Windows file times
+const DAY: u64 = 24 * HOUR;
 
 fn ticks(time: _FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
@@ -950,6 +951,11 @@ unsafe fn now_ticks() -> u64 {
     let mut now = core::mem::zeroed();
     GetSystemTimeAsFileTime(&mut now);
     ticks(now)
+}
+
+/// KRAM plans at most a day ahead. More than that means the clock was set back.
+fn check_due(next: u64, now: u64) -> bool {
+    now >= next || next - now > DAY + HOUR
 }
 
 /// The update kept in the temporary folder between starts: one signed record, and one
@@ -1161,8 +1167,8 @@ unsafe fn prune_downloads(saved: &SavedUpdate) {
     FindClose(search);
 }
 
-/// What a new window should offer. Does nothing while another window is busy with the
-/// same update.
+/// What a new window should offer. Goes online at most once a day for each user, and
+/// does nothing while another window is busy with the same update.
 pub(crate) unsafe fn gui_updater_startup(info: &mut GuiUpdateInfo) -> bool {
     let Some(saved) = SavedUpdate::open() else {
         return false;
@@ -1179,11 +1185,17 @@ pub(crate) unsafe fn gui_updater_startup(info: &mut GuiUpdateInfo) -> bool {
     if !startup_update_allowed() {
         return false;
     }
-    if gui_updater_check(info) {
-        info.automatic = true;
-        return true;
+    let now = now_ticks();
+    if check_due(gui_pref_load_next_update_check(), now) {
+        // Written first, so that closing KRAM during a check does not repeat it at once.
+        gui_pref_save_next_update_check(now + HOUR);
+        if gui_updater_check(info) {
+            gui_pref_save_next_update_check(now + DAY);
+            info.automatic = true;
+            return true;
+        }
     }
-    // Offline. Go on with the update from an earlier start.
+    // Checked today already, or offline. Go on with the update from an earlier start.
     let Some(proof) = record else {
         return false;
     };
@@ -1790,6 +1802,18 @@ mod updater_tests {
             cr#"{"tag_name":"v999999.0.0-beta","assets":[]}"#,
             cr#"{"tag_name":"v999999.0.0","assets":[{"name":"KRAM-Update-x64.txt","id":1,"size":24.0}]}"#,
         ] {assert!(release(bad).is_none());}
+    }
+
+    #[test]
+    fn automatic_checks_are_a_day_apart() {
+        let now = 1000 * DAY;
+        assert!(check_due(0, now) && check_due(now, now));
+        assert!(!check_due(now + 1, now) && !check_due(now + DAY, now));
+        // A small clock correction does not repeat a check. A clock set back by
+        // years does not stop the checks for years.
+        assert!(!check_due(now + DAY, now - HOUR));
+        assert!(check_due(now + DAY, now - HOUR - 1));
+        assert!(check_due(u64::MAX, now));
     }
 
     #[test]
