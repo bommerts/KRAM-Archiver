@@ -1360,7 +1360,7 @@ unsafe fn rar_write_bytes(
     len: usize,
     written: *mut u64,
 ) -> bool {
-    if len != 0 && fwrite(data, 1usize, len, fp) != len {
+    if !kram_write_parts(fp, data.cast(), len) {
         return false;
     }
     *written += len as u64;
@@ -1400,7 +1400,9 @@ unsafe extern "C" fn pipe_rar5_compress(
             row = 0;
         }
         let mut c = alloc::vec::Vec::new();
-        if !rar5_compress(
+        if raw.len as u64 >= KRAM_BIG_FILE && kram_looks_packed(raw.bytes(), 17 + i32::from(db)) {
+            kram_prog_span_add((*ctx).span, raw.len as u64);
+        } else if !rar5_compress(
             raw.data,
             raw.len,
             db,

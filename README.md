@@ -59,7 +59,7 @@ Before removing any originals, verify your archive and check the restored files.
 
 ## Memory and temporary space
 
-Kram limits how much work it queues based on available memory. Large jobs switch to block compression above 64 MiB of input or 4,096 files. Folder batches can share repeated bytes. Oversized files stream through smaller blocks. The compression and extraction queues use a fixed maximum number of workers and release completed output in order. The scheduling budget is separate from codec buffers, file metadata, GPU memory and the optional model.
+Kram limits how much work it queues based on available memory. Large jobs switch to block compression above 64 MiB of input or 4,096 files. Folder batches can share repeated bytes. Oversized files stream through smaller blocks. ZIP packs and checks files of 4 MiB and more in small pieces, while RAR and ARJ load each file as a whole. The compression and extraction queues use a fixed maximum number of workers and release completed output in order. The scheduling budget is separate from codec buffers, file metadata, GPU memory and the optional model.
 
 For smaller .krm jobs, checking and extracting keep the largest block in memory, plus up to a quarter of free memory (64 to 512 MiB) for the other blocks. This avoids unpacking the same data again for every file.
 

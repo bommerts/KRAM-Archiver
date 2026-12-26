@@ -53,6 +53,9 @@ use fmt_common::*;
 #[path = "formats/fmt_zip.rs"]
 mod fmt_zip;
 use fmt_zip::*;
+#[path = "formats/fmt_zip_big.rs"]
+mod fmt_zip_big;
+use fmt_zip_big::*;
 #[path = "formats/fmt_rar.rs"]
 mod fmt_rar;
 use fmt_rar::*;
