@@ -165,6 +165,18 @@ mod tests {
             ));
         }
 
+        // Write an edited archive in place. Files written within one step of the
+        // clock, up to 16 ms, get the same times. Nobody edits an archive that
+        // soon after its preview, but a test does.
+        fn rewrite(&self, data: &[u8]) {
+            let time = || fs::metadata(self.archive()).unwrap().modified().unwrap();
+            let old = time();
+            while time() == old {
+                std::thread::sleep(core::time::Duration::from_millis(1));
+                fs::write(self.archive(), data).unwrap();
+            }
+        }
+
         unsafe fn list(&mut self) {
             kram_arc_listing_free(&raw mut self.listing);
             assert!(kram_arc_list(
@@ -372,7 +384,7 @@ mod tests {
                     _ => entry.offset as usize + entry.packed_size as usize / 2,
                 };
                 data[at] ^= 16;
-                fs::write(desktop.archive(), &data).unwrap();
+                desktop.rewrite(&data);
                 desktop.list();
                 assert!(desktop.read(i).is_none(), "format {fmt}");
                 if fmt != ARC_FMT_KRM {
@@ -397,7 +409,7 @@ mod tests {
                     }
                     _ => continue,
                 }
-                fs::write(desktop.archive(), &data).unwrap();
+                desktop.rewrite(&data);
                 desktop.list();
                 assert!(desktop.read(i).is_none(), "format {fmt}");
             }
