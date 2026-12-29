@@ -1,3 +1,10 @@
+kram-archiver (1.5.0) unstable; urgency=medium
+
+  * Add multi-volume archive reading, listing, verification, extraction, conversion, and preview support for RAR4/RAR5, PKWARE Split ZIP, ARJ, and raw split sets (.001/.002/...).
+  * Add split / multi-volume archive creation for KRAM, ZIP, RAR5, and ARJ via CLI --split / -s and the Windows Pack and Convert dialogs.
+
+ -- KRAM Contributors <noreply@github.com>  Tue, 29 Dec 2026 09:58:00 -0500
+
 kram-archiver (1.4.1) unstable; urgency=medium
 
   * Handle Windows Restart Manager shutdown messages in the desktop window and dialogs and force-close only KRAM binaries during silent Windows updates.

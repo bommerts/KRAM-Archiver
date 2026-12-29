@@ -4,7 +4,7 @@ default-members = [".", "shell_pkg"]
 resolver = "2"
 
 [workspace.package]
-version = "1.4.1"
+version = "1.5.0"
 
 [package]
 name = "kram"

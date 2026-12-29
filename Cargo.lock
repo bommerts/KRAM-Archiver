@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "kram"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "cc",
  "libc",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "kram-shell"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "cc",
 ]

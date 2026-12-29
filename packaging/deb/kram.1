@@ -1,4 +1,4 @@
-.TH KRAM 1 "2026" "KRAM 1.4.1" "User Commands"
+.TH KRAM 1 "2026" "KRAM 1.5.0" "User Commands"
 .SH NAME
 kram \- multi-format lossless archiver (.kram, .krm, .zip, .rar, .arj)
 .SH SYNOPSIS
@@ -14,7 +14,7 @@ CUDA neural compression, as well as native ZIP/ZIP64 (\fB.zip\fR), RAR5/RAR4
 (\fB.rar\fR), and ARJ (\fB.arj\fR).
 .SH COMMANDS
 .TP
-.B pack \fIinput output\fR [\fB--format\fR kram|krm|zip|rar|arj] [\fB--mode\fR fast|balanced|max|neural]
+.B pack \fIinput output\fR [\fB--format\fR kram|krm|zip|rar|arj] [\fB--mode\fR fast|balanced|max|neural] [\fB--split\fR \fIsize\fR]
 Create an archive from a file or directory.
 Restoring or verifying neural data requires a compatible NVIDIA GPU and the matching model.
 Use \fB--mode max\fR for CPU-only recovery.
@@ -30,7 +30,7 @@ Verify archive integrity without writing files (alias: \fBtest\fR).
 .B info \fIarchive\fR ...
 List archive contents, sizes, ratios, and semantic buckets (alias: \fBlist\fR).
 .TP
-.B convert \fIin_archive out_archive\fR [\fB--format\fR ...] [\fB--mode\fR ...]
+.B convert \fIin_archive out_archive\fR [\fB--format\fR ...] [\fB--mode\fR ...] [\fB--split\fR \fIsize\fR]
 Convert between supported archive formats (.kram, .krm, .zip, .rar, .arj).
 .TP
 .B --version
