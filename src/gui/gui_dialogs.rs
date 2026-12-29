@@ -12,6 +12,7 @@ pub(crate) struct PackDlgState {
     pub(crate) h_model: *mut HWND__,
     pub(crate) h_fp8: *mut HWND__,
     pub(crate) h_ctx: *mut HWND__,
+    pub(crate) h_split: *mut HWND__,
     pub(crate) done: bool,
 }
 
@@ -30,6 +31,7 @@ pub(crate) struct ConvDlgState {
     pub(crate) cfg: *mut GuiConvertCfg,
     pub(crate) src_archive: *mut i8,
     pub(crate) h_path: *mut HWND__,
+    pub(crate) h_split: *mut HWND__,
     pub(crate) done: bool,
 }
 
@@ -518,6 +520,67 @@ pub(crate) unsafe fn gui_browse_folder(
     }
     ok
 }
+unsafe fn make_split_combo(
+    parent: *mut HWND__,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+) -> *mut HWND__ {
+    let hw: *mut HWND__ = CreateWindowExW(
+        0u32,
+        wide!("COMBOBOX"),
+        ptr::null_mut::<u16>(),
+        (1073741824 | 268435456 | 65536 | 2 | 2097152) as u32,
+        gui_dpi(x),
+        gui_dpi(y),
+        gui_dpi(w),
+        gui_dpi(180),
+        parent,
+        id as isize as *mut HMENU__,
+        g_hinst,
+        ptr::null_mut::<c_void>(),
+    );
+    SendMessageW(hw, 48u32, g_theme.font_ui as usize, 1isize);
+    gui_theme_apply_control(hw);
+    SendMessageW(hw, 323u32, 0usize, wide!("Single file") as isize);
+    SendMessageW(hw, 323u32, 0usize, wide!("10 MB") as isize);
+    SendMessageW(hw, 323u32, 0usize, wide!("100 MB") as isize);
+    SendMessageW(hw, 323u32, 0usize, wide!("700 MB") as isize);
+    SendMessageW(hw, 323u32, 0usize, wide!("1 GB") as isize);
+    SendMessageW(hw, 323u32, 0usize, wide!("2 GB") as isize);
+    SendMessageW(hw, 323u32, 0usize, wide!("4 GB") as isize);
+    SendMessageW(hw, 334u32, 0usize, 0isize);
+    hw
+}
+
+unsafe fn parse_split_combo(
+    owner: *mut HWND__,
+    h_split: *mut HWND__,
+    out_bytes: *mut u64,
+) -> bool {
+    let mut wbuf: [u16; 128] = [0; 128];
+    GetWindowTextW(h_split, wbuf.as_mut_ptr(), 128);
+    let mut abuf: [i8; 256] = [0; 256];
+    gui_w2a(wbuf.as_mut_ptr(), abuf.as_mut_ptr(), 256);
+    let bytes = core::ffi::CStr::from_ptr(abuf.as_ptr()).to_bytes();
+    match kram_parse_split_size(bytes) {
+        Some(v) => {
+            *out_bytes = v;
+            true
+        }
+        None => {
+            gui_msgbox(
+                owner,
+                wide!("Invalid split volume size. Choose Single file or enter a size of at least 4 KB (e.g. 100 MB, 2 GB)."),
+                wide!("KRAM"),
+                48u32,
+            );
+            false
+        }
+    }
+}
+
 const ID_PACK_PATH: i32 = 1001;
 const ID_PACK_BROWSE: i32 = 1002;
 const ID_PACK_FMT_KRM: i32 = 1003;
@@ -533,6 +596,7 @@ const ID_PACK_FP8: i32 = 1012;
 const ID_PACK_CTX: i32 = 1013;
 const ID_PACK_OK: i32 = 1014;
 const ID_PACK_CANCEL: i32 = 1015;
+const ID_PACK_SPLIT: i32 = 1016;
 
 unsafe fn pack_update_ext(st: *mut PackDlgState) {
     let mut cur: [u16; 520] = [0; 520];
@@ -771,8 +835,22 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             SendMessageW((*st).h_ctx, 323u32, 0usize, wide!("Context: 512") as isize);
             SendMessageW((*st).h_ctx, 323u32, 0usize, wide!("Context: 1024") as isize);
             SendMessageW((*st).h_ctx, 334u32, 0usize, 0isize);
-            make_btn(hwnd, ID_PACK_CANCEL, wide!("Cancel"), 336, 404, 96, 34);
-            make_btn(hwnd, ID_PACK_OK, wide!("Compress"), 440, 404, 100, 34);
+            make_label(hwnd, wide!("Split into Volumes"), 20, 328, 220, 18, true);
+            (*st).h_split = make_split_combo(hwnd, ID_PACK_SPLIT, 20, 350, 210);
+            let hhint = make_label(
+                hwnd,
+                wide!("Optional: 100 MB, 4.7 GB, or Single file (min 4 KB)"),
+                242,
+                354,
+                298,
+                18,
+                false,
+            );
+            if !hhint.is_null() {
+                SendMessageW(hhint, 48u32, g_theme.font_ui_small as usize, 1isize);
+            }
+            make_btn(hwnd, ID_PACK_CANCEL, wide!("Cancel"), 336, 464, 96, 34);
+            make_btn(hwnd, ID_PACK_OK, wide!("Compress"), 440, 464, 100, 34);
             pack_update_neural_controls(hwnd, st);
             return 0isize;
         }
@@ -796,9 +874,9 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             // Advisor card
             let mut card: tagRECT = tagRECT {
                 left: gui_dpi(20),
-                top: gui_dpi(332),
+                top: gui_dpi(392),
                 right: gui_dpi(540),
-                bottom: gui_dpi(390),
+                bottom: gui_dpi(450),
             };
             gui_fill_round_rect(
                 hdc,
@@ -974,6 +1052,9 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                     );
                     return 0isize;
                 }
+                if !parse_split_combo(hwnd, (*st).h_split, &raw mut (*(*st).cfg).split_bytes) {
+                    return 0isize;
+                }
                 let msel: i32 = SendMessageW((*st).h_model, 327u32, 0usize, 0isize) as i32;
                 if msel == 1 {
                     strcpy(
@@ -1073,7 +1154,7 @@ pub(crate) unsafe fn gui_show_pack_dialog(
         left: 0,
         top: 0,
         right: gui_dpi(560),
-        bottom: gui_dpi(456),
+        bottom: gui_dpi(516),
     };
     let style: u32 = (12582912 | 524288 | 33554432) as u32;
     AdjustWindowRectEx(&raw mut wr, style, 0, 0u32);
@@ -1347,6 +1428,7 @@ const ID_CONV_BAL: i32 = 1208;
 const ID_CONV_MAX: i32 = 1209;
 const ID_CONV_OK: i32 = 1210;
 const ID_CONV_CANCEL: i32 = 1211;
+const ID_CONV_SPLIT: i32 = 1212;
 
 unsafe fn conv_update_ext(st: *mut ConvDlgState) {
     let mut cur: [u16; 520] = [0; 520];
@@ -1430,8 +1512,22 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             );
             (*st).h_path = make_edit(hwnd, ID_CONV_PATH, wo.as_mut_ptr(), [20, 230, 386, 28]);
             make_btn(hwnd, ID_CONV_BROWSE, wide!("Browse..."), 414, 230, 86, 28);
-            make_btn(hwnd, ID_CONV_CANCEL, wide!("Cancel"), 296, 278, 96, 34);
-            make_btn(hwnd, ID_CONV_OK, wide!("Convert"), 400, 278, 100, 34);
+            make_label(hwnd, wide!("Split into Volumes"), 20, 268, 220, 18, true);
+            (*st).h_split = make_split_combo(hwnd, ID_CONV_SPLIT, 20, 290, 200);
+            let hhint = make_label(
+                hwnd,
+                wide!("Optional: 100 MB, 4.7 GB, or Single file"),
+                232,
+                294,
+                268,
+                18,
+                false,
+            );
+            if !hhint.is_null() {
+                SendMessageW(hhint, 48u32, g_theme.font_ui_small as usize, 1isize);
+            }
+            make_btn(hwnd, ID_CONV_CANCEL, wide!("Cancel"), 296, 338, 96, 34);
+            make_btn(hwnd, ID_CONV_OK, wide!("Convert"), 400, 338, 100, 34);
             return 0isize;
         }
         WM_ERASEBKGND => {
@@ -1454,7 +1550,7 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             EndPaint(hwnd, &raw mut ps);
             return 0isize;
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX => {
             return handle_common_ctlcolor(msg, wp as *mut HDC__);
         }
         WM_DRAWITEM => {
@@ -1567,6 +1663,9 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                     );
                     return 0isize;
                 }
+                if !parse_split_combo(hwnd, (*st).h_split, &raw mut (*(*st).cfg).split_bytes) {
+                    return 0isize;
+                }
                 (*(*st).cfg).confirmed = (*(*st).cfg).out_path[0] != 0;
                 (*st).done = true;
             } else if id == ID_CONV_CANCEL {
@@ -1614,13 +1713,14 @@ pub(crate) unsafe fn gui_show_convert_dialog(
         cfg,
         src_archive: archive_path,
         h_path: ptr::null_mut::<HWND__>(),
+        h_split: ptr::null_mut::<HWND__>(),
         done: false,
     };
     let mut wr: tagRECT = tagRECT {
         left: 0,
         top: 0,
         right: gui_dpi(520),
-        bottom: gui_dpi(328),
+        bottom: gui_dpi(388),
     };
     let style: u32 = (12582912 | 524288) as u32;
     AdjustWindowRectEx(&raw mut wr, style, 0, 0u32);
@@ -1688,6 +1788,7 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
         } else {
             core::slice::from_raw_parts((*t).in_paths, (*t).n_in_paths)
         };
+        kram_split_set((*t).split_bytes);
         (*t).ok = kram_arc_pack_multi(
             paths,
             &raw mut (*t).out_path as *mut i8,
@@ -1697,6 +1798,7 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
             &raw mut ps,
             true,
         );
+        kram_split_set(0);
         kram_progress_set(None, ptr::null_mut::<c_void>());
         if (*t).ok {
             _InterlockedExchange(&raw mut (*st).pct_x100, 10000);
@@ -1805,6 +1907,7 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
             &raw mut fa_in as *mut c_void,
         );
         let sz_in: u64 = (fa_in.nFileSizeHigh as u64) << 32 | fa_in.nFileSizeLow as u64;
+        kram_split_set((*t).split_bytes);
         (*t).ok = kram_arc_convert(
             &raw mut (*t).archive_path as *mut i8,
             &raw mut (*t).out_path as *mut i8,
@@ -1812,28 +1915,38 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
             (*t).mode,
             &raw mut (*t).nopts,
         );
+        kram_split_set(0);
         let dt: f64 = kram_now_sec() - t0;
         if (*t).ok {
-            GetFileAttributesExA(
-                &raw mut (*t).out_path as *mut i8,
-                GetFileExInfoStandard,
-                &raw mut fa_out as *mut c_void,
-            );
-            let sz_out: u64 = (fa_out.nFileSizeHigh as u64) << 32 | fa_out.nFileSizeLow as u64;
-            let diff: f64 = if sz_in != 0 {
-                100.0f64 * (1.0f64 - sz_out as f64 / sz_in as f64)
+            if (*t).split_bytes > 0 {
+                snprintf!(
+                    &raw mut (*t).summary as *mut i8,
+                    size_of::<[i8; 512]>(),
+                    cstr!("Converted in %.2fs"),
+                    dt
+                );
             } else {
-                0.0f64
-            };
-            snprintf!(
-                &raw mut (*t).summary as *mut i8,
-                size_of::<[i8; 512]>(),
-                cstr!("Converted: %.2f MB -> %.2f MB (%+.1f%% saved) in %.2fs"),
-                sz_in as f64 / 1048576.0f64,
-                sz_out as f64 / 1048576.0f64,
-                diff,
-                dt
-            );
+                GetFileAttributesExA(
+                    &raw mut (*t).out_path as *mut i8,
+                    GetFileExInfoStandard,
+                    &raw mut fa_out as *mut c_void,
+                );
+                let sz_out: u64 = (fa_out.nFileSizeHigh as u64) << 32 | fa_out.nFileSizeLow as u64;
+                let diff: f64 = if sz_in != 0 {
+                    100.0f64 * (1.0f64 - sz_out as f64 / sz_in as f64)
+                } else {
+                    0.0f64
+                };
+                snprintf!(
+                    &raw mut (*t).summary as *mut i8,
+                    size_of::<[i8; 512]>(),
+                    cstr!("Converted: %.2f MB -> %.2f MB (%+.1f%% saved) in %.2fs"),
+                    sz_in as f64 / 1048576.0f64,
+                    sz_out as f64 / 1048576.0f64,
+                    diff,
+                    dt
+                );
+            }
         } else {
             snprintf!(
                 &raw mut (*t).summary as *mut i8,

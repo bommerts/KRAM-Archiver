@@ -1,7 +1,507 @@
 use crate::*;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use alloc::{boxed::Box, ffi::CString, vec::Vec};
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+};
 const KRAM_MAX_FILES: u32 = 500000;
 const KRAM_PATH_CAP: i32 = 4096;
+const KRAM_MAX_VOLUMES: usize = 100_000;
+const MULTI_HANDLE_SLOTS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct MultiHandleSlot {
+    vol: usize,
+    handle: ReadHandle,
+    in_use: u32,
+    stamp: u64,
+}
+
+// Thread-safe virtual byte stream across multiple volume files. Keeps at most
+// MULTI_HANDLE_SLOTS OS handles open while allowing concurrent overlapped reads.
+pub(crate) struct KramMultiVol {
+    pub(crate) paths: Vec<CString>,
+    pub(crate) starts: Vec<u64>,
+    pub(crate) lens: Vec<u64>,
+    pub(crate) total: u64,
+    pub(crate) io_error: AtomicBool,
+    #[cfg(windows)]
+    lock: UnsafeCell<_RTL_SRWLOCK>,
+    #[cfg(target_os = "linux")]
+    lock: UnsafeCell<pthread_mutex_t>,
+    slots: UnsafeCell<[MultiHandleSlot; MULTI_HANDLE_SLOTS]>,
+    clock: UnsafeCell<u64>,
+}
+
+impl KramMultiVol {
+    pub(crate) fn new(paths: Vec<CString>, lens: Vec<u64>) -> Option<Box<Self>> {
+        if paths.is_empty() || paths.len() != lens.len() || paths.len() > KRAM_MAX_VOLUMES {
+            return None;
+        }
+        let mut starts = Vec::new();
+        starts.try_reserve_exact(paths.len()).ok()?;
+        let mut total = 0u64;
+        for &len in &lens {
+            starts.push(total);
+            total = total.checked_add(len)?;
+        }
+        let empty = MultiHandleSlot {
+            vol: usize::MAX,
+            handle: INVALID_READ_HANDLE,
+            in_use: 0,
+            stamp: 0,
+        };
+        Some(Box::new(Self {
+            paths,
+            starts,
+            lens,
+            total,
+            io_error: AtomicBool::new(false),
+            #[cfg(windows)]
+            lock: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+            #[cfg(target_os = "linux")]
+            lock: UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER),
+            slots: UnsafeCell::new([empty; MULTI_HANDLE_SLOTS]),
+            clock: UnsafeCell::new(0),
+        }))
+    }
+
+    #[inline]
+    unsafe fn lock(&self) {
+        #[cfg(windows)]
+        AcquireSRWLockExclusive(self.lock.get());
+        #[cfg(target_os = "linux")]
+        pthread_mutex_lock(self.lock.get());
+    }
+
+    #[inline]
+    unsafe fn unlock(&self) {
+        #[cfg(windows)]
+        ReleaseSRWLockExclusive(self.lock.get());
+        #[cfg(target_os = "linux")]
+        pthread_mutex_unlock(self.lock.get());
+    }
+
+    unsafe fn acquire(&self, vol: usize) -> Option<(Option<usize>, ReadHandle)> {
+        self.lock();
+        let slots = &mut *self.slots.get();
+        *self.clock.get() += 1;
+        let now = *self.clock.get();
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if slot.vol == vol && valid_read_handle(slot.handle) {
+                slot.in_use += 1;
+                slot.stamp = now;
+                let h = slot.handle;
+                self.unlock();
+                return Some((Some(i), h));
+            }
+        }
+        self.unlock();
+
+        let h = open_read_handle(self.paths[vol].as_ptr().cast_mut());
+        if !valid_read_handle(h) {
+            self.io_error.store(true, Relaxed);
+            return None;
+        }
+
+        self.lock();
+        let slots = &mut *self.slots.get();
+        *self.clock.get() += 1;
+        let now = *self.clock.get();
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if slot.vol == vol && valid_read_handle(slot.handle) {
+                slot.in_use += 1;
+                slot.stamp = now;
+                let existing = slot.handle;
+                self.unlock();
+                close_read_handle(h);
+                return Some((Some(i), existing));
+            }
+        }
+        let mut victim: Option<usize> = None;
+        for (i, slot) in slots.iter().enumerate() {
+            if slot.in_use != 0 {
+                continue;
+            }
+            if !valid_read_handle(slot.handle) {
+                victim = Some(i);
+                break;
+            }
+            if victim.is_none_or(|v| slot.stamp < slots[v].stamp) {
+                victim = Some(i);
+            }
+        }
+        if let Some(i) = victim {
+            let old = slots[i].handle;
+            slots[i] = MultiHandleSlot {
+                vol,
+                handle: h,
+                in_use: 1,
+                stamp: now,
+            };
+            self.unlock();
+            close_read_handle(old);
+            Some((Some(i), h))
+        } else {
+            self.unlock();
+            Some((None, h))
+        }
+    }
+
+    unsafe fn release(&self, slot_idx: Option<usize>, h: ReadHandle) {
+        if let Some(i) = slot_idx {
+            self.lock();
+            (*self.slots.get())[i].in_use -= 1;
+            self.unlock();
+        } else {
+            close_read_handle(h);
+        }
+    }
+
+    pub(crate) unsafe fn read(&self, offset: u64, mut dst: *mut u8, mut n: usize, stop: *const i32) -> bool {
+        if offset > self.total || (n as u64) > self.total - offset {
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+        let mut cur = offset;
+        let mut vol = self.starts.partition_point(|&s| s <= cur).saturating_sub(1);
+        while n > 0 {
+            while vol < self.lens.len() && cur >= self.starts[vol] + self.lens[vol] {
+                vol += 1;
+            }
+            if vol >= self.lens.len() {
+                return false;
+            }
+            if kram_stopped(stop) {
+                return false;
+            }
+            let vol_off = cur - self.starts[vol];
+            let avail = self.lens[vol] - vol_off;
+            let mut take = (n as u64).min(avail) as usize;
+            if !stop.is_null() {
+                take = take.min(1 << 20);
+            }
+            let Some((slot_idx, h)) = self.acquire(vol) else {
+                return false;
+            };
+            let ok = read_at(h, vol_off, dst, take);
+            self.release(slot_idx, h);
+            if !ok {
+                self.io_error.store(true, Relaxed);
+                return false;
+            }
+            cur += take as u64;
+            dst = dst.add(take);
+            n -= take;
+        }
+        true
+    }
+}
+
+impl Drop for KramMultiVol {
+    fn drop(&mut self) {
+        unsafe {
+            for slot in &mut *self.slots.get() {
+                close_read_handle(slot.handle);
+                slot.handle = INVALID_READ_HANDLE;
+            }
+            #[cfg(target_os = "linux")]
+            pthread_mutex_destroy(self.lock.get());
+        }
+    }
+}
+
+// Parse a raw split suffix like `.001`, `.002`, `.0001` (3+ trailing digits).
+pub(crate) fn kram_split_parse(path: &[u8]) -> Option<(usize, usize)> {
+    let file_start = path
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'\\')
+        .map_or(0, |i| i + 1);
+    let dot = path[file_start..].iter().rposition(|&b| b == b'.')? + file_start;
+    let digits = &path[dot + 1..];
+    if digits.len() < 3 || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((dot, digits.len()))
+}
+
+pub(crate) fn kram_split_part_name(prefix: &[u8], mut num: usize, min_width: usize) -> Vec<u8> {
+    let mut rev = [0u8; 32];
+    let mut len = 0usize;
+    while num > 0 {
+        rev[len] = b'0' + (num % 10) as u8;
+        num /= 10;
+        len += 1;
+    }
+    let width = len.max(min_width);
+    let mut out = Vec::with_capacity(prefix.len() + 1 + width);
+    out.extend_from_slice(prefix);
+    out.push(b'.');
+    for _ in len..width {
+        out.push(b'0');
+    }
+    for i in (0..len).rev() {
+        out.push(rev[i]);
+    }
+    out
+}
+
+pub(crate) enum SplitDiscovery {
+    NotSplit,
+    MissingFirst(CString),
+    Found {
+        paths: Vec<CString>,
+        lens: Vec<u64>,
+    },
+}
+
+pub(crate) unsafe fn kram_split_discover(path: &[u8]) -> SplitDiscovery {
+    let Some((dot, width)) = kram_split_parse(path) else {
+        return SplitDiscovery::NotSplit;
+    };
+    let prefix = &path[..dot];
+    let first_bytes = kram_split_part_name(prefix, 1, width);
+    let Ok(first_cs) = CString::new(first_bytes) else {
+        return SplitDiscovery::NotSplit;
+    };
+    let Some(first_len) = kram_file_size(first_cs.as_ptr().cast_mut()) else {
+        return SplitDiscovery::MissingFirst(first_cs);
+    };
+    let mut paths = Vec::new();
+    let mut lens = Vec::new();
+    paths.push(first_cs);
+    lens.push(first_len);
+    let mut num = 2usize;
+    while paths.len() < KRAM_MAX_VOLUMES {
+        let next_bytes = kram_split_part_name(prefix, num, width);
+        let Ok(next_cs) = CString::new(next_bytes) else {
+            break;
+        };
+        let Some(sz) = kram_file_size(next_cs.as_ptr().cast_mut()) else {
+            break;
+        };
+        paths.push(next_cs);
+        lens.push(sz);
+        num += 1;
+    }
+    SplitDiscovery::Found { paths, lens }
+}
+
+// Sequential multi-volume byte writer for raw-split archives (.001, .002, ...).
+// Writes directly to guarded KramOutput parts in one pass (1x disk space) and
+// removes every created part if any write or post-pack verification fails.
+pub(crate) struct KramSplitOut {
+    prefix: Vec<u8>,
+    width: usize,
+    split_bytes: u64,
+    vol_num: usize,
+    vol_written: u64,
+    cur: KramOutput,
+    cur_path: Option<CString>,
+    finished: Vec<CString>,
+    pub(crate) total_written: u64,
+}
+
+impl KramSplitOut {
+    pub(crate) unsafe fn open(
+        base_path: *mut i8,
+        expected_total: u64,
+        split_bytes: u64,
+    ) -> Option<Self> {
+        let base = core::ffi::CStr::from_ptr(base_path).to_bytes();
+        // If caller already typed foo.kram.001, strip .001 so we don't make .001.001.
+        let prefix = match kram_split_parse(base) {
+            Some((dot, _)) => base[..dot].to_vec(),
+            None => base.to_vec(),
+        };
+        let est_parts = expected_total.div_ceil(split_bytes).max(2);
+        let width = if est_parts >= 1000 { 4 } else { 3 };
+        let mut s = Self {
+            prefix,
+            width,
+            split_bytes,
+            vol_num: 0,
+            vol_written: 0,
+            cur: core::mem::zeroed(),
+            cur_path: None,
+            finished: Vec::new(),
+            total_written: 0,
+        };
+        if !s.open_next() {
+            return None;
+        }
+        Some(s)
+    }
+
+    pub(crate) fn vol_count(&self) -> usize {
+        self.finished.len() + usize::from(self.cur_path.is_some())
+    }
+
+    pub(crate) fn first_path(&self) -> Option<*mut i8> {
+        self.finished
+            .first()
+            .or(self.cur_path.as_ref())
+            .map(|p| p.as_ptr().cast_mut())
+    }
+
+    unsafe fn open_next(&mut self) -> bool {
+        if self.vol_num >= KRAM_MAX_VOLUMES {
+            return false;
+        }
+        self.vol_num += 1;
+        let name = kram_split_part_name(&self.prefix, self.vol_num, self.width);
+        let Ok(cs) = CString::new(name) else {
+            return false;
+        };
+        if !kram_output_open(&raw mut self.cur, cs.as_ptr().cast_mut()) {
+            return false;
+        }
+        self.cur_path = Some(cs);
+        self.vol_written = 0;
+        true
+    }
+
+    unsafe fn finish_current(&mut self) -> bool {
+        let Some(cs) = self.cur_path.take() else {
+            return true;
+        };
+        // kram_output_finish borrows (*out).path which points into `cs`.
+        self.cur.path = cs.as_ptr().cast_mut();
+        if !kram_output_finish(&raw mut self.cur, 0, 0) {
+            return false;
+        }
+        self.finished.push(cs);
+        true
+    }
+
+    pub(crate) unsafe fn write(&mut self, mut data: *const u8, mut len: usize) -> bool {
+        while len > 0 {
+            if self.vol_written >= self.split_bytes
+                && (!self.finish_current() || !self.open_next())
+            {
+                return false;
+            }
+            let room = (self.split_bytes - self.vol_written).min(len as u64) as usize;
+            if !kram_write_parts(self.cur.fp, data.cast_mut(), room) {
+                return false;
+            }
+            data = data.add(room);
+            len -= room;
+            self.vol_written += room as u64;
+            self.total_written += room as u64;
+        }
+        true
+    }
+
+    pub(crate) unsafe fn copy_from_file(&mut self, src: *mut _iobuf, mut len: usize) -> bool {
+        let mut buf = Vec::<u8>::new();
+        let cap = len.min(1 << 20);
+        if buf.try_reserve_exact(cap).is_err() {
+            return false;
+        }
+        while len > 0 {
+            let n = len.min(cap);
+            if fread(buf.as_mut_ptr().cast(), 1, n, src) != n || !self.write(buf.as_ptr(), n) {
+                return false;
+            }
+            len -= n;
+        }
+        true
+    }
+
+    pub(crate) unsafe fn finish_verified(
+        &mut self,
+        expected_files: usize,
+        expected_bytes: u64,
+    ) -> bool {
+        if !self.finish_current() {
+            self.abort();
+            return false;
+        }
+        if expected_files != 0 {
+            if let Some(first) = self.first_path() {
+                kram_progress_report(0.98, cstr!("Verifying archive..."));
+                let mut stats: KramUnpackStats = core::mem::zeroed();
+                let ok = kram_arc_unpack(first, ptr::null_mut(), &raw mut stats, true);
+                let expected = OutputExpected {
+                    files: expected_files,
+                    bytes: expected_bytes,
+                };
+                if !output_matches(ok, &stats, &expected) {
+                    self.abort();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) unsafe fn abort(&mut self) {
+        if !self.cur.fp.is_null() {
+            if let Some(ref cs) = self.cur_path {
+                self.cur.path = cs.as_ptr().cast_mut();
+            }
+            kram_output_abort(&raw mut self.cur);
+        }
+        self.cur_path = None;
+        for p in self.finished.drain(..) {
+            kram_delete_file(p.as_ptr().cast_mut());
+        }
+    }
+}
+
+pub(crate) unsafe fn kram_delete_paths(paths: &[CString]) {
+    for p in paths {
+        kram_delete_file(p.as_ptr().cast_mut());
+    }
+}
+
+pub(crate) unsafe fn kram_verify_multi_archive(
+    first_path: *mut i8,
+    expected_files: usize,
+    expected_bytes: u64,
+) -> bool {
+    kram_progress_report(0.98, cstr!("Verifying archive..."));
+    let mut stats: KramUnpackStats = core::mem::zeroed();
+    let ok = kram_arc_unpack(first_path, ptr::null_mut(), &raw mut stats, true);
+    let expected = OutputExpected {
+        files: expected_files,
+        bytes: expected_bytes,
+    };
+    output_matches(ok, &stats, &expected)
+}
+
+pub(crate) unsafe fn kram_input_open_multi(
+    input: *mut KramInput,
+    paths: Vec<CString>,
+    lens: Vec<u64>,
+) -> bool {
+    *input = core::mem::zeroed();
+    let Some(multi) = KramMultiVol::new(paths, lens) else {
+        return false;
+    };
+    let Ok(total) = usize::try_from(multi.total) else {
+        return false;
+    };
+    if total == 0 {
+        return false;
+    }
+    let cache = malloc(total.min(KRAM_HEADER_WINDOW as usize)).cast::<u8>();
+    if cache.is_null() {
+        return false;
+    }
+    (*input).len = total;
+    (*input).cache = cache;
+    (*input).multi = Box::into_raw(multi).cast::<c_void>();
+    true
+}
+
+#[inline]
+pub(crate) unsafe fn kram_input_multi(input: *const KramInput) -> *mut KramMultiVol {
+    (*input).multi.cast::<KramMultiVol>()
+}
 // A thread that finds more folders than this on a share walks through them at
 // once. The list of folders to look into later cannot grow without limit.
 const MAX_WAITING_FOLDERS: usize = if cfg!(test) { 12 } else { 1 << 16 };
@@ -42,6 +542,9 @@ pub(crate) unsafe fn kram_input_open_file(input: *mut KramInput, file: *mut _iob
 
 pub(crate) unsafe fn kram_input_close(input: *mut KramInput) {
     let old = input.replace(core::mem::zeroed());
+    if !old.multi.is_null() {
+        drop(Box::from_raw(old.multi.cast::<KramMultiVol>()));
+    }
     #[cfg(windows)]
     if !old.offsets.is_null() {
         CloseHandle(old.offsets);
@@ -59,7 +562,11 @@ pub(crate) unsafe fn kram_input_report(
     format: *mut i8,
     path: *mut i8,
 ) -> bool {
-    let failed = ferror((*input).fp) != 0;
+    let failed = if !(*input).multi.is_null() {
+        (*kram_input_multi(input)).io_error.load(Relaxed)
+    } else {
+        !(*input).fp.is_null() && ferror((*input).fp) != 0
+    };
     if failed {
         fprintf!(
             error_stream(),
@@ -90,6 +597,9 @@ pub(crate) unsafe fn kram_input_read(
     if offset >= source.first && offset + n <= source.end {
         ptr::copy_nonoverlapping(source.cache.add(offset - source.first), dst.cast(), n);
         return true;
+    }
+    if !source.multi.is_null() {
+        return (*kram_input_multi(input)).read(offset as u64, dst.cast(), n, source.stop);
     }
     if !source.stop.is_null() {
         return read_unless_stopped(source, offset, dst.cast(), n);
@@ -187,7 +697,7 @@ pub(crate) unsafe fn kram_input_prefetch(input: *mut KramInput, entries: usize) 
         return;
     }
     #[cfg(windows)]
-    if entries > 1 && (*input).offsets.is_null() {
+    if entries > 1 && (*input).offsets.is_null() && (*input).multi.is_null() && !(*input).fp.is_null() {
         let handle = reopen_for_offsets((*input).fp);
         if handle != -1isize as ReadHandle {
             (*input).offsets = handle;
@@ -234,24 +744,53 @@ pub(crate) unsafe fn arc_fmt_parse(name: *mut i8) -> i32 {
     ARC_FMT_AUTO
 }
 
-pub(crate) unsafe fn arc_fmt_from_ext(path: *mut i8) -> i32 {
-    let ext: *mut i8 = kram_get_ext(path);
-    if _stricmp(ext, cstr!("zip")) == 0
-        || _stricmp(ext, cstr!("docx")) == 0
-        || _stricmp(ext, cstr!("xlsx")) == 0
-        || _stricmp(ext, cstr!("pptx")) == 0
-        || _stricmp(ext, cstr!("jar")) == 0
-        || _stricmp(ext, cstr!("epub")) == 0
+fn arc_fmt_from_ext_bytes(ext: &[u8]) -> i32 {
+    if ext.eq_ignore_ascii_case(b"zip")
+        || ext.eq_ignore_ascii_case(b"docx")
+        || ext.eq_ignore_ascii_case(b"xlsx")
+        || ext.eq_ignore_ascii_case(b"pptx")
+        || ext.eq_ignore_ascii_case(b"jar")
+        || ext.eq_ignore_ascii_case(b"epub")
+        || (ext.len() >= 3
+            && ext[0].eq_ignore_ascii_case(&b'z')
+            && ext[1..].iter().all(|b| b.is_ascii_digit()))
     {
         return ARC_FMT_ZIP;
     }
-    if _stricmp(ext, cstr!("rar")) == 0 {
+    if ext.eq_ignore_ascii_case(b"rar")
+        || (ext.len() == 3
+            && matches!(ext[0].to_ascii_lowercase(), b'r'..=b'y')
+            && ext[1].is_ascii_digit()
+            && ext[2].is_ascii_digit())
+    {
         return ARC_FMT_RAR;
     }
-    if _stricmp(ext, cstr!("arj")) == 0 {
+    if ext.eq_ignore_ascii_case(b"arj")
+        || (ext.len() >= 3
+            && ext[0].eq_ignore_ascii_case(&b'a')
+            && ext[1..].iter().all(|b| b.is_ascii_digit()))
+    {
         return ARC_FMT_ARJ;
     }
     ARC_FMT_KRM
+}
+
+pub(crate) unsafe fn arc_fmt_from_ext(path: *mut i8) -> i32 {
+    if !path.is_null() {
+        let bytes = core::ffi::CStr::from_ptr(path).to_bytes();
+        if let Some((dot, _)) = kram_split_parse(bytes) {
+            let inner = &bytes[..dot];
+            let file_start = inner
+                .iter()
+                .rposition(|&b| b == b'/' || b == b'\\')
+                .map_or(0, |i| i + 1);
+            if let Some(d2) = inner[file_start..].iter().rposition(|&b| b == b'.') {
+                return arc_fmt_from_ext_bytes(&inner[file_start + d2 + 1..]);
+            }
+        }
+    }
+    let ext: *mut i8 = kram_get_ext(path);
+    arc_fmt_from_ext_bytes(core::ffi::CStr::from_ptr(ext).to_bytes())
 }
 
 pub(crate) unsafe fn arc_fmt_from_file(path: *mut i8) -> i32 {
@@ -263,10 +802,7 @@ pub(crate) unsafe fn arc_fmt_from_file(path: *mut i8) -> i32 {
     fmt
 }
 
-unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
-    if fp.is_null() {
-        return ARC_FMT_AUTO;
-    }
+unsafe fn detect_magic(fp: *mut _iobuf) -> i32 {
     let mut hdr: [u8; 64] = [0; 64];
     let n: usize = fread(
         hdr.as_mut_ptr() as *mut c_void,
@@ -305,7 +841,37 @@ unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
     if n >= 4usize && hdr[0] as i32 == 96 && hdr[1] as i32 == 234 {
         return ARC_FMT_ARJ;
     }
-    // Fallback to extension if SFX/prefixed archive
+    ARC_FMT_AUTO
+}
+
+unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
+    if fp.is_null() {
+        return ARC_FMT_AUTO;
+    }
+    let fmt = detect_magic(fp);
+    if fmt != ARC_FMT_AUTO {
+        return fmt;
+    }
+    // For later raw-split parts (.002+), inspect part .001's magic bytes.
+    if !path.is_null() {
+        let bytes = core::ffi::CStr::from_ptr(path).to_bytes();
+        if let Some((dot, width)) = kram_split_parse(bytes) {
+            let first = kram_split_part_name(&bytes[..dot], 1, width);
+            if first.as_slice() != bytes {
+                if let Ok(cs) = CString::new(first) {
+                    let fp1 = kram_open_read(cs.as_ptr().cast_mut());
+                    if !fp1.is_null() {
+                        let f1 = detect_magic(fp1);
+                        fclose(fp1);
+                        if f1 != ARC_FMT_AUTO {
+                            return f1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback to extension if SFX/prefixed or later split volume
     arc_fmt_from_ext(path)
 }
 
@@ -2333,4 +2899,366 @@ pub(crate) unsafe fn read_stored(
         pos += n;
     }
     Some(crc)
+}
+
+#[cfg(test)]
+mod split_create_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct SplitGuard;
+    impl Drop for SplitGuard {
+        fn drop(&mut self) {
+            unsafe {
+                kram_split_set(0);
+            }
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(std::format!(
+                "kram-split-create-{}-{}-{}",
+                tag,
+                std::process::id(),
+                SEQ.fetch_add(1, Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn cpath(p: &Path) -> CString {
+        CString::new(p.to_str().unwrap()).unwrap()
+    }
+
+    fn make_payloads() -> Vec<(&'static str, Vec<u8>)> {
+        // 1) Small text file
+        let f1 = b"Hello multi-volume world!\nLine two of text.\n".to_vec();
+        // 2) Compressible file (~36 KB)
+        let mut f2 = Vec::with_capacity(36_000);
+        for i in 0..900u32 {
+            let line = std::format!("record-{i:04}: alpha beta gamma delta 0123456789\n");
+            f2.extend_from_slice(line.as_bytes());
+        }
+        // 3) Incompressible pseudorandom file (~30 KB) so compressed output
+        //    is guaranteed to span several 8 KiB volumes in every format.
+        let mut f3 = Vec::with_capacity(30_000);
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for _ in 0..30_000 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            f3.push((s >> 32) as u8);
+        }
+        // 4) Nested subdirectory file
+        let mut f4 = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            f4.push(((i * 73) ^ (i >> 3)) as u8);
+        }
+        alloc::vec![
+            ("hello.txt", f1),
+            ("compressible.log", f2),
+            ("random.bin", f3),
+            ("sub/nested.dat", f4),
+        ]
+    }
+
+    fn write_inputs(root: &Path, files: &[(&str, Vec<u8>)]) {
+        for (rel, data) in files {
+            let p = root.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, data).unwrap();
+        }
+    }
+
+    fn verify_and_roundtrip(
+        arc_path: &Path,
+        out_dir: &Path,
+        files: &[(&str, Vec<u8>)],
+        label: &str,
+    ) {
+        let arc_c = cpath(arc_path);
+        unsafe {
+            // List
+            let mut lst: KramArcListing = core::mem::zeroed();
+            assert!(
+                kram_arc_list(arc_c.as_ptr().cast_mut(), &raw mut lst),
+                "{label}: kram_arc_list failed on {}",
+                arc_path.display()
+            );
+            assert_eq!(lst.n_entries, files.len(), "{label}: entry count mismatch");
+            kram_arc_listing_free(&raw mut lst);
+
+            // Verify (in-memory)
+            let mut vstats: KramUnpackStats = core::mem::zeroed();
+            assert!(
+                kram_arc_unpack(
+                    arc_c.as_ptr().cast_mut(),
+                    ptr::null_mut(),
+                    &raw mut vstats,
+                    true,
+                ),
+                "{label}: verify failed on {}",
+                arc_path.display()
+            );
+            assert_eq!(vstats.verified_ok, files.len(), "{label}: verified_ok mismatch");
+
+            // Extract single entry (preview path)
+            for (rel, expected) in files {
+                let rel_c = CString::new(*rel).unwrap();
+                let mut buf: KramBuf = core::mem::zeroed();
+                assert!(
+                    kram_arc_extract_one(
+                        arc_c.as_ptr().cast_mut(),
+                        rel_c.as_ptr().cast_mut(),
+                        &raw mut buf,
+                    ),
+                    "{label}: extract_one failed for {rel} on {}",
+                    arc_path.display()
+                );
+                assert_eq!(buf.bytes(), expected.as_slice(), "{label}: extract_one bytes mismatch for {rel}");
+                buf_free(&raw mut buf);
+            }
+
+            // Full unpack to disk
+            let _ = std::fs::remove_dir_all(out_dir);
+            let out_c = cpath(out_dir);
+            let mut ustats: KramUnpackStats = core::mem::zeroed();
+            assert!(
+                kram_arc_unpack(
+                    arc_c.as_ptr().cast_mut(),
+                    out_c.as_ptr().cast_mut(),
+                    &raw mut ustats,
+                    true,
+                ),
+                "{label}: unpack failed on {}",
+                arc_path.display()
+            );
+            assert_eq!(ustats.verified_ok, files.len(), "{label}: unpack count mismatch");
+        }
+        for (rel, expected) in files {
+            let got = std::fs::read(out_dir.join(rel)).unwrap();
+            assert_eq!(got, *expected, "{label}: unpacked bytes mismatch for {rel}");
+        }
+    }
+
+    #[test]
+    fn split_pack_and_convert_roundtrip_all_formats() {
+        let _guard = SplitGuard;
+        let tmp = TempDir::new("all");
+        let src_dir = tmp.0.join("src");
+        let files = make_payloads();
+        write_inputs(&src_dir, &files);
+        let src_c = cpath(&src_dir);
+        let split_size: u64 = 8192;
+
+        // 1. KRAM split (.kram.001, .kram.002, ...)
+        {
+            let base = tmp.0.join("out.kram");
+            let base_c = cpath(&base);
+            unsafe {
+                kram_split_set(split_size);
+                let mut ps: KramPackStats = core::mem::zeroed();
+                assert!(kram_arc_pack(
+                    src_c.as_ptr().cast_mut(),
+                    base_c.as_ptr().cast_mut(),
+                    ARC_FMT_KRM,
+                    MODE_BALANCED,
+                    ptr::null_mut(),
+                    &raw mut ps,
+                    true,
+                ));
+                kram_split_set(0);
+            }
+            assert!(!base.exists(), "KRAM split should not leave unsplit base");
+            let p1 = tmp.0.join("out.kram.001");
+            let p2 = tmp.0.join("out.kram.002");
+            let p3 = tmp.0.join("out.kram.003");
+            assert!(p1.exists() && p2.exists() && p3.exists(), "KRAM should create >=3 volumes");
+            assert!(std::fs::metadata(&p1).unwrap().len() <= split_size);
+            assert!(std::fs::metadata(&p2).unwrap().len() <= split_size);
+            verify_and_roundtrip(&p1, &tmp.0.join("u_krm_1"), &files, "kram-first");
+            verify_and_roundtrip(&p2, &tmp.0.join("u_krm_2"), &files, "kram-second");
+        }
+
+        // 2. ZIP native PKWARE split (.z01, .z02, ..., .zip)
+        {
+            let base = tmp.0.join("out.zip");
+            let base_c = cpath(&base);
+            unsafe {
+                kram_split_set(split_size);
+                let mut ps: KramPackStats = core::mem::zeroed();
+                assert!(kram_arc_pack(
+                    src_c.as_ptr().cast_mut(),
+                    base_c.as_ptr().cast_mut(),
+                    ARC_FMT_ZIP,
+                    MODE_BALANCED,
+                    ptr::null_mut(),
+                    &raw mut ps,
+                    true,
+                ));
+                kram_split_set(0);
+            }
+            let z1 = tmp.0.join("out.z01");
+            let z2 = tmp.0.join("out.z02");
+            assert!(z1.exists() && z2.exists() && base.exists(), "ZIP should create .z01/.z02/.../.zip");
+            let z1_bytes = std::fs::read(&z1).unwrap();
+            assert_eq!(&z1_bytes[..4], b"PK\x07\x08", "ZIP .z01 must begin with PKWARE split signature");
+            assert!(z1_bytes.len() as u64 <= split_size);
+            assert!(std::fs::metadata(&z2).unwrap().len() <= split_size);
+            verify_and_roundtrip(&base, &tmp.0.join("u_zip_last"), &files, "zip-last");
+            verify_and_roundtrip(&z1, &tmp.0.join("u_zip_first"), &files, "zip-first");
+        }
+
+        // 3. RAR5 native multi-volume (.part01.rar, .part02.rar, ...)
+        {
+            let base = tmp.0.join("out.rar");
+            let base_c = cpath(&base);
+            unsafe {
+                kram_split_set(split_size);
+                let mut ps: KramPackStats = core::mem::zeroed();
+                assert!(kram_arc_pack(
+                    src_c.as_ptr().cast_mut(),
+                    base_c.as_ptr().cast_mut(),
+                    ARC_FMT_RAR,
+                    MODE_BALANCED,
+                    ptr::null_mut(),
+                    &raw mut ps,
+                    true,
+                ));
+                kram_split_set(0);
+            }
+            assert!(!base.exists(), "RAR5 split should not leave unsplit .rar");
+            let r1 = tmp.0.join("out.part01.rar");
+            let r2 = tmp.0.join("out.part02.rar");
+            let r3 = tmp.0.join("out.part03.rar");
+            assert!(r1.exists() && r2.exists() && r3.exists(), "RAR5 should create >=3 volumes");
+            for p in [&r1, &r2, &r3] {
+                let b = std::fs::read(p).unwrap();
+                assert_eq!(&b[..8], b"Rar!\x1a\x07\x01\x00", "RAR5 volume signature missing");
+                assert!(b.len() as u64 <= split_size, "RAR5 volume exceeded split_size");
+            }
+            verify_and_roundtrip(&r1, &tmp.0.join("u_rar_1"), &files, "rar-first");
+            verify_and_roundtrip(&r2, &tmp.0.join("u_rar_2"), &files, "rar-second");
+        }
+
+        // 4. ARJ native multi-volume (.arj, .a01, .a02, ...)
+        {
+            let base = tmp.0.join("out.arj");
+            let base_c = cpath(&base);
+            unsafe {
+                kram_split_set(split_size);
+                let mut ps: KramPackStats = core::mem::zeroed();
+                assert!(kram_arc_pack(
+                    src_c.as_ptr().cast_mut(),
+                    base_c.as_ptr().cast_mut(),
+                    ARC_FMT_ARJ,
+                    MODE_BALANCED,
+                    ptr::null_mut(),
+                    &raw mut ps,
+                    true,
+                ));
+                kram_split_set(0);
+            }
+            let a1 = tmp.0.join("out.a01");
+            let a2 = tmp.0.join("out.a02");
+            assert!(base.exists() && a1.exists() && a2.exists(), "ARJ should create .arj/.a01/.a02");
+            for p in [&base, &a1, &a2] {
+                let b = std::fs::read(p).unwrap();
+                assert_eq!(&b[..2], &[0x60, 0xea], "ARJ volume signature missing");
+                assert!(b.len() as u64 <= split_size, "ARJ volume exceeded split_size");
+            }
+            verify_and_roundtrip(&base, &tmp.0.join("u_arj_1"), &files, "arj-first");
+            verify_and_roundtrip(&a1, &tmp.0.join("u_arj_2"), &files, "arj-second");
+        }
+
+        // 5. Single-volume fallback when archive fits within split_size
+        let huge_split: u64 = 10 * 1024 * 1024;
+        for (ext, fmt, unexpected_part) in [
+            ("kram", ARC_FMT_KRM, "single.kram.001"),
+            ("zip", ARC_FMT_ZIP, "single.z01"),
+            ("rar", ARC_FMT_RAR, "single.part01.rar"),
+            ("arj", ARC_FMT_ARJ, "single.a01"),
+        ] {
+            let p = tmp.0.join(std::format!("single.{ext}"));
+            let p_c = cpath(&p);
+            unsafe {
+                kram_split_set(huge_split);
+                let mut ps: KramPackStats = core::mem::zeroed();
+                assert!(
+                    kram_arc_pack(
+                        src_c.as_ptr().cast_mut(),
+                        p_c.as_ptr().cast_mut(),
+                        fmt,
+                        MODE_FAST,
+                        ptr::null_mut(),
+                        &raw mut ps,
+                        true,
+                    ),
+                    "single-volume fallback pack failed for {ext}"
+                );
+                kram_split_set(0);
+            }
+            assert!(p.exists(), "single-volume {ext} file missing");
+            assert!(
+                !tmp.0.join(unexpected_part).exists(),
+                "single-volume {ext} should not create {unexpected_part}"
+            );
+            verify_and_roundtrip(
+                &p,
+                &tmp.0.join(std::format!("u_single_{ext}")),
+                &files,
+                ext,
+            );
+        }
+
+        // 6. Convert with split: single.zip -> conv.part01.rar -> conv2.z01..conv2.zip
+        {
+            let in_zip = tmp.0.join("single.zip");
+            let out_rar = tmp.0.join("conv.rar");
+            let in_zip_c = cpath(&in_zip);
+            let out_rar_c = cpath(&out_rar);
+            unsafe {
+                kram_split_set(split_size);
+                assert!(kram_arc_convert(
+                    in_zip_c.as_ptr().cast_mut(),
+                    out_rar_c.as_ptr().cast_mut(),
+                    ARC_FMT_RAR,
+                    MODE_FAST,
+                    ptr::null_mut(),
+                ));
+                kram_split_set(0);
+            }
+            let r1 = tmp.0.join("conv.part01.rar");
+            let r2 = tmp.0.join("conv.part02.rar");
+            assert!(r1.exists() && r2.exists(), "convert -> split RAR5 volumes missing");
+            verify_and_roundtrip(&r1, &tmp.0.join("u_conv_rar"), &files, "conv-rar");
+
+            let out_zip = tmp.0.join("conv2.zip");
+            let r1_c = cpath(&r1);
+            let out_zip_c = cpath(&out_zip);
+            unsafe {
+                kram_split_set(split_size);
+                assert!(kram_arc_convert(
+                    r1_c.as_ptr().cast_mut(),
+                    out_zip_c.as_ptr().cast_mut(),
+                    ARC_FMT_ZIP,
+                    MODE_FAST,
+                    ptr::null_mut(),
+                ));
+                kram_split_set(0);
+            }
+            assert!(tmp.0.join("conv2.z01").exists() && out_zip.exists());
+            verify_and_roundtrip(&out_zip, &tmp.0.join("u_conv_zip"), &files, "conv-zip");
+        }
+    }
 }

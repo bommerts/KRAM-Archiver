@@ -525,17 +525,54 @@ unsafe extern "C" fn manual_update_worker(arg: *mut c_void) -> u32 {
 static mut g_main: *mut MainState = ptr::null_mut::<MainState>();
 
 unsafe fn is_supported_archive_ext(path: *mut i8) -> bool {
-    supported_extension(path_extension(core::ffi::CStr::from_ptr(path).to_bytes()))
+    supported_archive_label(core::ffi::CStr::from_ptr(path).to_bytes()).is_some()
 }
 
 fn supported_extension(ext: &[u8]) -> bool {
-    match ext.len() {
-        4 => ext.eq_ignore_ascii_case(b"kram"),
-        3 => [b"krm", b"zip", b"rar", b"arj"]
-            .iter()
-            .any(|&s| ext.eq_ignore_ascii_case(s)),
-        _ => false,
+    archive_label_for_ext(ext).is_some()
+}
+
+fn archive_label_for_ext(ext: &[u8]) -> Option<&'static [u8]> {
+    if ext.eq_ignore_ascii_case(b"kram") || ext.eq_ignore_ascii_case(b"krm") {
+        return Some(b"KRAM\0");
     }
+    if ext.eq_ignore_ascii_case(b"zip")
+        || (ext.len() >= 3
+            && ext[0].eq_ignore_ascii_case(&b'z')
+            && ext[1..].iter().all(|b| b.is_ascii_digit()))
+    {
+        return Some(b"ZIP\0");
+    }
+    if ext.eq_ignore_ascii_case(b"rar")
+        || (ext.len() == 3
+            && matches!(ext[0].to_ascii_lowercase(), b'r'..=b'y')
+            && ext[1].is_ascii_digit()
+            && ext[2].is_ascii_digit())
+    {
+        return Some(b"RAR\0");
+    }
+    if ext.eq_ignore_ascii_case(b"arj")
+        || (ext.len() >= 3
+            && ext[0].eq_ignore_ascii_case(&b'a')
+            && ext[1..].iter().all(|b| b.is_ascii_digit()))
+    {
+        return Some(b"ARJ\0");
+    }
+    None
+}
+
+fn supported_archive_label(path: &[u8]) -> Option<&'static [u8]> {
+    let ext = path_extension(path);
+    if let Some(label) = archive_label_for_ext(ext) {
+        return Some(label);
+    }
+    // Raw split volumes such as archive.zip.001, archive.kram.001, archive.arj.001.
+    if ext.len() >= 3 && ext.iter().all(|b| b.is_ascii_digit()) {
+        let stem_end = path.len().saturating_sub(ext.len() + 1);
+        let inner = path_extension(&path[..stem_end]);
+        return archive_label_for_ext(inner);
+    }
+    None
 }
 
 unsafe fn str_icontains(hay: *mut i8, needle: *mut i8) -> bool {
@@ -1632,27 +1669,14 @@ unsafe fn reload_view(st: *mut MainState) {
                         } else {
                             r.raw_size = (fd.nFileSizeHigh as u64) << 32 | fd.nFileSizeLow as u64;
                             let ext: *mut i8 = kram_get_ext(r.name);
-                            if supported_extension(core::ffi::CStr::from_ptr(ext).to_bytes()) {
+                            let name_bytes = core::ffi::CStr::from_ptr(r.name).to_bytes();
+                            if let Some(label) = supported_archive_label(name_bytes) {
                                 r.kind = ROW_ARCHIVE;
                                 snprintf!(
                                     &raw mut r.type_str as *mut i8,
                                     size_of::<[i8; 24]>(),
                                     cstr!("%s"),
-                                    if _stricmp(ext, cstr!("kram")) == 0
-                                        || _stricmp(ext, cstr!("krm")) == 0
-                                    {
-                                        cstr!("KRAM")
-                                    } else {
-                                        if _stricmp(ext, cstr!("zip")) == 0 {
-                                            cstr!("ZIP")
-                                        } else {
-                                            if _stricmp(ext, cstr!("rar")) == 0 {
-                                                cstr!("RAR")
-                                            } else {
-                                                cstr!("ARJ")
-                                            }
-                                        }
-                                    }
+                                    label.as_ptr().cast_mut().cast::<i8>()
                                 );
                             } else {
                                 r.kind = ROW_FILE;
@@ -2578,6 +2602,7 @@ unsafe fn action_pack_paths(
     );
     task.fmt = cfg.fmt;
     task.mode = cfg.mode;
+    task.split_bytes = cfg.split_bytes;
     task.nopts.model_spec = &raw mut cfg.neural_model as *mut i8;
     task.nopts.use_fp8 = cfg.neural_fp8;
     task.nopts.chunk_len = cfg.neural_ctx;
@@ -2754,6 +2779,7 @@ unsafe fn action_convert_archive(
     );
     task.fmt = cfg.fmt;
     task.mode = cfg.mode;
+    task.split_bytes = cfg.split_bytes;
     task.nopts.model_spec = cstr!("Qwen/Qwen2.5-0.5B");
     task.nopts.use_fp8 = 1;
     task.nopts.chunk_len = 512;
@@ -5184,7 +5210,7 @@ unsafe fn handle_command(st: *mut MainState, id: i32) {
                 let mut ofn: tagOFNW = unsafe { core::mem::zeroed() };
                 ofn.lStructSize = size_of::<tagOFNW>() as u32;
                 ofn.hwndOwner = (*st).hwnd;
-                ofn.lpstrFilter = wide!("All Supported Archives (*.kram;*.krm;*.zip;*.rar;*.arj)\0*.kram;*.krm;*.zip;*.rar;*.arj\0KRAM (*.kram;*.krm)\0*.kram;*.krm\0ZIP (*.zip)\0*.zip\0RAR (*.rar)\0*.rar\0ARJ (*.arj)\0*.arj\0All Files (*.*)\0*.*\0");
+                ofn.lpstrFilter = wide!("All Supported Archives (*.kram;*.krm;*.zip;*.z01;*.rar;*.r00;*.arj;*.a01;*.001)\0*.kram;*.krm;*.zip;*.z01;*.rar;*.r00;*.arj;*.a01;*.001\0KRAM (*.kram;*.krm;*.001)\0*.kram;*.krm;*.001\0ZIP (*.zip;*.z01;*.001)\0*.zip;*.z01;*.001\0RAR (*.rar;*.r00;*.001)\0*.rar;*.r00;*.001\0ARJ (*.arj;*.a01;*.001)\0*.arj;*.a01;*.001\0All Files (*.*)\0*.*\0");
                 ofn.lpstrFile = fbuf.as_mut_ptr();
                 ofn.nMaxFile = (MAX_PATH * 2) as u32;
                 ofn.Flags = (524288 | 4096 | 2048) as u32;

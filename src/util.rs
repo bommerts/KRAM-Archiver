@@ -1,9 +1,157 @@
 use crate::*;
 use core::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU32,
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
 };
 const KRAM_PATH_CAP: i32 = 4096;
+pub(crate) const KRAM_MIN_SPLIT: u64 = 4096;
+
+#[cfg(not(test))]
+static SPLIT_VOLUME_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+std::thread_local! {
+    static SPLIT_VOLUME_BYTES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+pub(crate) unsafe fn kram_split_set(bytes: u64) {
+    #[cfg(not(test))]
+    SPLIT_VOLUME_BYTES.store(bytes, SeqCst);
+    #[cfg(test)]
+    SPLIT_VOLUME_BYTES.with(|c| c.set(bytes));
+}
+
+pub(crate) fn kram_split_bytes() -> u64 {
+    #[cfg(not(test))]
+    {
+        SPLIT_VOLUME_BYTES.load(SeqCst)
+    }
+    #[cfg(test)]
+    {
+        SPLIT_VOLUME_BYTES.with(|c| c.get())
+    }
+}
+
+// Parse a human-readable split volume size such as "100M", "2G", "4.7GB", "65536".
+// Returns Some(0) for empty/"none"/"single"/"single file", None on invalid or < 4 KiB.
+pub(crate) fn kram_parse_split_size(raw: &[u8]) -> Option<u64> {
+    let mut start = 0usize;
+    let mut end = raw.len();
+    while start < end && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && raw[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let s = &raw[start..end];
+    if s.is_empty()
+        || s == b"0"
+        || s.eq_ignore_ascii_case(b"none")
+        || s.eq_ignore_ascii_case(b"off")
+        || s.eq_ignore_ascii_case(b"single")
+        || s.eq_ignore_ascii_case(b"single file")
+    {
+        return Some(0);
+    }
+    let mut i = 0usize;
+    let mut int_part: u128 = 0;
+    let mut has_digit = false;
+    while i < s.len() && s[i].is_ascii_digit() {
+        has_digit = true;
+        int_part = int_part
+            .checked_mul(10)?
+            .checked_add(u128::from(s[i] - b'0'))?;
+        i += 1;
+    }
+    let mut frac_part: u128 = 0;
+    let mut frac_scale: u128 = 1;
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        while i < s.len() && s[i].is_ascii_digit() {
+            has_digit = true;
+            if frac_scale < 1_000_000_000 {
+                frac_part = frac_part * 10 + u128::from(s[i] - b'0');
+                frac_scale *= 10;
+            }
+            i += 1;
+        }
+    }
+    if !has_digit {
+        return None;
+    }
+    while i < s.len() && s[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let unit = &s[i..];
+    let mult: u128 = if unit.is_empty() || unit.eq_ignore_ascii_case(b"b") {
+        1
+    } else if unit.eq_ignore_ascii_case(b"k")
+        || unit.eq_ignore_ascii_case(b"kb")
+        || unit.eq_ignore_ascii_case(b"kib")
+    {
+        1024
+    } else if unit.eq_ignore_ascii_case(b"m")
+        || unit.eq_ignore_ascii_case(b"mb")
+        || unit.eq_ignore_ascii_case(b"mib")
+    {
+        1024 * 1024
+    } else if unit.eq_ignore_ascii_case(b"g")
+        || unit.eq_ignore_ascii_case(b"gb")
+        || unit.eq_ignore_ascii_case(b"gib")
+    {
+        1024 * 1024 * 1024
+    } else if unit.eq_ignore_ascii_case(b"t")
+        || unit.eq_ignore_ascii_case(b"tb")
+        || unit.eq_ignore_ascii_case(b"tib")
+    {
+        1024 * 1024 * 1024 * 1024
+    } else {
+        return None;
+    };
+    let bytes = int_part
+        .checked_mul(mult)?
+        .checked_add(frac_part.checked_mul(mult)? / frac_scale)?;
+    if bytes == 0 {
+        return Some(0);
+    }
+    if bytes < u128::from(KRAM_MIN_SPLIT) || bytes > u128::from(u64::MAX) {
+        return None;
+    }
+    Some(bytes as u64)
+}
+
+#[cfg(test)]
+mod split_size_tests {
+    use super::*;
+
+    #[test]
+    fn parses_human_readable_split_sizes() {
+        assert_eq!(kram_parse_split_size(b""), Some(0));
+        assert_eq!(kram_parse_split_size(b"0"), Some(0));
+        assert_eq!(kram_parse_split_size(b"none"), Some(0));
+        assert_eq!(kram_parse_split_size(b"OFF"), Some(0));
+        assert_eq!(kram_parse_split_size(b"Single file"), Some(0));
+        assert_eq!(kram_parse_split_size(b"  single  "), Some(0));
+
+        assert_eq!(kram_parse_split_size(b"4096"), Some(4096));
+        assert_eq!(kram_parse_split_size(b"4K"), Some(4096));
+        assert_eq!(kram_parse_split_size(b"4 KB"), Some(4096));
+        assert_eq!(kram_parse_split_size(b"16kib"), Some(16 * 1024));
+        assert_eq!(kram_parse_split_size(b"100M"), Some(100 * 1024 * 1024));
+        assert_eq!(kram_parse_split_size(b"100 MB"), Some(100 * 1024 * 1024));
+        assert_eq!(kram_parse_split_size(b"1.5G"), Some(1610612736));
+        assert_eq!(
+            kram_parse_split_size(b"2T"),
+            Some(2 * 1024 * 1024 * 1024 * 1024)
+        );
+
+        assert_eq!(kram_parse_split_size(b"4095"), None);
+        assert_eq!(kram_parse_split_size(b"1K"), None);
+        assert_eq!(kram_parse_split_size(b"abc"), None);
+        assert_eq!(kram_parse_split_size(b"10X"), None);
+        assert_eq!(kram_parse_split_size(b"-5M"), None);
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1542,6 +1690,19 @@ pub(crate) unsafe fn write_verified_file(path: *mut i8, bytes: &[u8]) -> bool {
 
 // Lets a caller refuse before any work. kram_output_open still has the final say.
 #[cfg(windows)]
+pub(crate) unsafe fn kram_delete_file(path: *mut i8) {
+    let mut wide = [0u16; KRAM_PATH_CAP as usize];
+    if kram_wpath(path, wide.as_mut_ptr(), wide.len()) {
+        DeleteFileW(wide.as_mut_ptr());
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn kram_delete_file(path: *mut i8) {
+    unlink(path);
+}
+
+#[cfg(windows)]
 pub(crate) unsafe fn output_exists(path: *mut i8) -> bool {
     let mut wide = [0; KRAM_PATH_CAP as usize];
     kram_wpath(path, wide.as_mut_ptr(), wide.len())
@@ -2159,6 +2320,78 @@ pub(crate) unsafe fn kram_write_archive(
 pub(crate) type ReadHandle = *mut c_void;
 #[cfg(target_os = "linux")]
 pub(crate) type ReadHandle = i32;
+
+#[cfg(windows)]
+pub(crate) const INVALID_READ_HANDLE: ReadHandle = -1isize as ReadHandle;
+#[cfg(target_os = "linux")]
+pub(crate) const INVALID_READ_HANDLE: ReadHandle = -1;
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn valid_read_handle(h: ReadHandle) -> bool {
+    !h.is_null() && h != INVALID_READ_HANDLE
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn valid_read_handle(h: ReadHandle) -> bool {
+    h >= 0
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn open_read_handle(path: *mut i8) -> ReadHandle {
+    const READ: u32 = 0x8000_0000;
+    const SHARE_ALL: u32 = 7;
+    const OPEN_EXISTING: u32 = 3;
+    const OVERLAPPED: u32 = 0x4000_0000;
+    let mut wide: [u16; 4096] = [0; 4096];
+    if !kram_wpath(path, &raw mut wide as *mut u16, KRAM_PATH_CAP as usize) {
+        return INVALID_READ_HANDLE;
+    }
+    CreateFileW(
+        wide.as_mut_ptr(),
+        READ,
+        SHARE_ALL,
+        ptr::null_mut(),
+        OPEN_EXISTING,
+        OVERLAPPED,
+        ptr::null_mut(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn open_read_handle(path: *mut i8) -> ReadHandle {
+    libc::open(path, libc::O_RDONLY)
+}
+
+#[cfg(windows)]
+pub(crate) unsafe fn close_read_handle(h: ReadHandle) {
+    if valid_read_handle(h) {
+        CloseHandle(h);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn close_read_handle(h: ReadHandle) {
+    if valid_read_handle(h) {
+        close(h);
+    }
+}
+
+pub(crate) unsafe fn kram_file_size(path: *mut i8) -> Option<u64> {
+    let fp = kram_open_read(path);
+    if fp.is_null() {
+        return None;
+    }
+    let size = if _fseeki64(fp, 0, 2) == 0 {
+        let pos = _ftelli64(fp);
+        (pos >= 0).then_some(pos as u64)
+    } else {
+        None
+    };
+    fclose(fp);
+    size
+}
 
 #[cfg(windows)]
 pub(crate) unsafe fn reopen_for_offsets(fp: *mut _iobuf) -> ReadHandle {

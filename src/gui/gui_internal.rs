@@ -59,6 +59,7 @@ pub(crate) struct GuiPackCfg {
     pub(crate) out_path: [i8; 4096],
     pub(crate) fmt: i32,
     pub(crate) mode: i32,
+    pub(crate) split_bytes: u64,
     pub(crate) neural_model: [i8; 128],
     pub(crate) neural_fp8: i32,
     pub(crate) neural_ctx: i32,
@@ -80,6 +81,7 @@ pub(crate) struct GuiConvertCfg {
     pub(crate) out_path: [i8; 4096],
     pub(crate) fmt: i32,
     pub(crate) mode: i32,
+    pub(crate) split_bytes: u64,
     pub(crate) confirmed: bool,
 }
 
@@ -93,6 +95,7 @@ pub(crate) struct GuiOpTask {
     pub(crate) out_path: [i8; 4096],
     pub(crate) fmt: i32,
     pub(crate) mode: i32,
+    pub(crate) split_bytes: u64,
     pub(crate) nopts: KramNeuralOpts,
     pub(crate) open_dest_after: bool,
     pub(crate) auto_close_on_ok: bool,

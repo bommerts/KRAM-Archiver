@@ -59,6 +59,7 @@ pub(crate) struct ZipReader {
     pub(crate) count: usize,
     pub(crate) files: usize,
     pub(crate) total_raw: u64,
+    pub(crate) split_disks: bool,
 }
 
 // Neighbouring entries that one worker reads with a single request. Their
@@ -269,9 +270,9 @@ unsafe fn zip_put_u64le(p: &mut *mut u8, v: u64) {
 }
 
 // Unified LFH and CD header serializer writing directly into a caller-owned
-// KramBuf with a single upfront reserve (74 + name.len() max bytes).
+// KramBuf with a single upfront reserve (78 + name.len() max bytes).
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn zip_append_record(
+pub(crate) unsafe fn zip_append_record_disk(
     out: &mut KramBuf,
     name: &[u8],
     method: u16,
@@ -280,17 +281,22 @@ pub(crate) unsafe fn zip_append_record(
     packed: u64,
     raw: u64,
     offset: u64,
+    disk_start: u32,
     central: bool,
 ) {
     let large = packed >= u32::MAX as u64 || raw >= u32::MAX as u64;
     let distant = offset >= u32::MAX as u64;
-    let ver_needed: u16 = if large || distant { 45 } else { 20 };
+    let big_disk = central && disk_start >= u16::MAX as u32;
+    let ver_needed: u16 = if large || distant || big_disk { 45 } else { 20 };
     let mut body: u16 = if large { 16 } else { 0 };
     if central && distant {
         body += 8;
     }
+    if big_disk {
+        body += 4;
+    }
     let extra_len: u16 = if body == 0 { 0 } else { body + 4 };
-    out.reserve(74 + name.len());
+    out.reserve(78 + name.len());
     let mut p = out.data.add(out.len);
     if central {
         zip_put_u32le(&mut p, 33639248u32);
@@ -311,8 +317,17 @@ pub(crate) unsafe fn zip_append_record(
     zip_put_u16le(&mut p, extra_len);
     if central {
         // comment len (2) + disk start (2) + internal attr (2) + external attr (4)
-        zip_put_u64le(&mut p, 0u64);
         zip_put_u16le(&mut p, 0u16);
+        zip_put_u16le(
+            &mut p,
+            if big_disk {
+                u16::MAX
+            } else {
+                disk_start as u16
+            },
+        );
+        zip_put_u16le(&mut p, 0u16);
+        zip_put_u32le(&mut p, 0u32);
         zip_put_u32le(&mut p, if distant { u32::MAX } else { offset as u32 });
     }
     ptr::copy_nonoverlapping(name.as_ptr(), p, name.len());
@@ -327,7 +342,69 @@ pub(crate) unsafe fn zip_append_record(
         if central && distant {
             zip_put_u64le(&mut p, offset);
         }
+        if big_disk {
+            zip_put_u32le(&mut p, disk_start);
+        }
     }
+    out.len = p.offset_from(out.data) as usize;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn zip_append_record(
+    out: &mut KramBuf,
+    name: &[u8],
+    method: u16,
+    dos_time: u32,
+    crc: u32,
+    packed: u64,
+    raw: u64,
+    offset: u64,
+    central: bool,
+) {
+    zip_append_record_disk(
+        out, name, method, dos_time, crc, packed, raw, offset, 0, central,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn zip_append_end_split(
+    out: &mut KramBuf,
+    total_entries: usize,
+    entries_on_disk: usize,
+    cd_size: u64,
+    cd_offset: u64,
+    cd_disk: u32,
+    last_disk: u32,
+    z64_off: u64,
+    need_zip64: bool,
+) {
+    out.reserve(98);
+    let mut p = out.data.add(out.len);
+    if need_zip64 {
+        zip_put_u32le(&mut p, 101075792u32);
+        zip_put_u64le(&mut p, 44u64);
+        zip_put_u16le(&mut p, 45u16);
+        zip_put_u16le(&mut p, 45u16);
+        zip_put_u32le(&mut p, last_disk);
+        zip_put_u32le(&mut p, cd_disk);
+        zip_put_u64le(&mut p, entries_on_disk as u64);
+        zip_put_u64le(&mut p, total_entries as u64);
+        zip_put_u64le(&mut p, cd_size);
+        zip_put_u64le(&mut p, cd_offset);
+        zip_put_u32le(&mut p, 117853008u32);
+        zip_put_u32le(&mut p, last_disk);
+        zip_put_u64le(&mut p, z64_off);
+        zip_put_u32le(&mut p, last_disk + 1);
+    }
+    // End of Central Directory
+    zip_put_u32le(&mut p, 101010256u32);
+    zip_put_u16le(&mut p, last_disk.min(u16::MAX as u32) as u16);
+    zip_put_u16le(&mut p, cd_disk.min(u16::MAX as u32) as u16);
+    zip_put_u16le(&mut p, entries_on_disk.min(65535) as u16);
+    zip_put_u16le(&mut p, total_entries.min(65535) as u16);
+    zip_put_u32le(&mut p, cd_size.min(u32::MAX as u64) as u32);
+    zip_put_u32le(&mut p, cd_offset.min(u32::MAX as u64) as u32);
+    zip_put_u16le(&mut p, 0u16);
     out.len = p.offset_from(out.data) as usize;
 }
 
@@ -339,33 +416,357 @@ unsafe fn zip_append_end(
     z64_off: u64,
     need_zip64: bool,
 ) {
-    out.reserve(98);
-    let mut p = out.data.add(out.len);
-    if need_zip64 {
-        zip_put_u32le(&mut p, 101075792u32);
-        zip_put_u64le(&mut p, 44u64);
-        zip_put_u16le(&mut p, 45u16);
-        zip_put_u16le(&mut p, 45u16);
-        zip_put_u64le(&mut p, 0u64);
-        zip_put_u64le(&mut p, count as u64);
-        zip_put_u64le(&mut p, count as u64);
-        zip_put_u64le(&mut p, cd_size);
-        zip_put_u64le(&mut p, cd_offset);
-        zip_put_u32le(&mut p, 117853008u32);
-        zip_put_u32le(&mut p, 0u32);
-        zip_put_u64le(&mut p, z64_off);
-        zip_put_u32le(&mut p, 1u32);
+    zip_append_end_split(
+        out, count, count, cd_size, cd_offset, 0, 0, z64_off, need_zip64,
+    );
+}
+
+// Stream a completed staging ZIP payload + rebuilt Central Directory into a
+// native PKWARE Split ZIP set (.z01, .z02, ..., .zip).
+#[allow(clippy::too_many_arguments)]
+unsafe fn zip_write_split_archive(
+    output_path: *mut i8,
+    out_file: *mut KramOutput,
+    cd_in: &[u8],
+    cd_offset: u64,
+    file_count: usize,
+    total_raw: u64,
+    split_bytes: u64,
+    need_zip64_in: bool,
+) -> Option<(u64, usize)> {
+    let out_bytes = core::ffi::CStr::from_ptr(output_path).to_bytes();
+    let (prefix, upper) = if let Some(dot) = zip_split_ext_pos(out_bytes) {
+        (
+            &out_bytes[..dot],
+            out_bytes.get(dot + 1).is_some_and(|b| b.is_ascii_uppercase()),
+        )
+    } else {
+        (out_bytes, false)
+    };
+
+    // Rebuild the Central Directory with disk numbers and disk-relative LFH
+    // offsets shifted by the 4-byte PK\x07\x08 spanning marker at disk 0.
+    let mut new_cd: KramBuf = core::mem::zeroed();
+    buf_init_cap(&raw mut new_cd, cd_in.len() + file_count * 12);
+    let mut p = 0usize;
+    while p < cd_in.len() {
+        if cd_in.len() - p < 46 {
+            buf_free(&raw mut new_cd);
+            return None;
+        }
+        let h = cd_in.as_ptr().add(p);
+        if rd_u32le(h) != 33639248u32 {
+            buf_free(&raw mut new_cd);
+            return None;
+        }
+        let method = rd_u16le(h.add(10));
+        let dos_time = rd_u32le(h.add(12));
+        let crc = rd_u32le(h.add(16));
+        let mut packed = rd_u32le(h.add(20)) as u64;
+        let mut raw = rd_u32le(h.add(24)) as u64;
+        let nlen = rd_u16le(h.add(28)) as usize;
+        let elen = rd_u16le(h.add(30)) as usize;
+        let clen = rd_u16le(h.add(32)) as usize;
+        let mut old_lfh = rd_u32le(h.add(42)) as u64;
+        if 46 + nlen + elen + clen > cd_in.len() - p {
+            buf_free(&raw mut new_cd);
+            return None;
+        }
+        let name = &cd_in[p + 46..p + 46 + nlen];
+        if packed == u32::MAX as u64 || raw == u32::MAX as u64 || old_lfh == u32::MAX as u64 {
+            let mut ep = p + 46 + nlen;
+            let eend = ep + elen;
+            while ep + 4 <= eend {
+                let id = rd_u16le(cd_in.as_ptr().add(ep));
+                let sz = rd_u16le(cd_in.as_ptr().add(ep + 2)) as usize;
+                ep += 4;
+                if sz > eend - ep {
+                    break;
+                }
+                if id == 1 {
+                    let mut fp = ep;
+                    let fend = ep + sz;
+                    if raw == u32::MAX as u64 && fp + 8 <= fend {
+                        raw = rd_u64le(cd_in.as_ptr().add(fp));
+                        fp += 8;
+                    }
+                    if packed == u32::MAX as u64 && fp + 8 <= fend {
+                        packed = rd_u64le(cd_in.as_ptr().add(fp));
+                        fp += 8;
+                    }
+                    if old_lfh == u32::MAX as u64 && fp + 8 <= fend {
+                        old_lfh = rd_u64le(cd_in.as_ptr().add(fp));
+                    }
+                    break;
+                }
+                ep += sz;
+            }
+        }
+        p += 46 + nlen + elen + clen;
+        let virt = old_lfh.checked_add(4)?;
+        let disk_start = u32::try_from(virt / split_bytes).ok()?;
+        let rel_off = virt % split_bytes;
+        zip_append_record_disk(
+            &mut new_cd,
+            name,
+            method,
+            dos_time,
+            crc,
+            packed,
+            raw,
+            rel_off,
+            disk_start,
+            true,
+        );
     }
-    // End of Central Directory
-    zip_put_u32le(&mut p, 101010256u32);
-    zip_put_u32le(&mut p, 0u32);
-    let n = count.min(65535) as u16;
-    zip_put_u16le(&mut p, n);
-    zip_put_u16le(&mut p, n);
-    zip_put_u32le(&mut p, cd_size.min(u32::MAX as u64) as u32);
-    zip_put_u32le(&mut p, cd_offset.min(u32::MAX as u64) as u32);
-    zip_put_u16le(&mut p, 0u16);
-    out.len = p.offset_from(out.data) as usize;
+
+    let cd_virt = 4u64.checked_add(cd_offset)?;
+    let cd_start_disk = u32::try_from(cd_virt / split_bytes).ok()?;
+    let cd_start_rel = cd_virt % split_bytes;
+    let cd_size = new_cd.len as u64;
+    let end_virt = cd_virt.checked_add(cd_size)?;
+    let raw_end_disk = u32::try_from(end_virt / split_bytes).ok()?;
+    let raw_end_rel = end_virt % split_bytes;
+    let need_z64 = need_zip64_in
+        || file_count >= 65535
+        || cd_size >= u32::MAX as u64
+        || cd_start_rel >= u32::MAX as u64
+        || cd_start_disk >= 65535
+        || raw_end_disk >= 65534
+        || raw_end_rel >= u32::MAX as u64;
+    let end_len = if need_z64 { 98u64 } else { 22u64 };
+    let (last_disk, z64_rel, push_end) = if raw_end_rel + end_len <= split_bytes {
+        (raw_end_disk, raw_end_rel, false)
+    } else {
+        (raw_end_disk.checked_add(1)?, 0u64, true)
+    };
+    if last_disk == 0 || last_disk as usize >= 100_000 {
+        buf_free(&raw mut new_cd);
+        return None;
+    }
+
+    // Count how many CD entries begin on last_disk.
+    let mut entries_on_last = 0usize;
+    if !push_end {
+        let mut q = 0usize;
+        while q + 46 <= new_cd.len {
+            let h = new_cd.data.add(q);
+            let nlen = rd_u16le(h.add(28)) as usize;
+            let elen = rd_u16le(h.add(30)) as usize;
+            let clen = rd_u16le(h.add(32)) as usize;
+            if (cd_virt + q as u64) / split_bytes == last_disk as u64 {
+                entries_on_last += 1;
+            }
+            q += 46 + nlen + elen + clen;
+        }
+    }
+
+    let mut end_buf: KramBuf = core::mem::zeroed();
+    buf_init_cap(&raw mut end_buf, 128);
+    zip_append_end_split(
+        &mut end_buf,
+        file_count,
+        entries_on_last,
+        cd_size,
+        cd_start_rel,
+        cd_start_disk,
+        last_disk,
+        z64_rel,
+        need_z64,
+    );
+
+    // Close the staging output stream so we can read it back cleanly.
+    if !(*out_file).fp.is_null() {
+        let bad = fflush((*out_file).fp) != 0;
+        let close_bad = fclose((*out_file).fp) != 0;
+        (*out_file).fp = ptr::null_mut();
+        if bad || close_bad {
+            buf_free(&raw mut new_cd);
+            buf_free(&raw mut end_buf);
+            return None;
+        }
+    }
+    let src = kram_open_read((*out_file).temp.as_mut_ptr());
+    if src.is_null() {
+        buf_free(&raw mut new_cd);
+        buf_free(&raw mut end_buf);
+        return None;
+    }
+
+    // Stream [PK\x07\x08, staging payload, new_cd, end_buf] into .z01 .. .zip.
+    let mut finished: Vec<alloc::ffi::CString> = Vec::new();
+    let mut cur: KramOutput = core::mem::zeroed();
+    let mut cur_path: Option<alloc::ffi::CString> = None;
+    let mut cur_disk: u32 = 0;
+    let mut cur_written: u64 = 0;
+    let mut total_written: u64 = 0;
+
+    let open_disk = |disk: u32,
+                     cur: &mut KramOutput,
+                     cur_path: &mut Option<alloc::ffi::CString>,
+                     cur_written: &mut u64|
+     -> bool {
+        let cs = if disk == last_disk {
+            match alloc::ffi::CString::new(out_bytes) {
+                Ok(c) => c,
+                Err(_) => return false,
+            }
+        } else {
+            let name = zip_disk_part_name(prefix, disk + 1, upper);
+            match alloc::ffi::CString::new(name) {
+                Ok(c) => c,
+                Err(_) => return false,
+            }
+        };
+        if !kram_output_open(cur, cs.as_ptr().cast_mut()) {
+            return false;
+        }
+        *cur_path = Some(cs);
+        *cur_written = 0;
+        true
+    };
+
+    let finish_disk = |cur: &mut KramOutput,
+                       cur_path: &mut Option<alloc::ffi::CString>,
+                       finished: &mut Vec<alloc::ffi::CString>|
+     -> bool {
+        let Some(p) = cur_path.take() else {
+            return true;
+        };
+        if !kram_output_finish(cur, 0, 0) {
+            return false;
+        }
+        finished.push(p);
+        true
+    };
+
+    let write_stream = |mut data: *const u8,
+                        mut len: usize,
+                        cur: &mut KramOutput,
+                        cur_path: &mut Option<alloc::ffi::CString>,
+                        cur_disk: &mut u32,
+                        cur_written: &mut u64,
+                        total_written: &mut u64,
+                        finished: &mut Vec<alloc::ffi::CString>|
+     -> bool {
+        while len > 0 {
+            if *cur_written >= split_bytes && *cur_disk < last_disk {
+                if !finish_disk(cur, cur_path, finished) {
+                    return false;
+                }
+                *cur_disk += 1;
+                if !open_disk(*cur_disk, cur, cur_path, cur_written) {
+                    return false;
+                }
+            }
+            let room = if *cur_disk < last_disk {
+                (split_bytes - *cur_written) as usize
+            } else {
+                len
+            };
+            let take = len.min(room);
+            if !kram_write_parts(cur.fp, data.cast_mut(), take) {
+                return false;
+            }
+            *cur_written += take as u64;
+            *total_written += take as u64;
+            data = data.add(take);
+            len -= take;
+        }
+        true
+    };
+
+    let mut ok = open_disk(0, &mut cur, &mut cur_path, &mut cur_written);
+    if ok {
+        let sig: [u8; 4] = [0x50, 0x4b, 0x07, 0x08];
+        ok = write_stream(
+            sig.as_ptr(),
+            4,
+            &mut cur,
+            &mut cur_path,
+            &mut cur_disk,
+            &mut cur_written,
+            &mut total_written,
+            &mut finished,
+        );
+    }
+    if ok {
+        let mut buf = Vec::<u8>::new();
+        if buf.try_reserve_exact(65536).is_err() {
+            ok = false;
+        } else {
+            let mut left = cd_offset;
+            while left > 0 {
+                let want = (left as usize).min(65536);
+                if fread(buf.as_mut_ptr().cast(), 1, want, src) != want
+                    || !write_stream(
+                        buf.as_ptr(),
+                        want,
+                        &mut cur,
+                        &mut cur_path,
+                        &mut cur_disk,
+                        &mut cur_written,
+                        &mut total_written,
+                        &mut finished,
+                    )
+                {
+                    ok = false;
+                    break;
+                }
+                left -= want as u64;
+            }
+        }
+    }
+    fclose(src);
+    if ok {
+        ok = write_stream(
+            new_cd.data,
+            new_cd.len,
+            &mut cur,
+            &mut cur_path,
+            &mut cur_disk,
+            &mut cur_written,
+            &mut total_written,
+            &mut finished,
+        );
+    }
+    if ok && push_end {
+        ok = finish_disk(&mut cur, &mut cur_path, &mut finished);
+        if ok {
+            cur_disk += 1;
+            ok = open_disk(cur_disk, &mut cur, &mut cur_path, &mut cur_written);
+        }
+    }
+    if ok {
+        ok = write_stream(
+            end_buf.data,
+            end_buf.len,
+            &mut cur,
+            &mut cur_path,
+            &mut cur_disk,
+            &mut cur_written,
+            &mut total_written,
+            &mut finished,
+        );
+    }
+    if ok {
+        ok = finish_disk(&mut cur, &mut cur_path, &mut finished);
+    }
+    buf_free(&raw mut new_cd);
+    buf_free(&raw mut end_buf);
+    kram_output_abort(out_file);
+    if !ok {
+        if !cur.fp.is_null() {
+            kram_output_abort(&raw mut cur);
+        }
+        kram_delete_paths(&finished);
+        return None;
+    }
+    if !kram_verify_multi_archive(output_path, file_count, total_raw) {
+        kram_delete_paths(&finished);
+        return None;
+    }
+    Some((total_written, finished.len()))
 }
 
 unsafe extern "C" fn pipe_zip_emit(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
@@ -529,6 +930,47 @@ pub(crate) unsafe fn zip_arc_pack_list(
         if cd_offset >= u32::MAX as u64 || cd_size >= u32::MAX as u64 {
             ctx.need_zip64 = true;
         }
+        let split_bytes = kram_split_bytes();
+        let single_end_len = if ctx.need_zip64 { 98u64 } else { 22u64 };
+        let single_total = cd_offset
+            .saturating_add(cd_size)
+            .saturating_add(single_end_len);
+        if split_bytes > 0 && single_total > split_bytes {
+            buf_free(&raw mut ctx.lfh);
+            let res = zip_write_split_archive(
+                output_path,
+                &raw mut out_file,
+                ctx.cd.bytes(),
+                cd_offset,
+                fl.count,
+                ctx.total_raw,
+                split_bytes,
+                ctx.need_zip64,
+            );
+            buf_free(&raw mut ctx.cd);
+            let Some((total_arc, vols)) = res else {
+                return false;
+            };
+            let elapsed: f64 = kram_now_sec() - t0;
+            if !stats.is_null() {
+                (*stats).file_count = fl.count;
+                (*stats).total_raw_bytes = ctx.total_raw;
+                (*stats).archive_bytes = total_arc;
+                (*stats).dedup_saved_bytes = 0u64;
+                (*stats).elapsed_sec = elapsed;
+            }
+            kram_progress_report(1.0f64, cstr!("Done"));
+            if !quiet {
+                let mb: f64 = ctx.total_raw as f64 / 1048576.0f64;
+                let ratio: f64 = if ctx.total_raw != 0 {
+                    100.0f64 * total_arc as f64 / ctx.total_raw as f64
+                } else {
+                    0.0f64
+                };
+                printf!(cstr!("Packed ZIP %zu files (%.2f MB -> %.2f MB, %.2f%%, %zu volumes) in %.2fs (%.1f MB/s) -> %s\n"), fl.count, mb, total_arc as f64 / 1048576.0f64, ratio, vols, elapsed, if elapsed > 0.0f64 { mb / elapsed } else { 0.0f64 }, output_path);
+            }
+            return true;
+        }
         if !zip_write_bytes(
             out_file.fp,
             ctx.cd.data.cast::<c_void>(),
@@ -602,6 +1044,268 @@ pub(crate) unsafe fn zip_arc_pack(
     ok
 }
 
+fn zip_split_ext_pos(path: &[u8]) -> Option<usize> {
+    let file_start = path
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'\\')
+        .map_or(0, |i| i + 1);
+    let dot = path[file_start..].iter().rposition(|&b| b == b'.')? + file_start;
+    Some(dot)
+}
+
+fn zip_is_z_part(path: &[u8]) -> bool {
+    let Some(dot) = zip_split_ext_pos(path) else {
+        return false;
+    };
+    let ext = &path[dot + 1..];
+    ext.len() >= 3
+        && ext[0].eq_ignore_ascii_case(&b'z')
+        && ext[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn zip_disk_part_name(prefix: &[u8], disk_1based: u32, upper: bool) -> Vec<u8> {
+    let mut rev = [0u8; 16];
+    let mut n = disk_1based;
+    let mut len = 0usize;
+    while n > 0 {
+        rev[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    let width = len.max(2);
+    let mut out = Vec::with_capacity(prefix.len() + 2 + width);
+    out.extend_from_slice(prefix);
+    out.push(b'.');
+    out.push(if upper { b'Z' } else { b'z' });
+    for _ in len..width {
+        out.push(b'0');
+    }
+    for i in (0..len).rev() {
+        out.push(rev[i]);
+    }
+    out
+}
+
+unsafe fn zip_find_volume(
+    bytes: &[u8],
+    alt_bytes: Option<&[u8]>,
+) -> Option<(alloc::ffi::CString, u64)> {
+    if let Ok(cs) = alloc::ffi::CString::new(bytes) {
+        if let Some(sz) = kram_file_size(cs.as_ptr().cast_mut()) {
+            return Some((cs, sz));
+        }
+    }
+    if let Some(alt) = alt_bytes {
+        if let Ok(cs) = alloc::ffi::CString::new(alt) {
+            if let Some(sz) = kram_file_size(cs.as_ptr().cast_mut()) {
+                return Some((cs, sz));
+            }
+        }
+    }
+    None
+}
+
+// Inspect EOCD (and optional ZIP64 locator) at the end of a single `.zip`
+// file to see how many disks belong to a PKWARE split archive.
+unsafe fn zip_probe_last_disk(input: *mut KramInput) -> Option<u32> {
+    let len = (*input).len;
+    if len < 22 {
+        return None;
+    }
+    let n = len.min(65557);
+    let tail = kram_input_view(input, len - n, n);
+    if tail.is_null() {
+        return None;
+    }
+    let mut p = n - 22;
+    while rd_u32le(tail.wrapping_add(p)) != 101010256u32
+        || rd_u16le(tail.wrapping_add(p).wrapping_add(20)) as usize != n - p - 22
+    {
+        if p == 0 {
+            return None;
+        }
+        p -= 1;
+    }
+    let eocd_disk = u32::from(rd_u16le(tail.wrapping_add(p).wrapping_add(4)));
+    let limit = len - n + p;
+    if limit >= 20 {
+        let loc = kram_input_view(input, limit - 20, 20);
+        if !loc.is_null() && rd_u32le(loc) == 117853008u32 {
+            let total_disks = rd_u32le(loc.wrapping_add(16));
+            if total_disks > 1 && (eocd_disk == u16::MAX as u32 || total_disks == eocd_disk + 1) {
+                return Some(total_disks - 1);
+            }
+        }
+    }
+    Some(eocd_disk)
+}
+
+enum ZipInputOpen {
+    Ok,
+    Invalid,
+    Reported,
+}
+
+unsafe fn zip_open_input(
+    input: *mut KramInput,
+    path: *mut i8,
+    split_disks: *mut bool,
+    quiet: bool,
+) -> ZipInputOpen {
+    *split_disks = false;
+    let bytes = core::ffi::CStr::from_ptr(path).to_bytes();
+    match kram_split_discover(bytes) {
+        SplitDiscovery::NotSplit => {}
+        SplitDiscovery::MissingFirst(m) => {
+            if !quiet {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Error: missing ZIP volume: %s\n"),
+                    m.as_ptr().cast_mut()
+                );
+            }
+            return ZipInputOpen::Reported;
+        }
+        SplitDiscovery::Found { paths, lens } => {
+            if !kram_input_open_multi(input, paths, lens) {
+                if !quiet {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: cannot read ZIP archive: %s\n"),
+                        path
+                    );
+                }
+                return ZipInputOpen::Reported;
+            }
+            return ZipInputOpen::Ok;
+        }
+    }
+
+    let from_part = zip_is_z_part(bytes);
+    let mut final_path: alloc::ffi::CString = if from_part {
+        let Some(dot) = zip_split_ext_pos(bytes) else {
+            return ZipInputOpen::Invalid;
+        };
+        let upper = bytes.get(dot + 1).is_some_and(|b| b.is_ascii_uppercase());
+        let mut p1 = Vec::with_capacity(dot + 4);
+        p1.extend_from_slice(&bytes[..dot]);
+        p1.extend_from_slice(if upper { b".ZIP" } else { b".zip" });
+        let mut p2 = Vec::with_capacity(dot + 4);
+        p2.extend_from_slice(&bytes[..dot]);
+        p2.extend_from_slice(if upper { b".zip" } else { b".ZIP" });
+        if let Some((cs, _)) = zip_find_volume(&p1, Some(&p2)) {
+            cs
+        } else {
+            if !quiet {
+                if let Ok(m) = alloc::ffi::CString::new(p1) {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: missing ZIP volume: %s\n"),
+                        m.as_ptr().cast_mut()
+                    );
+                }
+            }
+            return ZipInputOpen::Reported;
+        }
+    } else {
+        let Ok(cs) = alloc::ffi::CString::new(bytes) else {
+            return ZipInputOpen::Invalid;
+        };
+        cs
+    };
+
+    if !kram_input_open(input, final_path.as_ptr().cast_mut()) {
+        if !quiet {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: cannot read ZIP archive: %s\n"),
+                final_path.as_ptr().cast_mut()
+            );
+        }
+        return ZipInputOpen::Reported;
+    }
+
+    let Some(last_disk) = zip_probe_last_disk(input) else {
+        return ZipInputOpen::Ok;
+    };
+    if last_disk == 0 {
+        if from_part {
+            kram_input_close(input);
+            return ZipInputOpen::Invalid;
+        }
+        return ZipInputOpen::Ok;
+    }
+    if last_disk as usize >= 100_000 {
+        kram_input_close(input);
+        return ZipInputOpen::Invalid;
+    }
+
+    let last_len = (*input).len as u64;
+    kram_input_close(input);
+
+    let fbytes = final_path.as_bytes();
+    let Some(dot) = zip_split_ext_pos(fbytes) else {
+        return ZipInputOpen::Invalid;
+    };
+    let prefix = &fbytes[..dot];
+    let upper = fbytes.get(dot + 1).is_some_and(|b| b.is_ascii_uppercase());
+    let mut paths = Vec::new();
+    let mut lens = Vec::new();
+    if paths.try_reserve_exact(last_disk as usize + 1).is_err()
+        || lens.try_reserve_exact(last_disk as usize + 1).is_err()
+    {
+        return ZipInputOpen::Invalid;
+    }
+    for d in 0..last_disk {
+        let p1 = zip_disk_part_name(prefix, d + 1, upper);
+        let p2 = zip_disk_part_name(prefix, d + 1, !upper);
+        let Some((cs, sz)) = zip_find_volume(&p1, Some(&p2)) else {
+            if !quiet {
+                if let Ok(m) = alloc::ffi::CString::new(p1) {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: missing ZIP volume: %s\n"),
+                        m.as_ptr().cast_mut()
+                    );
+                }
+            }
+            return ZipInputOpen::Reported;
+        };
+        paths.push(cs);
+        lens.push(sz);
+    }
+    let _ = &mut final_path;
+    paths.push(final_path);
+    lens.push(last_len);
+    if !kram_input_open_multi(input, paths, lens) {
+        return ZipInputOpen::Invalid;
+    }
+    *split_disks = true;
+    ZipInputOpen::Ok
+}
+
+#[inline]
+unsafe fn zip_disk_base(z: *const ZipReader, disk: u32) -> Option<u64> {
+    if !(*z).split_disks {
+        return Some(0);
+    }
+    let m = kram_input_multi(&raw const (*z).r#in);
+    if m.is_null() {
+        return None;
+    }
+    (&(*m).starts).get(disk as usize).copied()
+}
+
+#[inline]
+unsafe fn zip_vol_count(z: *const ZipReader) -> usize {
+    let m = kram_input_multi(&raw const (*z).r#in);
+    if m.is_null() {
+        1
+    } else {
+        (*m).paths.len()
+    }
+}
+
 unsafe fn zip_parse_cd(z: *mut ZipReader) -> bool {
     // Only the final 22 bytes and up to 65535 comment bytes can hold EOCD.
     let len: usize = (*z).r#in.len;
@@ -622,6 +1326,7 @@ unsafe fn zip_parse_cd(z: *mut ZipReader) -> bool {
         }
         p -= 1usize;
     }
+    let mut cd_disk: u32 = u32::from(rd_u16le(tail.wrapping_add(p).wrapping_add(6)));
     let mut count: u64 = rd_u16le(tail.wrapping_add(p).wrapping_add(10)) as u64;
     let mut size: u64 = rd_u32le(tail.wrapping_add(p).wrapping_add(12)) as u64;
     let mut offset: u64 = rd_u32le(tail.wrapping_add(p).wrapping_add(16)) as u64;
@@ -629,16 +1334,23 @@ unsafe fn zip_parse_cd(z: *mut ZipReader) -> bool {
     // A regular central directory may end in a comment containing the
     // locator signature. It cannot also overlap a real ZIP64 locator.
     if limit >= 20usize
-        && (offset == u32::MAX as u64
+        && ((*z).split_disks
+            || offset == u32::MAX as u64
             || size == u32::MAX as u64
-            || offset + size <= (limit - 20usize) as u64)
+            || offset.saturating_add(size) <= (limit - 20usize) as u64)
     {
         let loc: *mut u8 = kram_input_view(&raw mut (*z).r#in, limit - 20usize, 20usize);
         if loc.is_null() {
             return false;
         }
         if rd_u32le(loc) == 117853008u32 {
-            let off: u64 = rd_u64le(loc.wrapping_add(8));
+            let z64_disk: u32 = rd_u32le(loc.wrapping_add(4));
+            let Some(z64_base) = zip_disk_base(z, z64_disk) else {
+                return false;
+            };
+            let Some(off) = z64_base.checked_add(rd_u64le(loc.wrapping_add(8))) else {
+                return false;
+            };
             if limit < 76usize || off > (limit - 76usize) as u64 {
                 return false;
             }
@@ -650,26 +1362,38 @@ unsafe fn zip_parse_cd(z: *mut ZipReader) -> bool {
             {
                 return false;
             }
+            cd_disk = rd_u32le(end.wrapping_add(20));
             count = rd_u64le(end.wrapping_add(32));
             size = rd_u64le(end.wrapping_add(40));
             offset = rd_u64le(end.wrapping_add(48));
             limit = off as usize;
         }
     }
-    if offset > limit as u64
-        || size > limit as u64 - offset
+    let Some(cd_base) = zip_disk_base(z, cd_disk) else {
+        return false;
+    };
+    let Some(cd_start) = cd_base.checked_add(offset) else {
+        return false;
+    };
+    if cd_start > limit as u64
+        || size > limit as u64 - cd_start
         || count > size / 46u64
         || count > KRAM_MAX_FILES as u64
     {
         return false;
     }
-    (*z).start = offset as usize;
+    (*z).start = cd_start as usize;
     (*z).end = (*z).start + size as usize;
     (*z).count = count as usize;
     true
 }
 
-unsafe fn zip64_fields(e: *mut ZipEntry, mut extra: *mut u8, mut len: usize) -> bool {
+unsafe fn zip64_fields(
+    e: *mut ZipEntry,
+    disk_start: *mut u32,
+    mut extra: *mut u8,
+    mut len: usize,
+) -> bool {
     while len >= 4usize {
         let id: u16 = rd_u16le(extra);
         let mut n: u16 = rd_u16le(extra.wrapping_add(2));
@@ -679,7 +1403,7 @@ unsafe fn zip64_fields(e: *mut ZipEntry, mut extra: *mut u8, mut len: usize) -> 
             return false;
         }
         if id as i32 == 1 {
-            // ZIP64 stores only the fields that have a 32-bit placeholder.
+            // ZIP64 stores only the fields that have a placeholder value.
             let mut fields: [*mut u64; 3] = [
                 &raw mut (*e).uncomp_size,
                 &raw mut (*e).comp_size,
@@ -695,6 +1419,12 @@ unsafe fn zip64_fields(e: *mut ZipEntry, mut extra: *mut u8, mut len: usize) -> 
                 **(&raw mut fields as *mut *mut u64).wrapping_add(i) = rd_u64le(extra);
                 extra = extra.wrapping_add(8);
                 n -= 8u16;
+            }
+            if *disk_start == u16::MAX as u32 {
+                if (n as i32) < 4 {
+                    return false;
+                }
+                *disk_start = rd_u32le(extra);
             }
             return true;
         }
@@ -727,23 +1457,33 @@ unsafe fn zip_next(
     let nlen: usize = rd_u16le(h.wrapping_add(28)) as usize;
     let elen: usize = rd_u16le(h.wrapping_add(30)) as usize;
     let clen: usize = rd_u16le(h.wrapping_add(32)) as usize;
+    let mut disk_start: u32 = u32::from(rd_u16le(h.wrapping_add(34)));
     (*e).lfh_offset = rd_u32le(h.wrapping_add(42)) as u64;
     pos += 46usize;
     if nlen == 0 || nlen + elen + clen > (*z).end - pos {
         return false;
     }
+    let need_z64_disk = (*z).split_disks && disk_start == u16::MAX as u32;
     if (*e).comp_size == u32::MAX as u64
         || (*e).uncomp_size == u32::MAX as u64
         || (*e).lfh_offset == u32::MAX as u64
+        || need_z64_disk
     {
         if elen == 0 {
             return false;
         }
         let extra: *mut u8 = kram_input_view(&raw mut (*z).r#in, pos + nlen, elen);
-        if extra.is_null() || !zip64_fields(e, extra, elen) {
+        if extra.is_null() || !zip64_fields(e, &raw mut disk_start, extra, elen) {
             return false;
         }
     }
+    let Some(base) = zip_disk_base(z, disk_start) else {
+        return false;
+    };
+    let Some(virt_lfh) = base.checked_add((*e).lfh_offset) else {
+        return false;
+    };
+    (*e).lfh_offset = virt_lfh;
     let name: *mut u8 = kram_input_view(&raw mut (*z).r#in, pos, nlen);
     if name.is_null() || !memchr(name.cast::<c_void>(), 0, nlen).is_null() {
         return false;
@@ -800,13 +1540,17 @@ unsafe fn zip_open(
     mut plan: Option<&mut ZipReadPlan>,
 ) -> bool {
     memset(z.cast::<c_void>(), 0, size_of::<ZipReader>());
-    if !kram_input_open(&raw mut (*z).r#in, path) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error: cannot read ZIP archive: %s\n"),
-            path
-        );
-        return false;
+    match zip_open_input(&raw mut (*z).r#in, path, &raw mut (*z).split_disks, false) {
+        ZipInputOpen::Ok => {}
+        ZipInputOpen::Invalid => {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: invalid ZIP archive: %s\n"),
+                path
+            );
+            return false;
+        }
+        ZipInputOpen::Reported => return false,
     }
     'fail: {
         if !zip_parse_cd(z) {
@@ -1421,18 +2165,35 @@ pub(crate) unsafe fn zip_arc_info(archive_path: *mut i8) -> bool {
     ) {
         return false;
     }
-    printf!(
-        cstr!("ZIP Archive: %s (%zu files, %.2f MB raw -> %.2f MB archive, %.2f%%)\n"),
-        archive_path,
-        z.files,
-        z.total_raw as f64 / 1048576.0f64,
-        z.r#in.len as f64 / 1048576.0f64,
-        if z.total_raw != 0 {
-            100.0f64 * z.r#in.len as f64 / z.total_raw as f64
-        } else {
-            0.0f64
-        }
-    );
+    let vols = zip_vol_count(&raw const z);
+    if vols > 1 {
+        printf!(
+            cstr!("ZIP Archive: %s (%zu files, %zu volumes, %.2f MB raw -> %.2f MB archive, %.2f%%)\n"),
+            archive_path,
+            z.files,
+            vols,
+            z.total_raw as f64 / 1048576.0f64,
+            z.r#in.len as f64 / 1048576.0f64,
+            if z.total_raw != 0 {
+                100.0f64 * z.r#in.len as f64 / z.total_raw as f64
+            } else {
+                0.0f64
+            }
+        );
+    } else {
+        printf!(
+            cstr!("ZIP Archive: %s (%zu files, %.2f MB raw -> %.2f MB archive, %.2f%%)\n"),
+            archive_path,
+            z.files,
+            z.total_raw as f64 / 1048576.0f64,
+            z.r#in.len as f64 / 1048576.0f64,
+            if z.total_raw != 0 {
+                100.0f64 * z.r#in.len as f64 / z.total_raw as f64
+            } else {
+                0.0f64
+            }
+        );
+    }
     printf!(
         cstr!("  %-8s %12s %12s %8s %8s  %s\n"),
         cstr!("Method"),
@@ -1488,11 +2249,21 @@ pub(crate) unsafe fn zip_arc_list(archive_path: *mut i8, out: *mut KramArcListin
         return false;
     }
     (*out).fmt = ARC_FMT_ZIP;
-    snprintf!(
-        &raw mut (*out).format_detail as *mut i8,
-        size_of::<[i8; 32]>(),
-        cstr!("ZIP/ZIP64")
-    );
+    let vols = zip_vol_count(&raw const z);
+    if vols > 1 {
+        snprintf!(
+            &raw mut (*out).format_detail as *mut i8,
+            size_of::<[i8; 32]>(),
+            cstr!("ZIP/ZIP64 (%zu vols)"),
+            vols
+        );
+    } else {
+        snprintf!(
+            &raw mut (*out).format_detail as *mut i8,
+            size_of::<[i8; 32]>(),
+            cstr!("ZIP/ZIP64")
+        );
+    }
     (*out).archive_bytes = z.r#in.len as u64;
     (*out).total_raw_bytes = z.total_raw;
     (*out).data_end = z.start as u64;
@@ -1525,16 +2296,35 @@ unsafe fn zip_read_entry(z: *mut ZipReader, e: *mut ZipEntry, out: *mut KramBuf)
 // The listing has all the fields of the central directory. The local header
 // is read and compared as usual, in one request with a small payload.
 pub(crate) unsafe fn zip_read_listed(
+    archive_path: *mut i8,
     input: *mut KramInput,
     at: &KramPreviewAt,
     out: *mut KramBuf,
 ) -> bool {
     let item = &at.entry;
+    let path_bytes = core::ffi::CStr::from_ptr(archive_path).to_bytes();
+    let multi_needed = kram_split_parse(path_bytes).is_some()
+        || zip_is_z_part(path_bytes)
+        || at.data_end > (*input).len as u64
+        || zip_probe_last_disk(input).is_some_and(|d| d > 0);
     let mut z = ZipReader {
-        r#in: *input,
+        r#in: if multi_needed {
+            core::mem::zeroed()
+        } else {
+            *input
+        },
         start: at.data_end as usize,
         ..core::mem::zeroed()
     };
+    if multi_needed {
+        if !matches!(
+            zip_open_input(&raw mut z.r#in, archive_path, &raw mut z.split_disks, true),
+            ZipInputOpen::Ok
+        ) {
+            return false;
+        }
+        z.r#in.stop = (*input).stop;
+    }
     let mut e = ZipEntry {
         name: item.path,
         method: item.how as u16,
@@ -1545,8 +2335,12 @@ pub(crate) unsafe fn zip_read_listed(
         lfh_offset: item.offset,
         ..core::mem::zeroed()
     };
-    !kram_input_view(&raw mut z.r#in, e.lfh_offset as usize, 30).is_null()
-        && zip_read_entry(&raw mut z, &raw mut e, out)
+    let ok = !kram_input_view(&raw mut z.r#in, e.lfh_offset as usize, 30).is_null()
+        && zip_read_entry(&raw mut z, &raw mut e, out);
+    if multi_needed {
+        kram_input_close(&raw mut z.r#in);
+    }
+    ok
 }
 
 pub(crate) unsafe fn zip_arc_extract_one(
@@ -1842,5 +2636,266 @@ mod read_tests {
         // Without the directory in memory there is nothing left to check.
         assert_eq!(verify(&bytes, false, cut), (0, false, true));
         assert_eq!(verify(&bytes, true, Some(0)), (0, false, true));
+    }
+}
+
+#[cfg(test)]
+mod multivolume_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::{ffi::CString, fs, path::PathBuf};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kram-zip-mv-{tag}-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn c_path(path: &std::path::Path) -> CString {
+        CString::new(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn pkware_split_zip_and_raw_split_zip() {
+        let dir = temp_dir("split");
+        let f1 = b"First file in z01.\n".repeat(40);
+        let f2 = b"Spanning file across z01, z02, and zip! ".repeat(1200);
+        let f3 = b"Final file inside .zip.\n".repeat(30);
+        let src = dir.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), &f1).unwrap();
+        fs::write(src.join("span.txt"), &f2).unwrap();
+        fs::write(src.join("z.txt"), &f3).unwrap();
+
+        let single = dir.join("single.zip");
+        unsafe {
+            let srcs = [
+                c_path(&src.join("a.txt")),
+                c_path(&src.join("span.txt")),
+                c_path(&src.join("z.txt")),
+            ];
+            let ptrs: Vec<_> = srcs.iter().map(|s| s.as_ptr().cast_mut()).collect();
+            let single_c = c_path(&single);
+            assert!(kram_arc_pack_multi(
+                &ptrs,
+                single_c.as_ptr().cast_mut(),
+                ARC_FMT_ZIP,
+                MODE_BALANCED,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                true
+            ));
+        }
+        let whole = fs::read(&single).unwrap();
+
+        // 1. Test raw split (.zip.001, .zip.002, .zip.003)
+        let cut1 = whole.len() / 3;
+        let cut2 = (whole.len() * 2) / 3;
+        fs::write(dir.join("raw.zip.001"), &whole[..cut1]).unwrap();
+        fs::write(dir.join("raw.zip.002"), &whole[cut1..cut2]).unwrap();
+        fs::write(dir.join("raw.zip.003"), &whole[cut2..]).unwrap();
+
+        unsafe {
+            for open_name in ["raw.zip.001", "raw.zip.002"] {
+                let arc = c_path(&dir.join(open_name));
+                let mut listing: KramArcListing = core::mem::zeroed();
+                assert!(kram_arc_list(arc.as_ptr().cast_mut(), &mut listing));
+                assert_eq!(listing.fmt, ARC_FMT_ZIP);
+                assert_eq!(listing.n_entries, 3);
+                assert_eq!(listing.archive_bytes, whole.len() as u64);
+
+                let mut st: KramUnpackStats = core::mem::zeroed();
+                assert!(kram_arc_unpack(
+                    arc.as_ptr().cast_mut(),
+                    ptr::null_mut(),
+                    &mut st,
+                    true
+                ));
+                assert_eq!(st.verified_ok, 3);
+
+                let out = dir.join(format!("out-{open_name}"));
+                fs::create_dir_all(&out).unwrap();
+                let out_c = c_path(&out);
+                assert!(kram_arc_unpack(
+                    arc.as_ptr().cast_mut(),
+                    out_c.as_ptr().cast_mut(),
+                    &mut st,
+                    true
+                ));
+                assert_eq!(fs::read(out.join("a.txt")).unwrap(), f1);
+                assert_eq!(fs::read(out.join("span.txt")).unwrap(), f2);
+                assert_eq!(fs::read(out.join("z.txt")).unwrap(), f3);
+
+                // Preview every entry via kram_preview_read
+                let entries = core::slice::from_raw_parts(listing.entries, listing.n_entries);
+                let mut session: *mut c_void = ptr::null_mut();
+                let stop = 0i32;
+                for (name, expected) in [
+                    ("a.txt", f1.as_slice()),
+                    ("span.txt", f2.as_slice()),
+                    ("z.txt", f3.as_slice()),
+                ] {
+                    let idx = entries
+                        .iter()
+                        .position(|e| {
+                            core::ffi::CStr::from_ptr(e.path).to_bytes() == name.as_bytes()
+                        })
+                        .unwrap();
+                    let at = KramPreviewAt {
+                        fmt: listing.fmt,
+                        stamp: listing.stamp,
+                        data_end: listing.data_end,
+                        entry: entries[idx],
+                    };
+                    let mut buf = KramBuf::EMPTY;
+                    assert!(kram_preview_read(
+                        &raw mut session,
+                        arc.as_ptr().cast_mut(),
+                        &at,
+                        false,
+                        &stop,
+                        &raw mut buf
+                    ));
+                    assert_eq!(buf.bytes(), expected);
+                    buf_free(&raw mut buf);
+                }
+                kram_preview_close(&raw mut session);
+                kram_arc_listing_free(&mut listing);
+            }
+        }
+
+        // 2. Test PKWARE Split ZIP (.z01, .z02, .zip) with disk-relative offsets
+        // Prepend the 4-byte split signature PK\x07\x08 to the stream and patch
+        // disk_start/lfh_offset in CD and disk_num/cd_disk/cd_offset in EOCD.
+        let mut stream = Vec::with_capacity(whole.len() + 4);
+        stream.extend_from_slice(b"PK\x07\x08");
+        stream.extend_from_slice(&whole);
+        let eocd_pos = stream
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .unwrap();
+        let cd_size = u32::from_le_bytes(stream[eocd_pos + 12..eocd_pos + 16].try_into().unwrap())
+            as usize;
+        let old_cd_off =
+            u32::from_le_bytes(stream[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
+        let cd_start = old_cd_off + 4;
+        // Split across 3 disks: z01 cuts inside span.txt, z02 cuts inside the central directory!
+        let s1 = cd_start / 2;
+        let s2 = cd_start + cd_size / 2;
+        let starts = [0usize, s1, s2];
+        let to_disk_rel = |virt: usize| -> (u16, u32) {
+            if virt < starts[1] {
+                (0, virt as u32)
+            } else if virt < starts[2] {
+                (1, (virt - starts[1]) as u32)
+            } else {
+                (2, (virt - starts[2]) as u32)
+            }
+        };
+        // Patch each CD entry's disk_start and local header offset.
+        let mut cp = cd_start;
+        while cp < cd_start + cd_size {
+            assert_eq!(&stream[cp..cp + 4], b"PK\x01\x02");
+            let nlen = u16::from_le_bytes([stream[cp + 28], stream[cp + 29]]) as usize;
+            let elen = u16::from_le_bytes([stream[cp + 30], stream[cp + 31]]) as usize;
+            let clen = u16::from_le_bytes([stream[cp + 32], stream[cp + 33]]) as usize;
+            let old_lfh =
+                u32::from_le_bytes(stream[cp + 42..cp + 46].try_into().unwrap()) as usize;
+            let (disk, rel) = to_disk_rel(old_lfh + 4);
+            stream[cp + 34..cp + 36].copy_from_slice(&disk.to_le_bytes());
+            stream[cp + 42..cp + 46].copy_from_slice(&rel.to_le_bytes());
+            cp += 46 + nlen + elen + clen;
+        }
+        // Patch EOCD: disk_num = 2, cd_disk / cd_offset relative to cd_disk.
+        let (cd_disk, cd_rel) = to_disk_rel(cd_start);
+        stream[eocd_pos + 4..eocd_pos + 6].copy_from_slice(&2u16.to_le_bytes());
+        stream[eocd_pos + 6..eocd_pos + 8].copy_from_slice(&cd_disk.to_le_bytes());
+        stream[eocd_pos + 16..eocd_pos + 20].copy_from_slice(&cd_rel.to_le_bytes());
+
+        fs::write(dir.join("pk.z01"), &stream[..s1]).unwrap();
+        fs::write(dir.join("pk.z02"), &stream[s1..s2]).unwrap();
+        fs::write(dir.join("pk.zip"), &stream[s2..]).unwrap();
+
+        unsafe {
+            for open_name in ["pk.zip", "pk.z01", "pk.z02"] {
+                let arc = c_path(&dir.join(open_name));
+                let mut listing: KramArcListing = core::mem::zeroed();
+                assert!(kram_arc_list(arc.as_ptr().cast_mut(), &mut listing));
+                assert_eq!(listing.fmt, ARC_FMT_ZIP);
+                assert_eq!(listing.n_entries, 3);
+                assert_eq!(listing.archive_bytes, stream.len() as u64);
+
+                let mut st: KramUnpackStats = core::mem::zeroed();
+                assert!(kram_arc_unpack(
+                    arc.as_ptr().cast_mut(),
+                    ptr::null_mut(),
+                    &mut st,
+                    true
+                ));
+                assert_eq!(st.verified_ok, 3);
+
+                let out = dir.join(format!("out-{open_name}"));
+                fs::create_dir_all(&out).unwrap();
+                let out_c = c_path(&out);
+                assert!(kram_arc_unpack(
+                    arc.as_ptr().cast_mut(),
+                    out_c.as_ptr().cast_mut(),
+                    &mut st,
+                    true
+                ));
+                assert_eq!(fs::read(out.join("a.txt")).unwrap(), f1);
+                assert_eq!(fs::read(out.join("span.txt")).unwrap(), f2);
+                assert_eq!(fs::read(out.join("z.txt")).unwrap(), f3);
+
+                // Preview every entry
+                let entries = core::slice::from_raw_parts(listing.entries, listing.n_entries);
+                let mut session: *mut c_void = ptr::null_mut();
+                let stop = 0i32;
+                for (name, expected) in [
+                    ("a.txt", f1.as_slice()),
+                    ("span.txt", f2.as_slice()),
+                    ("z.txt", f3.as_slice()),
+                ] {
+                    let idx = entries
+                        .iter()
+                        .position(|e| {
+                            core::ffi::CStr::from_ptr(e.path).to_bytes() == name.as_bytes()
+                        })
+                        .unwrap();
+                    let at = KramPreviewAt {
+                        fmt: listing.fmt,
+                        stamp: listing.stamp,
+                        data_end: listing.data_end,
+                        entry: entries[idx],
+                    };
+                    let mut buf = KramBuf::EMPTY;
+                    assert!(kram_preview_read(
+                        &raw mut session,
+                        arc.as_ptr().cast_mut(),
+                        &at,
+                        false,
+                        &stop,
+                        &raw mut buf
+                    ));
+                    assert_eq!(buf.bytes(), expected);
+                    buf_free(&raw mut buf);
+                }
+                kram_preview_close(&raw mut session);
+                kram_arc_listing_free(&mut listing);
+            }
+
+            // Missing .z02 must fail cleanly.
+            fs::remove_file(dir.join("pk.z02")).unwrap();
+            let arc = c_path(&dir.join("pk.zip"));
+            let mut listing: KramArcListing = core::mem::zeroed();
+            assert!(!kram_arc_list(arc.as_ptr().cast_mut(), &mut listing));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

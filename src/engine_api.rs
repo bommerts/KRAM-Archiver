@@ -4,6 +4,7 @@ engine_api! {
     fn arc_fmt_parse(name: *mut i8) -> i32;
     fn arc_fmt_from_ext(path: *mut i8) -> i32;
     fn kram_progress_set(callback: Option<unsafe extern "C" fn(f64, *mut i8, *mut c_void)>, context: *mut c_void);
+    fn kram_split_set(bytes: u64);
     fn kram_arc_pack(input: *mut i8, output: *mut i8, format: i32, mode: i32,
         options: *mut KramNeuralOpts, stats: *mut KramPackStats, quiet: bool) -> bool;
     fn kram_pack_paths(paths: *const *mut i8, count: usize, output: *mut i8,

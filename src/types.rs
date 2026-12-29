@@ -313,6 +313,8 @@ pub(crate) struct KramInput {
     pub(crate) offsets: ReadHandle,
     // Set for a preview only. Reads fail once the value is not zero.
     pub(crate) stop: *const i32,
+    // Optional multi-volume backing (null for single-file archives).
+    pub(crate) multi: *mut c_void,
 }
 
 // Wire integers can start at any byte boundary. The caller has already

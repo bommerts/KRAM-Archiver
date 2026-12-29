@@ -117,6 +117,7 @@ pub(crate) struct PackCheck {
 #[derive(Default)]
 pub(crate) struct Reader {
     pub(crate) fp: *mut _iobuf,
+    pub(crate) multi: *mut KramMultiVol,
     pub(crate) size: u64,
     pub(crate) payload: u64,
     pub(crate) man: KramManifest,
@@ -131,6 +132,7 @@ pub(crate) struct Reader {
     // Set when the archive could not be read, for example after its share was
     // lost. That is not the same as a damaged archive.
     pub(crate) unreadable: AtomicBool,
+    pub(crate) reported: bool,
     pub(crate) pinned: bool,
     pub(crate) check: *mut PackCheck,
     // Only previews can stop. The reader stays usable when they do.
@@ -632,11 +634,23 @@ unsafe fn flush_blocks(
 }
 
 unsafe fn read_block_at(batch: *mut DecodeBatch, at: u64, dst: *mut u8, len: usize) -> bool {
+    let r = (*batch).reader;
+    if !(*r).multi.is_null() {
+        return read_multi_at(r, at, dst, len);
+    }
     #[cfg(windows)]
     let handle = (*batch).handle;
     #[cfg(target_os = "linux")]
-    let handle = fileno((*(*batch).reader).fp);
-    read_archive_at((*batch).reader, handle, at, dst, len)
+    let handle = fileno((*r).fp);
+    read_archive_at(r, handle, at, dst, len)
+}
+
+unsafe fn read_multi_at(r: *const Reader, at: u64, dst: *mut u8, len: usize) -> bool {
+    let ok = (*(*r).multi).read(at, dst, len, (*r).stop);
+    if !ok && (*(*r).multi).io_error.load(Relaxed) {
+        (*r).unreadable.store(true, Relaxed);
+    }
+    ok
 }
 
 // The stream keeps its own error flag, but workers read past it.
@@ -647,6 +661,9 @@ unsafe fn read_archive_at(
     dst: *mut u8,
     len: usize,
 ) -> bool {
+    if !(*r).multi.is_null() {
+        return read_multi_at(r, at, dst, len);
+    }
     let ok = read_at(handle, at, dst, len);
     if !ok {
         (*r).unreadable.store(true, Relaxed);
@@ -1853,16 +1870,23 @@ unsafe fn stream_pack(
     } else {
         (*list).count == 1 && count <= batch.capacity as u64
     };
+    let split_bytes = kram_split_bytes();
     batch.last_stream = direct && !folder;
     let mut spool: KramOutput = unsafe { core::mem::zeroed() };
     let mut dest: KramOutput = unsafe { core::mem::zeroed() };
+    let mut split_out: Option<KramSplitOut> = None;
     let mut source = ptr::null_mut::<_iobuf>();
-    let opened = if direct {
+    let opened = if direct && split_bytes == 0 {
         kram_output_open(&raw mut dest, path)
+    } else if direct {
+        !output_exists(path)
     } else {
         kram_spool_open(&raw mut spool, path)
     };
     if !opened {
+        if direct && split_bytes != 0 {
+            tell_exists(path);
+        }
         return false;
     }
     let mut man = KramManifest::new(mode, total);
@@ -1989,18 +2013,19 @@ unsafe fn stream_pack(
                 ((*meta).len >> (8 * j)) as u8;
         }
         size = size_of::<[u8; 11]>() as u64 + (*meta).len as u64 + offset;
-        if !direct && !kram_output_open(&raw mut dest, path) {
+        let use_split = split_bytes != 0 && size > split_bytes;
+        if use_split {
+            split_out = KramSplitOut::open(path, size, split_bytes);
+            if split_out.is_none() {
+                break 'cleanup;
+            }
+        } else if dest.fp.is_null() && !kram_output_open(&raw mut dest, path) {
             break 'cleanup;
         }
-        ok = fwrite(
-            prefix.as_mut_ptr() as *mut c_void,
-            1usize,
-            size_of::<[u8; 11]>(),
-            dest.fp,
-        ) == size_of::<[u8; 11]>()
-            && fwrite((*meta).data as *mut c_void, 1usize, (*meta).len, dest.fp) == (*meta).len;
-        if direct {
-            {
+        if let Some(ref mut sp) = split_out {
+            ok = sp.write(prefix.as_ptr(), size_of::<[u8; 11]>())
+                && sp.write((*meta).data, (*meta).len);
+            if direct {
                 let mut i: usize = 0;
                 while ok && i < man.buckets.len() {
                     let b = &man.buckets[i];
@@ -2013,12 +2038,10 @@ unsafe fn stream_pack(
                     };
                     let n: usize = b.compressed_size as usize;
                     ok = if data.is_null() && b.codec == CODEC_STORE && !source.is_null() {
-                        // The final readback must still match the file hash
-                        // computed during the first pass, even if input changed.
                         _fseeki64(source, (i * FILE_BLOCK) as i64, 0) == 0
-                            && copy_staged(source, dest.fp, n)
+                            && sp.copy_from_file(source, n)
                     } else {
-                        fwrite(data.cast::<c_void>(), 1usize, n, dest.fp) == n
+                        sp.write(data, n)
                     };
                     kram_progress_report(
                         0.85f64 + 0.12f64 * (i + 1usize) as f64 / man.buckets.len() as f64,
@@ -2026,24 +2049,74 @@ unsafe fn stream_pack(
                     );
                     i += 1usize;
                 }
-            }
-        } else {
-            let scratch: *mut u8 = batch.slots[0].raw.data;
-            {
+            } else {
+                let scratch: *mut u8 = batch.slots[0].raw.data;
                 let mut pos: u64 = 0;
                 while ok && pos < offset {
-                    let n: usize = if offset - pos > (8u32 * 1024u32 * 1024u32) as u64 {
-                        (8u32 * 1024u32 * 1024u32) as usize
-                    } else {
-                        (offset - pos) as usize
-                    };
+                    let n: usize = (offset - pos).min(8 << 20) as usize;
                     ok = fread(scratch.cast::<c_void>(), 1usize, n, spool.fp) == n
-                        && fwrite(scratch.cast::<c_void>(), 1usize, n, dest.fp) == n;
+                        && sp.write(scratch, n);
                     pos += n as u64;
                     kram_progress_report(
                         0.85f64 + 0.12f64 * pos as f64 / offset as f64,
                         cstr!("Writing archive..."),
                     );
+                }
+            }
+        } else {
+            ok = fwrite(
+                prefix.as_mut_ptr() as *mut c_void,
+                1usize,
+                size_of::<[u8; 11]>(),
+                dest.fp,
+            ) == size_of::<[u8; 11]>()
+                && fwrite((*meta).data as *mut c_void, 1usize, (*meta).len, dest.fp) == (*meta).len;
+            if direct {
+                {
+                    let mut i: usize = 0;
+                    while ok && i < man.buckets.len() {
+                        let b = &man.buckets[i];
+                        let slot: *mut BlockSlot =
+                            (&raw mut batch.slots as *mut BlockSlot).wrapping_add(i);
+                        let data: *mut u8 = if b.codec == CODEC_STORE {
+                            (*slot).raw.data
+                        } else {
+                            (*slot).packed.data
+                        };
+                        let n: usize = b.compressed_size as usize;
+                        ok = if data.is_null() && b.codec == CODEC_STORE && !source.is_null() {
+                            // The final readback must still match the file hash
+                            // computed during the first pass, even if input changed.
+                            _fseeki64(source, (i * FILE_BLOCK) as i64, 0) == 0
+                                && copy_staged(source, dest.fp, n)
+                        } else {
+                            fwrite(data.cast::<c_void>(), 1usize, n, dest.fp) == n
+                        };
+                        kram_progress_report(
+                            0.85f64 + 0.12f64 * (i + 1usize) as f64 / man.buckets.len() as f64,
+                            cstr!("Writing archive..."),
+                        );
+                        i += 1usize;
+                    }
+                }
+            } else {
+                let scratch: *mut u8 = batch.slots[0].raw.data;
+                {
+                    let mut pos: u64 = 0;
+                    while ok && pos < offset {
+                        let n: usize = if offset - pos > (8u32 * 1024u32 * 1024u32) as u64 {
+                            (8u32 * 1024u32 * 1024u32) as usize
+                        } else {
+                            (offset - pos) as usize
+                        };
+                        ok = fread(scratch.cast::<c_void>(), 1usize, n, spool.fp) == n
+                            && fwrite(scratch.cast::<c_void>(), 1usize, n, dest.fp) == n;
+                        pos += n as u64;
+                        kram_progress_report(
+                            0.85f64 + 0.12f64 * pos as f64 / offset as f64,
+                            cstr!("Writing archive..."),
+                        );
+                    }
                 }
             }
         }
@@ -2054,8 +2127,13 @@ unsafe fn stream_pack(
     if !source.is_null() {
         fclose(source);
     }
-    if !ok && !dest.fp.is_null() {
-        kram_output_abort(&raw mut dest);
+    if !ok {
+        if let Some(ref mut sp) = split_out {
+            sp.abort();
+        }
+        if !dest.fp.is_null() {
+            kram_output_abort(&raw mut dest);
+        }
     }
     if !spool.fp.is_null() {
         kram_output_abort(&raw mut spool);
@@ -2063,7 +2141,7 @@ unsafe fn stream_pack(
     free(files.cast::<c_void>());
     buf_free(&raw mut header);
     buf_free(&raw mut packed);
-    if ok && folder {
+    if ok && folder && split_out.is_none() {
         let mut check: PackCheck = PackCheck {
             manifest: &raw mut man,
             rejected: u64::MAX as usize,
@@ -2093,9 +2171,17 @@ unsafe fn stream_pack(
     }
     let shared: u64 = man.total_dedup_saved;
     drop(man);
-    if !ok || !folder && !kram_output_finish(&raw mut dest, (*list).count, total) {
-        return false;
-    }
+    let vols = if let Some(ref mut sp) = split_out {
+        if !ok || !sp.finish_verified((*list).count, total) {
+            return false;
+        }
+        sp.vol_count()
+    } else {
+        if !ok || !folder && !kram_output_finish(&raw mut dest, (*list).count, total) {
+            return false;
+        }
+        1
+    };
     if !stats.is_null() {
         (*stats).file_count = (*list).count;
         (*stats).total_raw_bytes = total;
@@ -2105,13 +2191,24 @@ unsafe fn stream_pack(
     }
     kram_progress_report(1.0f64, cstr!("Done"));
     if !quiet {
-        printf!(
-            cstr!("Packed and verified %zu files (%.2f MB -> %.2f MB) -> %s\n"),
-            (*list).count,
-            total as f64 / 1048576.0f64,
-            size as f64 / 1048576.0f64,
-            path
-        );
+        if vols > 1 {
+            printf!(
+                cstr!("Packed and verified %zu files into %zu volumes (%.2f MB -> %.2f MB) -> %s\n"),
+                (*list).count,
+                vols,
+                total as f64 / 1048576.0f64,
+                size as f64 / 1048576.0f64,
+                split_out.as_ref().and_then(|s| s.first_path()).unwrap_or(path)
+            );
+        } else {
+            printf!(
+                cstr!("Packed and verified %zu files (%.2f MB -> %.2f MB) -> %s\n"),
+                (*list).count,
+                total as f64 / 1048576.0f64,
+                size as f64 / 1048576.0f64,
+                path
+            );
+        }
     }
     true
 }
@@ -2246,16 +2343,30 @@ unsafe fn write_solid(
             (*meta).len as u32,
         );
         *archive_size = size_of::<[u8; 11]>() as u64 + (*meta).len as u64 + offset;
+        let split_bytes = kram_split_bytes();
+        let use_split = split_bytes != 0 && *archive_size > split_bytes;
         let mut dest: KramOutput = unsafe { core::mem::zeroed() };
-        let opened: bool = kram_output_open(&raw mut dest, path);
+        let mut split_out: Option<KramSplitOut> = None;
+        let opened: bool = if use_split {
+            split_out = KramSplitOut::open(path, *archive_size, split_bytes);
+            split_out.is_some()
+        } else {
+            kram_output_open(&raw mut dest, path)
+        };
         let mut ok: bool = opened
-            && fwrite(
-                prefix.as_mut_ptr() as *mut c_void,
-                1usize,
-                size_of::<[u8; 11]>(),
-                dest.fp,
-            ) == size_of::<[u8; 11]>()
-            && fwrite((*meta).data as *mut c_void, 1usize, (*meta).len, dest.fp) == (*meta).len;
+            && if let Some(ref mut sp) = split_out {
+                sp.write(prefix.as_ptr(), size_of::<[u8; 11]>())
+                    && sp.write((*meta).data, (*meta).len)
+            } else {
+                fwrite(
+                    prefix.as_mut_ptr() as *mut c_void,
+                    1usize,
+                    size_of::<[u8; 11]>(),
+                    dest.fp,
+                ) == size_of::<[u8; 11]>()
+                    && fwrite((*meta).data as *mut c_void, 1usize, (*meta).len, dest.fp)
+                        == (*meta).len
+            };
         buf_free(&raw mut raw);
         buf_free(&raw mut packed);
         if !opened {
@@ -2269,16 +2380,18 @@ unsafe fn write_solid(
                 } else {
                     (*cpu).comp_bufs.wrapping_add(i)
                 };
-                ok = (if *(&raw mut (*cpu).staged as *mut usize).wrapping_add(i) != 0 {
-                    copy_staged(
-                        (*cpu).spool.fp,
-                        dest.fp,
-                        *(&raw mut (*cpu).staged as *mut usize).wrapping_add(i),
-                    ) as i32
+                let staged = *(&raw mut (*cpu).staged as *mut usize).wrapping_add(i);
+                ok = if let Some(ref mut sp) = split_out {
+                    if staged != 0 {
+                        sp.copy_from_file((*cpu).spool.fp, staged)
+                    } else {
+                        sp.write((*src).data, (*src).len)
+                    }
+                } else if staged != 0 {
+                    copy_staged((*cpu).spool.fp, dest.fp, staged)
                 } else {
-                    (fwrite((*src).data as *mut c_void, 1usize, (*src).len, dest.fp) == (*src).len)
-                        as i32
-                }) != 0;
+                    fwrite((*src).data as *mut c_void, 1usize, (*src).len, dest.fp) == (*src).len
+                };
                 kram_progress_report(
                     0.95f64 + 0.03f64 * (i + 1usize) as f64 / (*m).buckets.len() as f64,
                     cstr!("Writing archive..."),
@@ -2287,7 +2400,11 @@ unsafe fn write_solid(
             }
         }
         if !ok {
-            kram_output_abort(&raw mut dest);
+            if let Some(ref mut sp) = split_out {
+                sp.abort();
+            } else {
+                kram_output_abort(&raw mut dest);
+            }
             return false;
         }
         if !*used_neural {
@@ -2298,14 +2415,35 @@ unsafe fn write_solid(
                     i += 1usize;
                 }
             }
-            return kram_output_finish(&raw mut dest, (*m).files.len(), (*m).total_raw_bytes);
+            return if let Some(ref mut sp) = split_out {
+                sp.finish_verified((*m).files.len(), (*m).total_raw_bytes)
+            } else {
+                kram_output_finish(&raw mut dest, (*m).files.len(), (*m).total_raw_bytes)
+            };
         }
         check.rejected = u64::MAX as usize;
-        if kram_output_finish_checked(
-            &raw mut dest,
-            Some(check_new_archive),
-            &raw mut check as *mut c_void,
-        ) {
+        let verified = if let Some(ref mut sp) = split_out {
+            if !sp.finish_verified(0, 0) {
+                false
+            } else if let Some(first) = sp.first_path() {
+                kram_progress_report(0.98, cstr!("Verifying archive..."));
+                let ok = check_new_archive(first, &raw mut check as *mut c_void);
+                if !ok {
+                    sp.abort();
+                }
+                ok
+            } else {
+                sp.abort();
+                false
+            }
+        } else {
+            kram_output_finish_checked(
+                &raw mut dest,
+                Some(check_new_archive),
+                &raw mut check as *mut c_void,
+            )
+        };
+        if verified {
             return true;
         }
         if check.rejected >= (*m).buckets.len() || (*neural.wrapping_add(check.rejected)).len == 0 {
@@ -2836,6 +2974,11 @@ pub(crate) unsafe fn kram_pack_list(
 }
 
 pub(crate) unsafe fn reader_close(r: *mut Reader) {
+    if !(*r).multi.is_null() {
+        *(*r).unreadable.get_mut() |= (*(*r).multi).io_error.load(Relaxed);
+        drop(Box::from_raw((*r).multi));
+        (*r).multi = ptr::null_mut();
+    }
     if !(*r).fp.is_null() {
         *(*r).unreadable.get_mut() |= ferror((*r).fp) != 0;
         fclose((*r).fp);
@@ -3064,12 +3207,103 @@ unsafe fn reader_open_file(r: *mut Reader, fp: *mut _iobuf) -> bool {
     false
 }
 
+unsafe fn reader_open_multi(
+    r: *mut Reader,
+    paths: Vec<alloc::ffi::CString>,
+    lens: Vec<u64>,
+) -> bool {
+    r.write(Reader::default());
+    let Some(multi) = KramMultiVol::new(paths, lens) else {
+        *(*r).unreadable.get_mut() = true;
+        return false;
+    };
+    let size = multi.total;
+    (*r).multi = Box::into_raw(multi);
+    let mut hdr: [u8; 11] = [0; 11];
+    let mut decoded: KramBuf = unsafe { core::mem::zeroed() };
+    'fail: {
+        if size < size_of::<[u8; 11]>() as u64
+            || !read_multi_at(r, 0, hdr.as_mut_ptr(), size_of::<[u8; 11]>())
+            || memcmp(
+                hdr.as_mut_ptr() as *mut c_void,
+                cstr!("KRAM\x02\0") as *mut c_void,
+                6usize,
+            ) != 0
+        {
+            break 'fail;
+        }
+        let n: u32 = rd_u32le((hdr.as_mut_ptr()).wrapping_add(6).wrapping_add(1));
+        let codec: i32 = hdr[6] as i32;
+        if n == 0
+            || n > 64u32 * 1024u32 * 1024u32
+            || n as u64 > size - size_of::<[u8; 11]>() as u64
+            || codec > CODEC_LZMA2
+        {
+            break 'fail;
+        }
+        (*r).size = size;
+        (*r).payload = (size_of::<[u8; 11]>() + n as usize) as u64;
+        let n = n as usize;
+        let meta = malloc(n);
+        if meta.is_null() {
+            break 'fail;
+        }
+        let read = read_multi_at(r, size_of::<[u8; 11]>() as u64, meta.cast(), n);
+        let ok = if codec == CODEC_STORE {
+            decoded = KramBuf {
+                data: meta.cast(),
+                len: n,
+                cap: n,
+            };
+            read
+        } else {
+            let ok = read && backend_decompress_cpu(codec, meta.cast(), n, &mut decoded, 64 << 20);
+            free(meta);
+            ok
+        };
+        if !ok
+            || !manifest_decode(decoded.data, decoded.len, &raw mut (*r).man)
+            || !valid_layout(r, (*r).size - (*r).payload)
+        {
+            break 'fail;
+        }
+        if !(*r).man.buckets.is_empty() {
+            (*r).cache = calloc((*r).man.buckets.len(), size_of::<KramBuf>()).cast::<KramBuf>();
+            if (*r).cache.is_null() {
+                break 'fail;
+            }
+        }
+        buf_free(&raw mut decoded);
+        return true;
+    }
+    buf_free(&raw mut decoded);
+    reader_close(r);
+    false
+}
+
 unsafe fn reader_open(r: *mut Reader, path: *mut i8) -> bool {
-    reader_open_file(r, kram_open_read(path))
+    let bytes = core::ffi::CStr::from_ptr(path).to_bytes();
+    match kram_split_discover(bytes) {
+        SplitDiscovery::NotSplit => reader_open_file(r, kram_open_read(path)),
+        SplitDiscovery::MissingFirst(m) => {
+            r.write(Reader::default());
+            fprintf!(
+                error_stream(),
+                cstr!("Error: missing KRAM volume: %s\n"),
+                m.as_ptr().cast_mut()
+            );
+            (*r).reported = true;
+            false
+        }
+        SplitDiscovery::Found { paths, lens } => reader_open_multi(r, paths, lens),
+    }
 }
 
 // Like kram_input_report. Call it once the reader is closed.
 unsafe fn reader_report(r: &Reader, path: *mut i8) -> bool {
+    if r.reported {
+        return true;
+    }
     let failed = r.unreadable.load(Relaxed);
     if failed {
         fprintf!(
@@ -3169,7 +3403,7 @@ unsafe extern "C" fn decode_slot(index: usize, arg: *mut c_void) {
         } else {
             (*s).packed.data
         };
-        if (*batch).parallel_read {
+        if (*batch).parallel_read || !(*(*batch).reader).multi.is_null() {
             if !read_block_at(batch, (*(*batch).reader).payload + b.payload_offset, buf, n) {
                 return;
             }
@@ -3267,12 +3501,13 @@ unsafe fn load_buckets(r: *mut Reader, first: usize, count: usize) -> bool {
     if count == 0 {
         return true;
     }
+    let is_multi = !(*r).multi.is_null();
     let start: i64 = ((*r).payload + (*r).man.buckets.as_slice()[first].payload_offset) as i64;
-    if _fseeki64((*r).fp, start, 0) != 0 {
+    if !is_multi && _fseeki64((*r).fp, start, 0) != 0 {
         return false;
     }
     let head = &(*r).man.buckets.as_slice()[first];
-    if count == 1usize && head.codec == CODEC_LZMA2 {
+    if !is_multi && count == 1usize && head.codec == CODEC_LZMA2 {
         let raw: *mut KramBuf = (*r).cache.wrapping_add(first);
         let expected = head.raw_size as usize;
         #[cfg(windows)]
@@ -3303,7 +3538,7 @@ unsafe fn load_buckets(r: *mut Reader, first: usize, count: usize) -> bool {
     };
     batch.parallel_read = count > 1 && (*r).decode_workers > 1 && head.sclass == SCLASS_RAW_BINARY;
     #[cfg(windows)]
-    if batch.parallel_read {
+    if batch.parallel_read && !is_multi {
         batch.handle = reopen_for_offsets((*r).fp);
         if batch.handle == -1isize as *mut c_void {
             batch.parallel_read = false;
@@ -3313,7 +3548,14 @@ unsafe fn load_buckets(r: *mut Reader, first: usize, count: usize) -> bool {
     if !batch.parallel_read && !reuse {
         for i in first..first + count {
             let b = &(*r).man.buckets.as_slice()[i];
-            let Some(frame) = read_frame(b, |buf, n| fread(buf.cast(), 1, n, (*r).fp) == n) else {
+            let at = (*r).payload + b.payload_offset;
+            let Some(frame) = read_frame(b, |buf, n| {
+                if is_multi {
+                    read_multi_at(r, at, buf, n)
+                } else {
+                    fread(buf.cast(), 1, n, (*r).fp) == n
+                }
+            }) else {
                 return false;
             };
             *(*r).cache.add(i) = frame;
@@ -3340,7 +3582,7 @@ unsafe fn load_buckets(r: *mut Reader, first: usize, count: usize) -> bool {
         &raw mut batch as *mut c_void,
     );
     #[cfg(windows)]
-    if batch.parallel_read {
+    if batch.parallel_read && !is_multi {
         CloseHandle(batch.handle);
     }
     if (*r).held == 0 {
@@ -4953,10 +5195,17 @@ unsafe fn verify_solid_frame(r: *mut Reader, count: *mut usize, workers: i32) ->
         size_of::<(u32, u32)>(),
         Some(by_end),
     );
-    if _fseeki64((*r).fp, (*r).payload as i64, 0) != 0 {
+    let is_multi = !(*r).multi.is_null();
+    if !is_multi && _fseeki64((*r).fp, (*r).payload as i64, 0) != 0 {
         return Some(false);
     }
-    let mut slot = read_frame(b, |buf, n| fread(buf.cast(), 1, n, (*r).fp) == n)?;
+    let mut slot = read_frame(b, |buf, n| {
+        if is_multi {
+            read_multi_at(r, (*r).payload, buf, n)
+        } else {
+            fread(buf.cast(), 1, n, (*r).fp) == n
+        }
+    })?;
     let n = b.compressed_size as usize;
     let input = slot.data.add(slot.cap - n);
     if slot.len != 0
@@ -5093,10 +5342,15 @@ unsafe fn restore_solid_buckets(
     {
         return None;
     }
-    let handle = reopen_for_offsets((*r).fp);
-    if handle == -1isize as *mut c_void {
-        return None;
-    }
+    let handle = if !(*r).multi.is_null() {
+        INVALID_READ_HANDLE
+    } else {
+        let h = reopen_for_offsets((*r).fp);
+        if h == -1isize as *mut c_void {
+            return None;
+        }
+        h
+    };
     let mut batch = DecodeBatch {
         reader: r,
         first: 0,
@@ -5173,7 +5427,9 @@ unsafe fn restore_solid_buckets(
         Some(run),
         (&raw const check).cast_mut().cast(),
     );
-    CloseHandle(handle);
+    if valid_read_handle(handle) {
+        CloseHandle(handle);
+    }
     *count = jobs.completed as usize;
     Some(*count == n && jobs.failed == 0 && check.ready.load(Acquire) == (1 << check.buckets) - 1)
 }
@@ -5229,7 +5485,9 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
     values.try_reserve_exact(blocks.len()).ok()?;
     values.resize(blocks.len(), None);
     #[cfg(windows)]
-    let handle = {
+    let handle = if !r.multi.is_null() {
+        INVALID_READ_HANDLE
+    } else {
         let handle = reopen_for_offsets(r.fp);
         if handle == -1isize as ReadHandle {
             return None;
@@ -5237,7 +5495,11 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
         handle
     };
     #[cfg(target_os = "linux")]
-    let handle = fileno(r.fp);
+    let handle = if !r.multi.is_null() {
+        INVALID_READ_HANDLE
+    } else {
+        fileno(r.fp)
+    };
     let mut output: KramOutput = core::mem::zeroed();
     let mut path = [0; 4096];
     if !dir.is_null()
@@ -5249,7 +5511,9 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
         ) || !kram_output_open(&mut output, path.as_mut_ptr()))
     {
         #[cfg(windows)]
-        CloseHandle(handle);
+        if valid_read_handle(handle) {
+            CloseHandle(handle);
+        }
         return Some(false);
     }
     struct Job<'a> {
@@ -5349,7 +5613,9 @@ unsafe fn restore_linear_blocks(r: &Reader, dir: *mut i8, budget: u32) -> Option
         kram_parallel_for(n, n as i32, Some(restore_worker), (&raw mut job).cast());
     });
     #[cfg(windows)]
-    CloseHandle(handle);
+    if valid_read_handle(handle) {
+        CloseHandle(handle);
+    }
     if !started {
         kram_output_abort(&mut output);
         return None;
@@ -5612,7 +5878,17 @@ pub(crate) unsafe fn kram_unpack_file(
     start: f64,
 ) -> bool {
     let mut r = Reader::default();
-    if !reader_open_file(&raw mut r, fp) {
+    let opened = if !archive_path.is_null()
+        && kram_split_parse(core::ffi::CStr::from_ptr(archive_path).to_bytes()).is_some()
+    {
+        if !fp.is_null() {
+            fclose(fp);
+        }
+        reader_open(&raw mut r, archive_path)
+    } else {
+        reader_open_file(&raw mut r, fp)
+    };
+    if !opened {
         if !reader_report(&r, archive_path) {
             fprintf!(
                 error_stream(),
@@ -5667,7 +5943,16 @@ pub(crate) unsafe fn kram_info(archive_path: *mut i8) -> bool {
         return false;
     }
     let man = &r.man;
-    printf!(cstr!("KRAM Archive: %s (v%u, %zu files, %.2f MB raw -> %.2f MB archive, %.2f%%, dedup saved %.2f MB)\n"), archive_path, man.version as i32, man.files.len(), man.total_raw_bytes as f64 / 1048576.0f64, r.size as f64 / 1048576.0f64, if man.total_raw_bytes != 0 { 100.0f64 * r.size as f64 / man.total_raw_bytes as f64 } else { 0.0f64 }, man.total_dedup_saved as f64 / 1048576.0f64);
+    let vols = if r.multi.is_null() {
+        1
+    } else {
+        (*r.multi).paths.len()
+    };
+    if vols > 1 {
+        printf!(cstr!("KRAM Archive: %s (v%u, %zu files, %zu volumes, %.2f MB raw -> %.2f MB archive, %.2f%%, dedup saved %.2f MB)\n"), archive_path, man.version as i32, man.files.len(), vols, man.total_raw_bytes as f64 / 1048576.0f64, r.size as f64 / 1048576.0f64, if man.total_raw_bytes != 0 { 100.0f64 * r.size as f64 / man.total_raw_bytes as f64 } else { 0.0f64 }, man.total_dedup_saved as f64 / 1048576.0f64);
+    } else {
+        printf!(cstr!("KRAM Archive: %s (v%u, %zu files, %.2f MB raw -> %.2f MB archive, %.2f%%, dedup saved %.2f MB)\n"), archive_path, man.version as i32, man.files.len(), man.total_raw_bytes as f64 / 1048576.0f64, r.size as f64 / 1048576.0f64, if man.total_raw_bytes != 0 { 100.0f64 * r.size as f64 / man.total_raw_bytes as f64 } else { 0.0f64 }, man.total_dedup_saved as f64 / 1048576.0f64);
+    }
     printf!(
         cstr!("  %-22s %-10s %12s %12s %8s\n"),
         cstr!("Bucket Class"),
@@ -5723,13 +6008,28 @@ pub(crate) unsafe fn kram_list_krm(archive_path: *mut i8, out: *mut KramArcListi
         return false;
     }
     let man = &r.man;
+    let vols = if r.multi.is_null() {
+        1
+    } else {
+        (*r.multi).paths.len()
+    };
     (*out).fmt = ARC_FMT_KRM;
-    snprintf!(
-        &raw mut (*out).format_detail as *mut i8,
-        size_of::<[i8; 32]>(),
-        cstr!("KRAM v%u"),
-        man.version as i32
-    );
+    if vols > 1 {
+        snprintf!(
+            &raw mut (*out).format_detail as *mut i8,
+            size_of::<[i8; 32]>(),
+            cstr!("KRAM v%u (%zu vols)"),
+            man.version as i32,
+            vols
+        );
+    } else {
+        snprintf!(
+            &raw mut (*out).format_detail as *mut i8,
+            size_of::<[i8; 32]>(),
+            cstr!("KRAM v%u"),
+            man.version as i32
+        );
+    }
     (*out).total_raw_bytes = man.total_raw_bytes;
     (*out).archive_bytes = r.size;
     (*out).dedup_saved_bytes = man.total_dedup_saved;
@@ -5920,13 +6220,35 @@ pub(crate) unsafe fn reader_trim(r: *mut Reader, limit: u64) {
 // the manifest and the decoded buckets for the next preview.
 pub(crate) unsafe fn kram_preview_krm(
     r: *mut Reader,
+    path: *mut i8,
     fp: *mut _iobuf,
     stamp: Option<FileStamp>,
     item: &KramListEntry,
     stop: *const i32,
     out: *mut KramBuf,
 ) -> bool {
-    if !(*r).man.files.is_empty() {
+    let is_split = !path.is_null()
+        && kram_split_parse(core::ffi::CStr::from_ptr(path).to_bytes()).is_some();
+    if is_split {
+        if !(*r).man.files.is_empty() {
+            match kram_split_discover(core::ffi::CStr::from_ptr(path).to_bytes()) {
+                SplitDiscovery::Found { paths, lens } => {
+                    let Some(m) = KramMultiVol::new(paths, lens) else {
+                        fclose(fp);
+                        return false;
+                    };
+                    (*r).multi = Box::into_raw(m);
+                }
+                _ => {
+                    fclose(fp);
+                    return false;
+                }
+            }
+        } else if !reader_open(r, path) {
+            fclose(fp);
+            return false;
+        }
+    } else if !(*r).man.files.is_empty() {
         (*r).fp = fp;
     } else if !reader_open_file(r, fp) {
         return false;
@@ -5952,6 +6274,10 @@ pub(crate) unsafe fn kram_preview_krm(
     // Keep only decoded data between selections, never a lock on the archive.
     fclose(fp);
     (*r).fp = ptr::null_mut::<_iobuf>();
+    if !(*r).multi.is_null() {
+        drop(Box::from_raw((*r).multi));
+        (*r).multi = ptr::null_mut();
+    }
     if ok || (*r).stopped {
         reader_trim(r, (*r).shared_cache);
     } else {
@@ -6710,5 +7036,123 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn split_kram_and_rar_volumes_list_verify_unpack_and_preview() {
+        let root = std::env::temp_dir().join(format!("kram-split-mv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let a = b"Structured prose for split KRAM and RAR test!\n".repeat(400);
+        let b = (0..18_000usize)
+            .map(|i| ((i * 29 + i / 7) & 255) as u8)
+            .collect::<Vec<u8>>();
+        std::fs::write(src.join("prose.txt"), &a).unwrap();
+        std::fs::write(src.join("data.bin"), &b).unwrap();
+
+        let c = |p: &std::path::Path| std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        unsafe {
+            for (fmt, ext, mode) in [
+                (ARC_FMT_KRM, "kram", MODE_BALANCED),
+                (ARC_FMT_KRM, "krm", MODE_MAX),
+                (ARC_FMT_RAR, "rar", MODE_BALANCED),
+            ] {
+                let single = root.join(format!("pack-{mode}.{ext}"));
+                let src_c = c(&src);
+                let single_c = c(&single);
+                assert!(kram_arc_pack(
+                    src_c.as_ptr().cast_mut(),
+                    single_c.as_ptr().cast_mut(),
+                    fmt,
+                    mode,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    true
+                ));
+                let whole = std::fs::read(&single).unwrap();
+                // Cut right inside the header/manifest (at byte 20) and mid-payload.
+                let c1 = 20.min(whole.len() / 3);
+                let c2 = (whole.len() * 2) / 3;
+                let p1 = root.join(format!("split-{mode}.{ext}.001"));
+                let p2 = root.join(format!("split-{mode}.{ext}.002"));
+                let p3 = root.join(format!("split-{mode}.{ext}.003"));
+                std::fs::write(&p1, &whole[..c1]).unwrap();
+                std::fs::write(&p2, &whole[c1..c2]).unwrap();
+                std::fs::write(&p3, &whole[c2..]).unwrap();
+
+                for open in [&p1, &p2] {
+                    let open_c = c(open);
+                    let mut listing: KramArcListing = core::mem::zeroed();
+                    assert!(kram_arc_list(open_c.as_ptr().cast_mut(), &mut listing));
+                    assert_eq!(listing.fmt, fmt);
+                    assert_eq!(listing.n_entries, 2);
+                    assert_eq!(listing.archive_bytes, whole.len() as u64);
+
+                    let mut st: KramUnpackStats = core::mem::zeroed();
+                    assert!(kram_arc_unpack(
+                        open_c.as_ptr().cast_mut(),
+                        ptr::null_mut(),
+                        &mut st,
+                        true
+                    ));
+                    assert_eq!(st.verified_ok, 2);
+
+                    let out = root.join(format!(
+                        "out-{mode}-{ext}-{}",
+                        open.file_name().unwrap().to_str().unwrap()
+                    ));
+                    std::fs::create_dir_all(&out).unwrap();
+                    let out_c = c(&out);
+                    assert!(kram_arc_unpack(
+                        open_c.as_ptr().cast_mut(),
+                        out_c.as_ptr().cast_mut(),
+                        &mut st,
+                        true
+                    ));
+                    assert_eq!(std::fs::read(out.join("prose.txt")).unwrap(), a);
+                    assert_eq!(std::fs::read(out.join("data.bin")).unwrap(), b);
+
+                    let entries = core::slice::from_raw_parts(listing.entries, listing.n_entries);
+                    let mut session: *mut c_void = ptr::null_mut();
+                    let stop = 0i32;
+                    for (name, expected) in [("prose.txt", a.as_slice()), ("data.bin", b.as_slice())]
+                    {
+                        let idx = entries
+                            .iter()
+                            .position(|e| {
+                                core::ffi::CStr::from_ptr(e.path).to_bytes() == name.as_bytes()
+                            })
+                            .unwrap();
+                        let at = KramPreviewAt {
+                            fmt: listing.fmt,
+                            stamp: listing.stamp,
+                            data_end: listing.data_end,
+                            entry: entries[idx],
+                        };
+                        let mut buf = KramBuf::EMPTY;
+                        assert!(kram_preview_read(
+                            &raw mut session,
+                            open_c.as_ptr().cast_mut(),
+                            &at,
+                            false,
+                            &stop,
+                            &raw mut buf
+                        ));
+                        assert_eq!(buf.bytes(), expected);
+                        buf_free(&raw mut buf);
+                    }
+                    kram_preview_close(&raw mut session);
+                    kram_arc_listing_free(&mut listing);
+                }
+
+                // Missing part .001 when opening .002 must fail cleanly.
+                std::fs::remove_file(&p1).unwrap();
+                let p2_c = c(&p2);
+                let mut listing: KramArcListing = core::mem::zeroed();
+                assert!(!kram_arc_list(p2_c.as_ptr().cast_mut(), &mut listing));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

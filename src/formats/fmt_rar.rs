@@ -105,6 +105,7 @@ pub(crate) struct RarPackCtx {
     pub(crate) mode: i32,
     pub(crate) span: *mut KramProgSpan,
     pub(crate) fp: *mut _iobuf,
+    pub(crate) multi: *mut RarMultiOut,
     pub(crate) blk: KramBuf,
     pub(crate) fh: KramBuf,
     pub(crate) chain: i32,
@@ -152,6 +153,15 @@ impl Rar4DecState {
     }
 }
 
+const RAR_MAX_VOLUMES: usize = 100_000;
+
+#[derive(Clone, Copy)]
+pub(crate) struct RarSpan {
+    pub(crate) vol: u32,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct RarEntry {
@@ -160,6 +170,8 @@ pub(crate) struct RarEntry {
     pub(crate) unp_size: u64,
     pub(crate) crc32: u32,
     pub(crate) data_offset: usize,
+    pub(crate) first_span: usize,
+    pub(crate) span_count: u32,
     pub(crate) method: u8,
     pub(crate) unp_ver: u8,
     pub(crate) dict_size: usize,
@@ -169,21 +181,60 @@ pub(crate) struct RarEntry {
     pub(crate) is_encrypted: bool,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub(crate) struct RarReader {
     pub(crate) input: KramInput,
     pub(crate) entries: *mut RarEntry,
     pub(crate) count: usize,
     pub(crate) ver: i32,
+    pub(crate) volumes: alloc::vec::Vec<alloc::ffi::CString>,
+    pub(crate) spans: alloc::vec::Vec<RarSpan>,
+    pub(crate) total_bytes: u64,
+}
+
+impl RarReader {
+    fn new() -> Self {
+        Self {
+            input: unsafe { core::mem::zeroed() },
+            entries: ptr::null_mut(),
+            count: 0,
+            ver: 0,
+            volumes: alloc::vec::Vec::new(),
+            spans: alloc::vec::Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn is_multi(&self) -> bool {
+        self.volumes.len() > 1
+    }
+
+    #[inline]
+    fn vol_count(&self) -> usize {
+        if self.volumes.len() > 1 {
+            self.volumes.len()
+        } else if !self.input.multi.is_null() {
+            unsafe { (*kram_input_multi(&raw const self.input)).paths.len() }
+        } else {
+            1
+        }
+    }
+
+    #[inline]
+    fn archive_bytes(&self) -> u64 {
+        if self.total_bytes != 0 {
+            self.total_bytes
+        } else {
+            self.input.len as u64
+        }
+    }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct RarUnpackCtx {
-    pub(crate) input: *mut KramInput,
-    pub(crate) ver: i32,
-    pub(crate) entries: *mut RarEntry,
+    pub(crate) reader: *mut RarReader,
+    pub(crate) first: usize,
     pub(crate) out_dir: *mut i8,
     pub(crate) ok: *mut bool,
 }
@@ -568,17 +619,184 @@ fn rar5_read_filter_val(br: &mut RarBr, src: &[u8]) -> u32 {
     v
 }
 
+// One reusable volume handle so multi-volume reads keep at most one open file
+// per worker regardless of how many parts the archive has.
+struct RarVolSlot {
+    vol: u32,
+    input: KramInput,
+}
+
+impl RarVolSlot {
+    fn new() -> Self {
+        Self {
+            vol: u32::MAX,
+            input: unsafe { core::mem::zeroed() },
+        }
+    }
+
+    unsafe fn close(&mut self) {
+        kram_input_close(&raw mut self.input);
+        self.vol = u32::MAX;
+    }
+}
+
+impl Drop for RarVolSlot {
+    fn drop(&mut self) {
+        unsafe { self.close() };
+    }
+}
+
+// Sequential reader over one entry's packed bytes across one or more volumes.
+struct RarSpanReader<'a> {
+    single: *mut KramInput,
+    volumes: &'a [alloc::ffi::CString],
+    spans: &'a [RarSpan],
+    slot: &'a mut RarVolSlot,
+    span_idx: usize,
+    span_pos: u64,
+    stop: *const i32,
+    io_error: bool,
+}
+
+impl<'a> RarSpanReader<'a> {
+    fn from_single(
+        input: *mut KramInput,
+        spans: &'a [RarSpan],
+        slot: &'a mut RarVolSlot,
+    ) -> Self {
+        Self {
+            single: input,
+            volumes: &[],
+            spans,
+            slot,
+            span_idx: 0,
+            span_pos: 0,
+            stop: ptr::null(),
+            io_error: false,
+        }
+    }
+
+    fn from_multi(
+        volumes: &'a [alloc::ffi::CString],
+        spans: &'a [RarSpan],
+        slot: &'a mut RarVolSlot,
+        stop: *const i32,
+    ) -> Self {
+        Self {
+            single: ptr::null_mut(),
+            volumes,
+            spans,
+            slot,
+            span_idx: 0,
+            span_pos: 0,
+            stop,
+            io_error: false,
+        }
+    }
+
+    unsafe fn read(&mut self, mut dst: *mut u8, mut n: usize) -> bool {
+        while n > 0 {
+            while self.span_idx < self.spans.len()
+                && self.span_pos >= self.spans[self.span_idx].len
+            {
+                self.span_idx += 1;
+                self.span_pos = 0;
+            }
+            if self.span_idx >= self.spans.len() {
+                return false;
+            }
+            let s = self.spans[self.span_idx];
+            let avail = s.len - self.span_pos;
+            let take = (n as u64).min(avail) as usize;
+            let Some(off) = s.offset.checked_add(self.span_pos) else {
+                return false;
+            };
+            let Ok(off) = usize::try_from(off) else {
+                return false;
+            };
+            if !self.single.is_null() {
+                if !kram_input_read(self.single, off, dst.cast(), take) {
+                    return false;
+                }
+            } else {
+                if kram_stopped(self.stop) {
+                    return false;
+                }
+                let Some(vpath) = self.volumes.get(s.vol as usize) else {
+                    return false;
+                };
+                if self.slot.vol != s.vol || self.slot.input.fp.is_null() {
+                    self.slot.close();
+                    if !kram_input_open(&raw mut self.slot.input, vpath.as_ptr().cast_mut()) {
+                        fprintf!(
+                            error_stream(),
+                            cstr!("Error: cannot read RAR archive: %s\n"),
+                            vpath.as_ptr().cast_mut()
+                        );
+                        self.io_error = true;
+                        return false;
+                    }
+                    self.slot.vol = s.vol;
+                }
+                self.slot.input.stop = self.stop;
+                if !kram_input_read(&raw mut self.slot.input, off, dst.cast(), take) {
+                    if kram_input_report(
+                        &raw const self.slot.input,
+                        cstr!("RAR"),
+                        vpath.as_ptr().cast_mut(),
+                    ) {
+                        self.io_error = true;
+                    }
+                    return false;
+                }
+            }
+            dst = dst.add(take);
+            self.span_pos += take as u64;
+            n -= take;
+        }
+        true
+    }
+}
+
+// Stream stored RAR bytes across one or more volumes through one bounded buffer.
+unsafe fn rar_read_stored(
+    reader: &mut RarSpanReader,
+    len: u64,
+    file: *mut _iobuf,
+    check: bool,
+) -> Option<u32> {
+    let mut scratch = alloc::vec::Vec::<u8>::new();
+    let size = len.min(256 << 10) as usize;
+    scratch.try_reserve_exact(size).ok()?;
+    let buf = scratch.as_mut_ptr();
+    let mut crc = 0u32;
+    let mut pos = 0u64;
+    while pos < len {
+        let n = (len - pos).min(size as u64) as usize;
+        if !reader.read(buf, n) {
+            return None;
+        }
+        if !file.is_null() && fwrite(buf.cast(), 1, n, file) != n {
+            return None;
+        }
+        if check {
+            crc = kram_crc32_update(crc, buf, n);
+        }
+        pos += n as u64;
+    }
+    Some(crc)
+}
+
 // Packed bytes of one entry. A small entry is in memory as a whole. A big one
 // passes through a fixed buffer, if need be in the middle of a block, because
 // a single block can hold 16 MiB.
-struct RarPacked {
+struct RarPacked<'a, 'b> {
     buf: KramBuf,
-    input: *mut KramInput,
-    next: usize, // archive position of the first byte not read yet
-    left: usize, // bytes not read yet
+    reader: Option<&'a mut RarSpanReader<'b>>,
+    left: u64, // bytes not read yet
 }
 
-impl RarPacked {
+impl RarPacked<'_, '_> {
     // Drop the bytes before `pos` and fill the buffer up again.
     #[cold]
     #[inline(never)]
@@ -586,13 +804,19 @@ impl RarPacked {
         let kept = self.buf.len - pos;
         let mut n = self.buf.cap - kept;
         // A file stream would read anything but whole pages in two parts.
-        n = if self.left > n { n & !4095 } else { self.left };
+        n = if self.left > n as u64 {
+            n & !4095
+        } else {
+            self.left as usize
+        };
         ptr::copy(self.buf.data.add(pos), self.buf.data, kept);
-        if !kram_input_read(self.input, self.next, self.buf.data.add(kept).cast(), n) {
+        let Some(reader) = self.reader.as_deref_mut() else {
+            return false;
+        };
+        if !reader.read(self.buf.data.add(kept), n) {
             return false;
         }
-        self.next += n;
-        self.left -= n;
+        self.left -= n as u64;
         self.buf.len = kept + n;
         true
     }
@@ -800,8 +1024,7 @@ unsafe fn rar5_decompress(
     buf_reserve(out, size);
     let mut packed = RarPacked {
         buf: *packed,
-        input: ptr::null_mut(),
-        next: 0,
+        reader: None,
         left: 0,
     };
     let mut whole = Rar5Out::whole((*out).data, size);
@@ -818,15 +1041,15 @@ unsafe fn rar5_decompress(
 // Decode a big entry through a window and return the checksum of the file.
 unsafe fn rar5_decompress_big(
     st: &mut Rar5DecState,
-    input: *mut KramInput,
+    reader: &mut RarSpanReader,
     entry: &RarEntry,
     fp: *mut _iobuf,
 ) -> Option<u32> {
     if entry.unp_size > isize::MAX as u64 {
         return None;
     }
-    let left = entry.comp_size as usize;
-    let cap = left.min(RAR5_READ);
+    let left = entry.comp_size;
+    let cap = left.min(RAR5_READ as u64) as usize;
     let mut piece = alloc::vec::Vec::<u8>::new();
     piece.try_reserve_exact(cap).ok()?;
     let mut packed = RarPacked {
@@ -835,8 +1058,7 @@ unsafe fn rar5_decompress_big(
             len: 0,
             cap,
         },
-        input,
-        next: entry.data_offset,
+        reader: Some(reader),
         left,
     };
     let mut out = Rar5Out::window(entry, fp)?;
@@ -911,7 +1133,7 @@ unsafe fn rar5_decode(
             return false;
         }
         pos += 2 + byte_cnt;
-        if bsize == 0 || bsize > src_len - pos + packed.left {
+        if bsize == 0 || bsize as u64 > (src_len - pos) as u64 + packed.left {
             return false;
         }
         let last_block = (bflags & 64) != 0;
@@ -1754,35 +1976,459 @@ unsafe extern "C" fn pipe_rar5_compress(
     true
 }
 
+fn rar5_split_stem_ext(path: &[u8]) -> (alloc::vec::Vec<u8>, alloc::vec::Vec<u8>) {
+    let (file_start, ext_dot) = rar_path_split(path);
+    let ext = if ext_dot < path.len() {
+        path[ext_dot..].to_vec()
+    } else {
+        b".rar".to_vec()
+    };
+    let mut stem_end = ext_dot;
+    // Strip an existing `.part<digits>` suffix so we don't produce `.part01.part01.rar`.
+    let file_stem = &path[file_start..ext_dot];
+    if let Some(pdot) = file_stem.iter().rposition(|&b| b == b'.') {
+        let tail = &file_stem[pdot + 1..];
+        if tail.len() > 4
+            && tail[..4].eq_ignore_ascii_case(b"part")
+            && tail[4..].iter().all(|b| b.is_ascii_digit())
+        {
+            stem_end = file_start + pdot;
+        }
+    }
+    (path[..stem_end].to_vec(), ext)
+}
+
+fn rar5_part_name(stem: &[u8], ext: &[u8], num_1based: usize, min_width: usize) -> alloc::vec::Vec<u8> {
+    let mut rev = [0u8; 32];
+    let mut n = num_1based;
+    let mut len = 0usize;
+    while n > 0 {
+        rev[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    let width = len.max(min_width);
+    let mut out = alloc::vec::Vec::with_capacity(stem.len() + 5 + width + ext.len());
+    out.extend_from_slice(stem);
+    out.extend_from_slice(b".part");
+    for _ in len..width {
+        out.push(b'0');
+    }
+    for i in (0..len).rev() {
+        out.push(rev[i]);
+    }
+    out.extend_from_slice(ext);
+    out
+}
+
+unsafe fn rar5_build_main_block(blk: *mut KramBuf, is_vol: bool, vol_idx: u64) {
+    let mut body: KramBuf = core::mem::zeroed();
+    buf_init_cap(&raw mut body, 24);
+    buf_write_uvarint(&raw mut body, 1); // Main header
+    buf_write_uvarint(&raw mut body, 0); // common flags
+    let aflags = if is_vol {
+        1u64 | if vol_idx > 0 { 2 } else { 0 }
+    } else {
+        0
+    };
+    buf_write_uvarint(&raw mut body, aflags);
+    if is_vol && vol_idx > 0 {
+        buf_write_uvarint(&raw mut body, vol_idx);
+    }
+    (*blk).len = 0;
+    rar5_append_block(blk, body.data, body.len);
+    buf_free(&raw mut body);
+}
+
+unsafe fn rar5_build_end_block(blk: *mut KramBuf, next_vol: bool) {
+    let mut end_body: [u8; 3] = [5u8, 0u8, u8::from(next_vol)];
+    (*blk).len = 0;
+    rar5_append_block(blk, end_body.as_mut_ptr(), 3);
+}
+
+unsafe fn rar5_build_file_block(
+    fh: *mut KramBuf,
+    blk: *mut KramBuf,
+    name: *mut i8,
+    nlen: usize,
+    mtime_unix: u32,
+    raw_size: u64,
+    crc: u32,
+    method: u8,
+    dict_bits: u8,
+    part_len: u64,
+    split_before: bool,
+    split_after: bool,
+) {
+    (*fh).len = 0;
+    buf_write_uvarint(fh, 2); // File header
+    let hflags = 2u64
+        | if split_before { 8 } else { 0 }
+        | if split_after { 16 } else { 0 };
+    buf_write_uvarint(fh, hflags);
+    buf_write_uvarint(fh, part_len);
+    let fflags = 2u64 | if !split_after { 4 } else { 0 };
+    buf_write_uvarint(fh, fflags);
+    buf_write_uvarint(fh, raw_size);
+    buf_write_uvarint(fh, 32); // normal file attributes
+    buf_append_u32le(fh, mtime_unix);
+    if !split_after {
+        buf_append_u32le(fh, crc);
+    }
+    let comp_info: u64 = (method as u64) << 7 | (dict_bits as u64) << 10;
+    buf_write_uvarint(fh, comp_info);
+    buf_write_uvarint(fh, 0); // host_os = Windows
+    buf_write_uvarint(fh, nlen as u64);
+    buf_append(fh, name.cast::<c_void>(), nlen);
+    (*blk).len = 0;
+    rar5_append_block(blk, (*fh).data, (*fh).len);
+}
+
+// Single-pass native RAR5 multi-volume writer (.part01.rar, .part02.rar, ...).
+pub(crate) struct RarMultiOut {
+    output_path: alloc::ffi::CString,
+    stem: alloc::vec::Vec<u8>,
+    ext: alloc::vec::Vec<u8>,
+    width: usize,
+    split_bytes: u64,
+    vol_idx: u64,
+    vol_written: u64,
+    vol_header_len: u64,
+    cur: KramOutput,
+    cur_path: Option<alloc::ffi::CString>,
+    finished: alloc::vec::Vec<alloc::ffi::CString>,
+}
+
+impl RarMultiOut {
+    const END_BLOCK_LEN: u64 = 8; // 4-byte CRC + 1-byte size(3) + 3-byte body
+
+    unsafe fn open(output_path: *mut i8, total_raw: u64, split_bytes: u64) -> Option<Self> {
+        let bytes = core::ffi::CStr::from_ptr(output_path).to_bytes();
+        let out_cs = alloc::ffi::CString::new(bytes).ok()?;
+        let (stem, ext) = rar5_split_stem_ext(bytes);
+        let est_vols = total_raw.div_ceil(split_bytes).max(2);
+        let width = if est_vols >= 1000 {
+            4
+        } else if est_vols >= 100 {
+            3
+        } else {
+            2
+        };
+        if output_exists(output_path) {
+            tell_exists(output_path);
+            return None;
+        }
+        let mut m = Self {
+            output_path: out_cs,
+            stem,
+            ext,
+            width,
+            split_bytes,
+            vol_idx: 0,
+            vol_written: 0,
+            vol_header_len: 0,
+            cur: core::mem::zeroed(),
+            cur_path: None,
+            finished: alloc::vec::Vec::new(),
+        };
+        if !m.open_volume(0) {
+            return None;
+        }
+        Some(m)
+    }
+
+    unsafe fn open_volume(&mut self, vol_idx: u64) -> bool {
+        if vol_idx as usize >= RAR_MAX_VOLUMES {
+            return false;
+        }
+        let name = rar5_part_name(&self.stem, &self.ext, vol_idx as usize + 1, self.width);
+        let Ok(cs) = alloc::ffi::CString::new(name) else {
+            return false;
+        };
+        if !kram_output_open(&raw mut self.cur, cs.as_ptr().cast_mut()) {
+            return false;
+        }
+        self.cur_path = Some(cs);
+        self.vol_idx = vol_idx;
+        self.vol_written = 0;
+
+        let mut hdr: KramBuf = core::mem::zeroed();
+        buf_init_cap(&raw mut hdr, 32);
+        rar5_build_main_block(&raw mut hdr, true, vol_idx);
+        let ok = kram_write_parts(self.cur.fp, RAR5_SIG.as_ptr().cast_mut(), RAR5_SIG.len())
+            && kram_write_parts(self.cur.fp, hdr.data, hdr.len);
+        let written = (RAR5_SIG.len() + hdr.len) as u64;
+        buf_free(&raw mut hdr);
+        if !ok {
+            return false;
+        }
+        self.vol_written = written;
+        self.vol_header_len = written;
+        true
+    }
+
+    unsafe fn rollover(&mut self, archive_size: *mut u64) -> bool {
+        let mut end_blk: KramBuf = core::mem::zeroed();
+        buf_init_cap(&raw mut end_blk, 16);
+        rar5_build_end_block(&raw mut end_blk, true);
+        let ok = rar_write_bytes(self.cur.fp, end_blk.data.cast(), end_blk.len, archive_size);
+        buf_free(&raw mut end_blk);
+        if !ok {
+            return false;
+        }
+        let Some(cs) = self.cur_path.take() else {
+            return false;
+        };
+        self.cur.path = cs.as_ptr().cast_mut();
+        if !kram_output_finish(&raw mut self.cur, 0, 0) {
+            return false;
+        }
+        self.finished.push(cs);
+        let next_idx = self.vol_idx + 1;
+        if !self.open_volume(next_idx) {
+            return false;
+        }
+        *archive_size += self.vol_header_len;
+        true
+    }
+
+    unsafe fn emit_file(
+        &mut self,
+        fh: *mut KramBuf,
+        blk: *mut KramBuf,
+        name: *mut i8,
+        nlen: usize,
+        mtime_unix: u32,
+        w: &RarPackWork,
+        archive_size: *mut u64,
+    ) -> bool {
+        let total = w.comp.len;
+        let mut sent = 0usize;
+        loop {
+            let rem = total - sent;
+            let split_before = sent > 0;
+            // Try emitting the remaining bytes as the final part first.
+            rar5_build_file_block(
+                fh,
+                blk,
+                name,
+                nlen,
+                mtime_unix,
+                w.raw_size,
+                w.crc,
+                w.method,
+                w.dict_bits,
+                rem as u64,
+                split_before,
+                false,
+            );
+            let room = self
+                .split_bytes
+                .saturating_sub(self.vol_written + Self::END_BLOCK_LEN);
+            if ((*blk).len as u64).saturating_add(rem as u64) <= room {
+                if !rar_write_bytes(self.cur.fp, (*blk).data.cast(), (*blk).len, archive_size)
+                    || (rem != 0
+                        && !rar_write_bytes(
+                            self.cur.fp,
+                            w.comp.data.add(sent).cast(),
+                            rem,
+                            archive_size,
+                        ))
+                {
+                    return false;
+                }
+                self.vol_written += (*blk).len as u64 + rem as u64;
+                return true;
+            }
+            // Check how much room a split-after header needs.
+            rar5_build_file_block(
+                fh,
+                blk,
+                name,
+                nlen,
+                mtime_unix,
+                w.raw_size,
+                w.crc,
+                w.method,
+                w.dict_bits,
+                rem as u64,
+                split_before,
+                true,
+            );
+            let need_min = (*blk).len as u64 + u64::from(rem != 0);
+            if need_min > room && self.vol_written > self.vol_header_len {
+                if !self.rollover(archive_size) {
+                    return false;
+                }
+                continue;
+            }
+            // Compute the exact slice that fits in this volume.
+            let mut take = if room > (*blk).len as u64 {
+                (room - (*blk).len as u64).min(rem as u64) as usize
+            } else if rem != 0 {
+                // Pathological tiny split_bytes < filename length: still make progress.
+                1
+            } else {
+                0
+            };
+            let split_after = take < rem;
+            rar5_build_file_block(
+                fh,
+                blk,
+                name,
+                nlen,
+                mtime_unix,
+                w.raw_size,
+                w.crc,
+                w.method,
+                w.dict_bits,
+                take as u64,
+                split_before,
+                split_after,
+            );
+            // If the header grew (e.g. from CRC32 or varint width), trim `take` slightly.
+            if split_after && ((*blk).len as u64 + take as u64) > room && take > 1 {
+                let over = ((*blk).len as u64 + take as u64 - room) as usize;
+                take = take.saturating_sub(over).max(1);
+                rar5_build_file_block(
+                    fh,
+                    blk,
+                    name,
+                    nlen,
+                    mtime_unix,
+                    w.raw_size,
+                    w.crc,
+                    w.method,
+                    w.dict_bits,
+                    take as u64,
+                    split_before,
+                    true,
+                );
+            }
+            if !rar_write_bytes(self.cur.fp, (*blk).data.cast(), (*blk).len, archive_size)
+                || (take != 0
+                    && !rar_write_bytes(
+                        self.cur.fp,
+                        w.comp.data.add(sent).cast(),
+                        take,
+                        archive_size,
+                    ))
+            {
+                return false;
+            }
+            self.vol_written += (*blk).len as u64 + take as u64;
+            sent += take;
+            if !split_after {
+                return true;
+            }
+            if !self.rollover(archive_size) {
+                return false;
+            }
+        }
+    }
+
+    unsafe fn finish(
+        &mut self,
+        expected_files: usize,
+        expected_bytes: u64,
+        archive_size: *mut u64,
+    ) -> Option<(usize, *mut i8)> {
+        let mut end_blk: KramBuf = core::mem::zeroed();
+        buf_init_cap(&raw mut end_blk, 16);
+        rar5_build_end_block(&raw mut end_blk, false);
+        let wrote_end = rar_write_bytes(self.cur.fp, end_blk.data.cast(), end_blk.len, archive_size);
+        buf_free(&raw mut end_blk);
+        if !wrote_end {
+            self.abort();
+            return None;
+        }
+        if self.vol_idx == 0 {
+            // Everything fit in one volume: rewrite main header as single-volume and save to output_path.
+            let mut main_blk: KramBuf = core::mem::zeroed();
+            buf_init_cap(&raw mut main_blk, 16);
+            rar5_build_main_block(&raw mut main_blk, false, 0);
+            let patched = fflush(self.cur.fp) == 0
+                && _fseeki64(self.cur.fp, RAR5_SIG.len() as i64, 0) == 0
+                && fwrite(main_blk.data.cast(), 1, main_blk.len, self.cur.fp) == main_blk.len
+                && _fseeki64(self.cur.fp, 0, 2) == 0;
+            buf_free(&raw mut main_blk);
+            if !patched {
+                self.abort();
+                return None;
+            }
+            self.cur_path = None;
+            self.cur.path = self.output_path.as_ptr().cast_mut();
+            if !kram_output_finish(&raw mut self.cur, expected_files, expected_bytes) {
+                return None;
+            }
+            return Some((1, self.output_path.as_ptr().cast_mut()));
+        }
+        let Some(cs) = self.cur_path.take() else {
+            self.abort();
+            return None;
+        };
+        self.cur.path = cs.as_ptr().cast_mut();
+        if !kram_output_finish(&raw mut self.cur, 0, 0) {
+            self.abort();
+            return None;
+        }
+        self.finished.push(cs);
+        let first = self.finished[0].as_ptr().cast_mut();
+        if !kram_verify_multi_archive(first, expected_files, expected_bytes) {
+            self.abort();
+            return None;
+        }
+        Some((self.finished.len(), first))
+    }
+
+    unsafe fn abort(&mut self) {
+        if !self.cur.fp.is_null() {
+            if let Some(ref cs) = self.cur_path {
+                self.cur.path = cs.as_ptr().cast_mut();
+            }
+            kram_output_abort(&raw mut self.cur);
+        }
+        self.cur_path = None;
+        kram_delete_paths(&self.finished);
+        self.finished.clear();
+    }
+}
+
 unsafe extern "C" fn pipe_rar5_emit(i: usize, slot: *mut c_void, arg: *mut c_void) -> bool {
     let ctx: *mut RarPackCtx = arg.cast::<RarPackCtx>();
     let w: *mut RarPackWork = slot.cast::<RarPackWork>();
     let item: *mut KramInFile = (*(*ctx).list).items.wrapping_add(i);
     let name: *mut i8 = (*item).rel_path;
     let nlen: usize = strlen(name);
-    (*ctx).fh.len = 0usize;
-    buf_write_uvarint(&raw mut (*ctx).fh, 2u64);
-    // head_type = File
-    buf_write_uvarint(&raw mut (*ctx).fh, 2u64);
-    // head_flags = Data Area present
-    buf_write_uvarint(&raw mut (*ctx).fh, (*w).comp.len as u64);
-    // data_size
-    buf_write_uvarint(&raw mut (*ctx).fh, (2 | 4) as u64);
-    // file_flags = Unix mtime + CRC32
-    buf_write_uvarint(&raw mut (*ctx).fh, (*w).raw_size);
-    // unpacked_size
-    buf_write_uvarint(&raw mut (*ctx).fh, 32u64);
-    // attributes (normal file)
-    buf_append_u32le(&raw mut (*ctx).fh, (*item).mtime_unix);
-    buf_append_u32le(&raw mut (*ctx).fh, (*w).crc);
-    let comp_info: u64 = ((*w).method as u64) << 7 | ((*w).dict_bits as u64) << 10;
-    buf_write_uvarint(&raw mut (*ctx).fh, comp_info);
-    buf_write_uvarint(&raw mut (*ctx).fh, 0u64);
-    // host_os = Windows
-    buf_write_uvarint(&raw mut (*ctx).fh, nlen as u64);
-    buf_append(&raw mut (*ctx).fh, name.cast::<c_void>(), nlen);
-    (*ctx).blk.len = 0usize;
-    rar5_append_block(&raw mut (*ctx).blk, (*ctx).fh.data, (*ctx).fh.len);
+    if !(*ctx).multi.is_null() {
+        if !(*(*ctx).multi).emit_file(
+            &raw mut (*ctx).fh,
+            &raw mut (*ctx).blk,
+            name,
+            nlen,
+            (*item).mtime_unix,
+            &*w,
+            &raw mut (*ctx).archive_size,
+        ) {
+            return false;
+        }
+        (*ctx).total_raw += (*w).raw_size;
+        return true;
+    }
+    rar5_build_file_block(
+        &raw mut (*ctx).fh,
+        &raw mut (*ctx).blk,
+        name,
+        nlen,
+        (*item).mtime_unix,
+        (*w).raw_size,
+        (*w).crc,
+        (*w).method,
+        (*w).dict_bits,
+        (*w).comp.len as u64,
+        false,
+        false,
+    );
     if !rar_write_bytes(
         (*ctx).fp,
         (*ctx).blk.data as *mut c_void,
@@ -1817,14 +2463,29 @@ pub(crate) unsafe fn rar_arc_pack_list(
         return false;
     }
     let mut fl: KramInList = *fl_in;
+    let split_bytes = kram_split_bytes();
     let mut out_file: KramOutput = unsafe { core::mem::zeroed() };
-    if !kram_output_open(&raw mut out_file, output_path) {
+    let mut multi_out: Option<RarMultiOut> = None;
+    let mut est_raw: u64 = 0;
+    for i in 0..fl.count {
+        est_raw = est_raw.saturating_add((*fl.items.wrapping_add(i)).size);
+    }
+    if split_bytes != 0 {
+        multi_out = RarMultiOut::open(output_path, est_raw, split_bytes);
+        if multi_out.is_none() {
+            return false;
+        }
+    } else if !kram_output_open(&raw mut out_file, output_path) {
         return false;
     }
     let costs: *mut u64 =
         malloc((fl.count as u64 * size_of::<u64>() as u64) as usize).cast::<u64>();
     if costs.is_null() {
-        kram_output_abort(&raw mut out_file);
+        if let Some(ref mut m) = multi_out {
+            m.abort();
+        } else {
+            kram_output_abort(&raw mut out_file);
+        }
         return false;
     }
     let chain: i32 = if mode == MODE_FAST {
@@ -1886,29 +2547,36 @@ pub(crate) unsafe fn rar_arc_pack_list(
     ctx.use_rows = use_rows;
     ctx.span = &raw mut span;
     ctx.fp = out_file.fp;
+    ctx.multi = multi_out
+        .as_mut()
+        .map_or(ptr::null_mut(), |m| m as *mut RarMultiOut);
     buf_init_cap(&raw mut ctx.blk, 256usize);
     buf_init_cap(&raw mut ctx.fh, 256usize);
-    // 1. RAR5 Signature + 2. Main Archive Header (type=1, flags=0, archive_flags=0)
-    let mut main_body: [u8; 3] = [1u8, 0u8, 0u8];
-    buf_append(
-        &raw mut ctx.blk,
-        RAR5_SIG.as_ptr().cast::<c_void>(),
-        RAR5_SIG.len(),
-    );
-    rar5_append_block(
-        &raw mut ctx.blk,
-        main_body.as_mut_ptr(),
-        size_of::<[u8; 3]>(),
-    );
     'fail: {
-        if !rar_write_bytes(
-            out_file.fp,
-            ctx.blk.data.cast::<c_void>(),
-            ctx.blk.len,
-            &raw mut ctx.archive_size,
-        ) {
-            free(costs.cast::<c_void>());
-            break 'fail;
+        if let Some(ref m) = multi_out {
+            ctx.archive_size = m.vol_header_len;
+        } else {
+            // 1. RAR5 Signature + 2. Main Archive Header (type=1, flags=0, archive_flags=0)
+            let mut main_body: [u8; 3] = [1u8, 0u8, 0u8];
+            buf_append(
+                &raw mut ctx.blk,
+                RAR5_SIG.as_ptr().cast::<c_void>(),
+                RAR5_SIG.len(),
+            );
+            rar5_append_block(
+                &raw mut ctx.blk,
+                main_body.as_mut_ptr(),
+                size_of::<[u8; 3]>(),
+            );
+            if !rar_write_bytes(
+                out_file.fp,
+                ctx.blk.data.cast::<c_void>(),
+                ctx.blk.len,
+                &raw mut ctx.archive_size,
+            ) {
+                free(costs.cast::<c_void>());
+                break 'fail;
+            }
         }
         let ok: bool = kram_ordered_pipeline(
             fl.count,
@@ -1929,25 +2597,36 @@ pub(crate) unsafe fn rar_arc_pack_list(
         if !ok {
             break 'fail;
         }
-        // 4. End-of-Archive Header (type=5, flags=0, end_flags=0)
-        let mut end_body: [u8; 3] = [5u8, 0u8, 0u8];
-        ctx.blk.len = 0usize;
-        rar5_append_block(
-            &raw mut ctx.blk,
-            end_body.as_mut_ptr(),
-            size_of::<[u8; 3]>(),
-        );
-        if !rar_write_bytes(
-            out_file.fp,
-            ctx.blk.data.cast::<c_void>(),
-            ctx.blk.len,
-            &raw mut ctx.archive_size,
-        ) {
-            break 'fail;
-        }
+        let (wrote, vols, shown_path) = if let Some(ref mut m) = multi_out {
+            match m.finish(fl.count, ctx.total_raw, &raw mut ctx.archive_size) {
+                Some((v, p)) => (true, v, p),
+                None => (false, 0, output_path),
+            }
+        } else {
+            // 4. End-of-Archive Header (type=5, flags=0, end_flags=0)
+            let mut end_body: [u8; 3] = [5u8, 0u8, 0u8];
+            ctx.blk.len = 0usize;
+            rar5_append_block(
+                &raw mut ctx.blk,
+                end_body.as_mut_ptr(),
+                size_of::<[u8; 3]>(),
+            );
+            if !rar_write_bytes(
+                out_file.fp,
+                ctx.blk.data.cast::<c_void>(),
+                ctx.blk.len,
+                &raw mut ctx.archive_size,
+            ) {
+                break 'fail;
+            }
+            (
+                kram_output_finish(&raw mut out_file, fl.count, ctx.total_raw),
+                1,
+                output_path,
+            )
+        };
         buf_free(&raw mut ctx.fh);
         buf_free(&raw mut ctx.blk);
-        let wrote: bool = kram_output_finish(&raw mut out_file, fl.count, ctx.total_raw);
         let elapsed: f64 = kram_now_sec() - t0;
         if !stats.is_null() {
             (*stats).file_count = fl.count;
@@ -1966,13 +2645,21 @@ pub(crate) unsafe fn rar_arc_pack_list(
             } else {
                 0.0f64
             };
-            printf!(cstr!("Packed RAR5 %zu files (%.2f MB -> %.2f MB, %.2f%%) in %.2fs (%.1f MB/s) -> %s\n"), fl.count, mb, ctx.archive_size as f64 / 1048576.0f64, ratio, elapsed, if elapsed > 0.0f64 { mb / elapsed } else { 0.0f64 }, output_path);
+            if vols > 1 {
+                printf!(cstr!("Packed RAR5 %zu files into %zu volumes (%.2f MB -> %.2f MB, %.2f%%) in %.2fs (%.1f MB/s) -> %s\n"), fl.count, vols, mb, ctx.archive_size as f64 / 1048576.0f64, ratio, elapsed, if elapsed > 0.0f64 { mb / elapsed } else { 0.0f64 }, shown_path);
+            } else {
+                printf!(cstr!("Packed RAR5 %zu files (%.2f MB -> %.2f MB, %.2f%%) in %.2fs (%.1f MB/s) -> %s\n"), fl.count, mb, ctx.archive_size as f64 / 1048576.0f64, ratio, elapsed, if elapsed > 0.0f64 { mb / elapsed } else { 0.0f64 }, shown_path);
+            }
         }
         return wrote;
     }
     buf_free(&raw mut ctx.fh);
     buf_free(&raw mut ctx.blk);
-    kram_output_abort(&raw mut out_file);
+    if let Some(ref mut m) = multi_out {
+        m.abort();
+    } else {
+        kram_output_abort(&raw mut out_file);
+    }
     false
 }
 
@@ -2287,7 +2974,12 @@ unsafe fn rar_close(r: *mut RarReader) {
     }
     free((*r).entries as *mut c_void);
     kram_input_close(&raw mut (*r).input);
-    memset(r.cast::<c_void>(), 0, size_of::<RarReader>());
+    (*r).entries = ptr::null_mut();
+    (*r).count = 0;
+    (*r).ver = 0;
+    (*r).volumes.clear();
+    (*r).spans.clear();
+    (*r).total_bytes = 0;
 }
 
 unsafe fn rar_add_entry(r: *mut RarReader, cap: *mut usize) -> *mut RarEntry {
@@ -2315,26 +3007,439 @@ unsafe fn rar_add_entry(r: *mut RarReader, cap: *mut usize) -> *mut RarEntry {
     e
 }
 
-unsafe fn rar_parse_v5(r: *mut RarReader, sig_pos: usize) -> bool {
-    let r#in: *mut KramInput = &raw mut (*r).input;
-    let mut pos: usize = (sig_pos as u64 + size_of::<[u8; 8]>() as u64) as usize;
-    let mut cap: usize = 0;
-    let mut main_seen: bool = false;
-    let mut complete: bool = false;
-    'cycle1: while pos + 6usize <= (*r#in).len {
-        let mut peek: usize = (*r#in).len - pos;
-        if peek > 14usize {
-            peek = 14usize;
+fn rar_path_split(path: &[u8]) -> (usize, usize) {
+    let file_start = path
+        .iter()
+        .rposition(|&b| b == b'/' || b == b'\\')
+        .map_or(0, |i| i + 1);
+    let ext_dot = path[file_start..]
+        .iter()
+        .rposition(|&b| b == b'.')
+        .map_or(path.len(), |i| file_start + i);
+    (file_start, ext_dot)
+}
+
+fn rar_find_rightmost_digits(slice: &[u8]) -> Option<(usize, usize)> {
+    let end = slice.iter().rposition(|b| b.is_ascii_digit())? + 1;
+    let mut start = end;
+    while start > 0 && slice[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    Some((start, end))
+}
+
+// Increment the rightmost decimal number before the extension:
+// foo.part01.rar -> foo.part02.rar, foo.part99.rar -> foo.part100.rar,
+// foo.part01.exe -> foo.part02.rar.
+fn rar_next_new_name(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let (file_start, ext_dot) = rar_path_split(path);
+    let stem = &path[file_start..ext_dot];
+    let (rel_start, rel_end) = rar_find_rightmost_digits(stem)?;
+    let d_start = file_start + rel_start;
+    let d_end = file_start + rel_end;
+    let mut digits = path[d_start..d_end].to_vec();
+    let mut carry = true;
+    for d in digits.iter_mut().rev() {
+        if *d < b'9' {
+            *d += 1;
+            carry = false;
+            break;
         }
+        *d = b'0';
+    }
+    let ext = &path[ext_dot..];
+    let new_ext: &[u8] = if ext.eq_ignore_ascii_case(b".exe") {
+        if ext.get(1).is_some_and(|b| b.is_ascii_uppercase()) {
+            b".RAR"
+        } else {
+            b".rar"
+        }
+    } else {
+        ext
+    };
+    let mut out = alloc::vec::Vec::with_capacity(path.len() + usize::from(carry));
+    out.extend_from_slice(&path[..d_start]);
+    if carry {
+        out.push(b'1');
+    }
+    out.extend_from_slice(&digits);
+    out.extend_from_slice(&path[d_end..ext_dot]);
+    out.extend_from_slice(new_ext);
+    Some(out)
+}
+
+// Candidate first-volume names for new-style numbering (e.g. part100 -> part001, part01, part1).
+fn rar_first_new_candidates(path: &[u8]) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    let mut out = alloc::vec::Vec::new();
+    let (file_start, ext_dot) = rar_path_split(path);
+    let stem = &path[file_start..ext_dot];
+    let Some((rel_start, rel_end)) = rar_find_rightmost_digits(stem) else {
+        return out;
+    };
+    let d_start = file_start + rel_start;
+    let d_end = file_start + rel_end;
+    let width = d_end - d_start;
+    let is_one = path[d_start..d_end - 1].iter().all(|&b| b == b'0') && path[d_end - 1] == b'1';
+    if is_one {
+        return out;
+    }
+    for w in (1..=width).rev() {
+        let mut cand = alloc::vec::Vec::with_capacity(path.len());
+        cand.extend_from_slice(&path[..d_start]);
+        for _ in 1..w {
+            cand.push(b'0');
+        }
+        cand.push(b'1');
+        cand.extend_from_slice(&path[d_end..]);
+        out.push(cand);
+    }
+    out
+}
+
+// Increment old-style RAR extensions: .rar/.exe -> .r00 -> .r01 -> ... -> .r99 -> .s00 -> .z99.
+fn rar_next_old_name(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let (_, ext_dot) = rar_path_split(path);
+    let ext = &path[ext_dot..];
+    let mut out = alloc::vec::Vec::with_capacity(ext_dot + 4);
+    out.extend_from_slice(&path[..ext_dot]);
+    if ext.eq_ignore_ascii_case(b".rar") || ext.eq_ignore_ascii_case(b".exe") {
+        let upper = ext.get(1).is_some_and(|b| b.is_ascii_uppercase());
+        out.extend_from_slice(if upper { b".R00" } else { b".r00" });
+        return Some(out);
+    }
+    if ext.len() == 4 && ext[0] == b'.' && ext[2].is_ascii_digit() && ext[3].is_ascii_digit() {
+        let mut e = [ext[0], ext[1], ext[2], ext[3]];
+        if e[1].is_ascii_alphabetic() {
+            if e[3] < b'9' {
+                e[3] += 1;
+            } else {
+                e[3] = b'0';
+                if e[2] < b'9' {
+                    e[2] += 1;
+                } else {
+                    e[2] = b'0';
+                    if e[1] == b'z' || e[1] == b'Z' {
+                        return None;
+                    }
+                    e[1] += 1;
+                }
+            }
+            out.extend_from_slice(&e);
+            return Some(out);
+        }
+        if e[1].is_ascii_digit() {
+            if e[3] < b'9' {
+                e[3] += 1;
+            } else {
+                e[3] = b'0';
+                if e[2] < b'9' {
+                    e[2] += 1;
+                } else {
+                    e[2] = b'0';
+                    if e[1] == b'9' {
+                        return None;
+                    }
+                    e[1] += 1;
+                }
+            }
+            out.extend_from_slice(&e);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn rar_is_old_continuation_ext(path: &[u8]) -> bool {
+    let (_, ext_dot) = rar_path_split(path);
+    let ext = &path[ext_dot..];
+    ext.len() == 4
+        && ext[0] == b'.'
+        && matches!(ext[1].to_ascii_lowercase(), b'r'..=b'z')
+        && ext[2].is_ascii_digit()
+        && ext[3].is_ascii_digit()
+}
+
+fn rar_first_old_candidates(path: &[u8]) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    let mut out = alloc::vec::Vec::new();
+    if !rar_is_old_continuation_ext(path) {
+        return out;
+    }
+    let (_, ext_dot) = rar_path_split(path);
+    let upper = path[ext_dot + 1].is_ascii_uppercase();
+    let mut first = alloc::vec::Vec::with_capacity(ext_dot + 4);
+    first.extend_from_slice(&path[..ext_dot]);
+    first.extend_from_slice(if upper { b".RAR" } else { b".rar" });
+    out.push(first);
+    #[cfg(target_os = "linux")]
+    {
+        let mut alt = alloc::vec::Vec::with_capacity(ext_dot + 4);
+        alt.extend_from_slice(&path[..ext_dot]);
+        alt.extend_from_slice(if upper { b".rar" } else { b".RAR" });
+        out.push(alt);
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn rar_case_alt_ext(path: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let (_, ext_dot) = rar_path_split(path);
+    let ext = &path[ext_dot..];
+    if ext.len() < 2 {
+        return None;
+    }
+    let mut alt = path.to_vec();
+    let mut changed = false;
+    for b in &mut alt[ext_dot + 1..] {
+        if b.is_ascii_lowercase() {
+            *b = b.to_ascii_uppercase();
+            changed = true;
+        } else if b.is_ascii_uppercase() {
+            *b = b.to_ascii_lowercase();
+            changed = true;
+        }
+    }
+    changed.then_some(alt)
+}
+
+unsafe fn rar_name_eq_norm(existing: *const i8, raw: *const u8, len: usize) -> bool {
+    if existing.is_null() || strlen(existing) != len {
+        return false;
+    }
+    for k in 0..len {
+        let mut b = *raw.add(k);
+        if b == b'\\' {
+            b = b'/';
+        }
+        if *existing.add(k) as u8 != b {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct RarVolProbe {
+    is_volume: bool,
+    is_non_first: bool,
+    new_numbering: bool,
+}
+
+enum VolParse {
+    Done,
+    NextVolume { new_numbering: bool },
+    Invalid,
+    Reported,
+}
+
+struct RarParseState {
+    cap: usize,
+    is_volume: bool,
+    new_numbering: bool,
+    open_split: Option<usize>,
+    quiet: bool,
+}
+
+unsafe fn rar_find_sig(input: *mut KramInput, scan_limit: usize) -> Option<(i32, usize)> {
+    let scan = (*input).len.min(scan_limit);
+    let view_len = (*input).len.min(scan_limit + 8);
+    if view_len < 7 {
+        return None;
+    }
+    let prefix = kram_input_view(input, 0, view_len);
+    if prefix.is_null() {
+        return None;
+    }
+    let mut p: usize = 0;
+    while p + 7 <= scan {
+        if p + 8 <= view_len
+            && memcmp(
+                prefix.wrapping_add(p).cast::<c_void>(),
+                RAR5_SIG.as_ptr().cast::<c_void>(),
+                8,
+            ) == 0
+        {
+            return Some((5, p));
+        }
+        if memcmp(
+            prefix.wrapping_add(p).cast::<c_void>(),
+            RAR4_SIG.as_ptr().cast::<c_void>(),
+            7,
+        ) == 0
+        {
+            return Some((4, p));
+        }
+        p += 1;
+    }
+    None
+}
+
+unsafe fn rar_peek_vol_info(
+    input: *mut KramInput,
+    ver: i32,
+    sig_pos: usize,
+    path_bytes: &[u8],
+) -> Option<RarVolProbe> {
+    if ver == 5 {
+        let pos = sig_pos + 8;
+        if pos + 6 > (*input).len {
+            return None;
+        }
+        let peek = ((*input).len - pos).min(14);
+        let p = kram_input_view(input, pos, peek);
+        if p.is_null() {
+            return None;
+        }
+        let head_crc = rd_u32le(p);
+        let mut vp = 4usize;
+        let mut head_size = 0u64;
+        if !buf_read_uvarint(p, peek, &raw mut vp, &raw mut head_size) {
+            return None;
+        }
+        let vint_len = vp - 4;
+        let body_start = pos + vp;
+        if head_size > ((*input).len - body_start) as u64 || head_size > (2 << 20) as u64 {
+            return None;
+        }
+        let total_hdr = vint_len + head_size as usize;
+        if total_hdr > KRAM_HEADER_WINDOW as usize {
+            return None;
+        }
+        let hdr = kram_input_view(input, pos + 4, total_hdr);
+        if hdr.is_null() || kram_crc32(hdr, total_hdr) != head_crc {
+            return None;
+        }
+        let mut bp = vint_len;
+        let mut htype = 0u64;
+        let mut hflags = 0u64;
+        let mut extra_sz = 0u64;
+        let mut data_sz = 0u64;
+        let ok = buf_read_uvarint(hdr, total_hdr, &raw mut bp, &raw mut htype)
+            && buf_read_uvarint(hdr, total_hdr, &raw mut bp, &raw mut hflags)
+            && (hflags & 1 == 0 || buf_read_uvarint(hdr, total_hdr, &raw mut bp, &raw mut extra_sz))
+            && (hflags & 2 == 0 || buf_read_uvarint(hdr, total_hdr, &raw mut bp, &raw mut data_sz));
+        if !ok || htype != 1 {
+            return None;
+        }
+        let mut flags = 0u64;
+        if !buf_read_uvarint(hdr, total_hdr, &raw mut bp, &raw mut flags) {
+            return None;
+        }
+        let is_volume = flags & 1 != 0;
+        let mut is_non_first = false;
+        if is_volume && flags & 2 != 0 {
+            let mut vol_num = 0u64;
+            if !buf_read_uvarint(hdr, total_hdr, &raw mut bp, &raw mut vol_num) {
+                return None;
+            }
+            is_non_first = vol_num > 0;
+        }
+        Some(RarVolProbe {
+            is_volume,
+            is_non_first,
+            new_numbering: true,
+        })
+    } else {
+        let pos = sig_pos + 7;
+        if pos + 7 > (*input).len {
+            return None;
+        }
+        let base = kram_input_view(input, pos, 7);
+        if base.is_null() {
+            return None;
+        }
+        let hcrc = rd_u16le(base);
+        let htype = *base.add(2);
+        let hflags = rd_u16le(base.add(3));
+        let hsize = rd_u16le(base.add(5));
+        if htype != 115 || hsize < 13 || hsize as usize > (*input).len - pos {
+            return None;
+        }
+        let h = kram_input_view(input, pos, hsize as usize);
+        if h.is_null() {
+            return None;
+        }
+        let calc = kram_crc32(h.add(2), hsize as usize - 2);
+        if (calc & 0xffff) as u16 != hcrc {
+            return None;
+        }
+        let is_volume = hflags & 1 != 0;
+        let new_numbering = hflags & 0x0010 != 0;
+        let mut is_non_first = false;
+        if is_volume {
+            if new_numbering {
+                is_non_first = hflags & 0x0100 == 0;
+            } else if rar_is_old_continuation_ext(path_bytes) {
+                is_non_first = true;
+            } else {
+                // Check whether the first file header starts with LHD_SPLIT_BEFORE.
+                let mut fpos = pos + hsize as usize;
+                while fpos + 7 <= (*input).len {
+                    let fb = kram_input_view(input, fpos, 7);
+                    if fb.is_null() {
+                        break;
+                    }
+                    let ft = *fb.add(2);
+                    let ff = rd_u16le(fb.add(3));
+                    let fs = rd_u16le(fb.add(5));
+                    if fs < 7 || fs as usize > (*input).len - fpos {
+                        break;
+                    }
+                    if ft == 116 {
+                        is_non_first = ff & 1 != 0;
+                        break;
+                    }
+                    if ft == 123 {
+                        break;
+                    }
+                    let mut add = 0u64;
+                    if ff & 0x8000 != 0 {
+                        if fs < 11 {
+                            break;
+                        }
+                        let fh = kram_input_view(input, fpos, fs as usize);
+                        if fh.is_null() {
+                            break;
+                        }
+                        add = rd_u32le(fh.add(7)) as u64;
+                        if ft == 122 && ff & 0x0100 != 0 && fs >= 40 {
+                            add |= (rd_u32le(fh.add(32)) as u64) << 32;
+                        }
+                    }
+                    if add > ((*input).len - fpos - fs as usize) as u64 {
+                        break;
+                    }
+                    fpos += fs as usize + add as usize;
+                }
+            }
+        }
+        Some(RarVolProbe {
+            is_volume,
+            is_non_first,
+            new_numbering,
+        })
+    }
+}
+
+unsafe fn rar_parse_v5_vol(
+    r: *mut RarReader,
+    r#in: *mut KramInput,
+    vol_idx: u32,
+    sig_pos: usize,
+    st: &mut RarParseState,
+) -> VolParse {
+    let mut pos: usize = sig_pos + RAR5_SIG.len();
+    let mut main_seen: bool = false;
+    while pos + 6usize <= (*r#in).len {
+        let peek: usize = ((*r#in).len - pos).min(14usize);
         let p: *mut u8 = kram_input_view(r#in, pos, peek);
         if p.is_null() {
-            return false;
+            return VolParse::Invalid;
         }
         let head_crc: u32 = rd_u32le(p);
         let mut vp: usize = 4;
         let mut head_size: u64 = 0;
         if !buf_read_uvarint(p, peek, &raw mut vp, &raw mut head_size) {
-            return false;
+            return VolParse::Invalid;
         }
         let vint_len: usize = vp - 4usize;
         let crc_start: usize = pos + 4usize;
@@ -2342,31 +3447,33 @@ unsafe fn rar_parse_v5(r: *mut RarReader, sig_pos: usize) -> bool {
         if head_size > ((*r#in).len - body_start) as u64
             || head_size > (2u32 * 1024u32 * 1024u32) as u64
         {
-            return false;
+            return VolParse::Invalid;
         }
         let total_hdr: usize = vint_len + head_size as usize;
         let mut heap_hdr: *mut u8 = ptr::null_mut::<u8>();
-        let mut hdr: *mut u8 = ptr::null_mut::<u8>();
-        if total_hdr <= KRAM_HEADER_WINDOW as usize {
-            hdr = kram_input_view(r#in, crc_start, total_hdr);
-            if hdr.is_null() {
-                return false;
+        let hdr: *mut u8 = if total_hdr <= KRAM_HEADER_WINDOW as usize {
+            let h = kram_input_view(r#in, crc_start, total_hdr);
+            if h.is_null() {
+                return VolParse::Invalid;
             }
+            h
         } else {
             heap_hdr = malloc(total_hdr).cast::<u8>();
             if heap_hdr.is_null()
                 || !kram_input_read(r#in, crc_start, heap_hdr.cast::<c_void>(), total_hdr)
             {
                 free(heap_hdr.cast::<c_void>());
-                return false;
+                return VolParse::Invalid;
             }
-            hdr = heap_hdr;
-        }
+            heap_hdr
+        };
         let actual_crc: u32 = kram_crc32(hdr, total_hdr);
         if actual_crc != head_crc {
-            fprintf!(error_stream(), cstr!("Error: RAR5 header CRC32 mismatch\n"));
+            if !st.quiet {
+                fprintf!(error_stream(), cstr!("Error: RAR5 header CRC32 mismatch\n"));
+            }
             free(heap_hdr.cast::<c_void>());
-            return false;
+            return VolParse::Invalid;
         }
         let mut bp: usize = vint_len;
         let bend: usize = total_hdr;
@@ -2379,48 +3486,82 @@ unsafe fn rar_parse_v5(r: *mut RarReader, sig_pos: usize) -> bool {
             && (hflags & 1u64 == 0 || buf_read_uvarint(hdr, bend, &raw mut bp, &raw mut extra_sz))
             && (hflags & 2u64 == 0 || buf_read_uvarint(hdr, bend, &raw mut bp, &raw mut data_sz));
         let data_off: usize = body_start + head_size as usize;
+        let split_before: bool = hflags & 8u64 != 0;
+        let split_after: bool = hflags & 16u64 != 0;
         if !ok
             || data_sz > ((*r#in).len - data_off) as u64
             || extra_sz > (bend - bp) as u64
-            || hflags & 24u64 != 0
         {
             free(heap_hdr.cast::<c_void>());
-            return false;
+            return VolParse::Invalid;
         }
         if !main_seen && htype != 1u64 {
             free(heap_hdr.cast::<c_void>());
-            return false;
+            return VolParse::Invalid;
         }
         if htype == 1u64 {
             let mut flags: u64 = 0;
-            if main_seen
-                || !buf_read_uvarint(hdr, bend, &raw mut bp, &raw mut flags)
-                || flags & 1u64 != 0
-            {
+            if main_seen || split_before || split_after || !buf_read_uvarint(hdr, bend, &raw mut bp, &raw mut flags) {
                 free(heap_hdr.cast::<c_void>());
-                return false;
+                return VolParse::Invalid;
+            }
+            let is_vol = flags & 1u64 != 0;
+            let has_volnum = flags & 2u64 != 0;
+            let mut vol_num: u64 = 0;
+            if has_volnum && !buf_read_uvarint(hdr, bend, &raw mut bp, &raw mut vol_num) {
+                free(heap_hdr.cast::<c_void>());
+                return VolParse::Invalid;
+            }
+            if vol_idx == 0 {
+                if has_volnum && vol_num != 0 {
+                    free(heap_hdr.cast::<c_void>());
+                    return VolParse::Invalid;
+                }
+                st.is_volume = is_vol;
+                st.new_numbering = true;
+            } else if !is_vol || !has_volnum || vol_num != u64::from(vol_idx) {
+                free(heap_hdr.cast::<c_void>());
+                return VolParse::Invalid;
             }
             main_seen = true;
         } else if htype == 4u64 {
-            fprintf!(
-                error_stream(),
-                cstr!("Error: encrypted RAR5 archive header unsupported\n")
-            );
+            if !st.quiet {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Error: encrypted RAR5 archive header unsupported\n")
+                );
+            }
             free(heap_hdr.cast::<c_void>());
-            return false;
+            return VolParse::Reported;
         } else if htype == 5u64 {
             let mut flags: u64 = 0;
             if data_sz != 0
+                || split_before
+                || split_after
                 || !buf_read_uvarint(hdr, bend, &raw mut bp, &raw mut flags)
-                || flags & 1u64 != 0
             {
                 free(heap_hdr.cast::<c_void>());
-                return false;
+                return VolParse::Invalid;
             }
+            let next_vol = flags & 1u64 != 0;
             free(heap_hdr.cast::<c_void>());
-            complete = true;
-            break 'cycle1;
+            if next_vol {
+                if !st.is_volume {
+                    return VolParse::Invalid;
+                }
+                return VolParse::NextVolume {
+                    new_numbering: true,
+                };
+            }
+            if st.open_split.is_some() {
+                return VolParse::Invalid;
+            }
+            return VolParse::Done;
         } else if htype == 2u64 {
+            if !st.is_volume && (split_before || split_after) {
+                free(heap_hdr.cast::<c_void>());
+                return VolParse::Invalid;
+            }
             let mut fflags: u64 = 0;
             let mut unp_sz: u64 = 0;
             let mut attr: u64 = 0;
@@ -2456,43 +3597,9 @@ unsafe fn rar_parse_v5(r: *mut RarReader, sig_pos: usize) -> bool {
                 && memchr(hdr.wrapping_add(bp).cast::<c_void>(), 0, nlen as usize).is_null();
             if !fok {
                 free(heap_hdr.cast::<c_void>());
-                return false;
+                return VolParse::Invalid;
             }
-            let e: *mut RarEntry = rar_add_entry(r, &raw mut cap);
-            if e.is_null() {
-                free(heap_hdr.cast::<c_void>());
-                return false;
-            }
-            (*e).name = malloc(nlen as usize + 1usize).cast::<i8>();
-            if (*e).name.is_null() {
-                free(heap_hdr.cast::<c_void>());
-                return false;
-            }
-            memcpy(
-                (*e).name as *mut c_void,
-                hdr.wrapping_add(bp).cast::<c_void>(),
-                nlen as usize,
-            );
-            *(*e).name.wrapping_add(nlen as usize) = 0i8;
-            {
-                let mut k: usize = 0;
-                while k < nlen as usize {
-                    if *(*e).name.wrapping_add(k) as i32 == b'\\' as i32 {
-                        *(*e).name.wrapping_add(k) = b'/' as i32 as i8;
-                    }
-                    k += 1usize;
-                }
-            }
-            (*e).comp_size = data_sz;
-            (*e).unp_size = unp_sz;
-            (*e).crc32 = fcrc;
-            (*e).has_crc = fflags & 4u64 != 0u64;
-            (*e).is_dir = fflags & 1u64 != 0u64;
-            (*e).is_solid = cinfo & 64u64 != 0u64;
-            (*e).method = (cinfo >> 7 & 7u64) as u8;
-            let dbits: u32 = (cinfo >> 10 & 15u64) as u32;
-            (*e).dict_size = 131072usize << (if dbits > 14u32 { 14u32 } else { dbits });
-            (*e).data_offset = data_off;
+            let mut is_encrypted = false;
             // Inspect extra area for encryption record (type 0x01)
             if extra_sz > 0u64 && extra_sz <= (bend - (bp + nlen as usize)) as u64 {
                 let mut ep: usize = bend - extra_sz as usize;
@@ -2504,74 +3611,201 @@ unsafe fn rar_parse_v5(r: *mut RarReader, sig_pos: usize) -> bool {
                         || rsz > (bend - ep) as u64
                     {
                         free(heap_hdr.cast::<c_void>());
-                        return false;
+                        return VolParse::Invalid;
                     }
                     let rnext: usize = ep + rsz as usize;
                     if buf_read_uvarint(hdr, rnext, &raw mut ep, &raw mut rtype) && rtype == 1u64 {
-                        (*e).is_encrypted = true;
+                        is_encrypted = true;
                     }
                     ep = rnext;
                 }
             }
+            let is_dir = fflags & 1u64 != 0u64;
+            if split_before {
+                let Some(idx) = st.open_split else {
+                    free(heap_hdr.cast::<c_void>());
+                    return VolParse::Invalid;
+                };
+                let e = (*r).entries.wrapping_add(idx);
+                if is_dir
+                    || (*e).is_dir
+                    || !rar_name_eq_norm((*e).name, hdr.wrapping_add(bp), nlen as usize)
+                    || (*e).span_count == u32::MAX
+                {
+                    free(heap_hdr.cast::<c_void>());
+                    return VolParse::Invalid;
+                }
+                let Some(new_comp) = (*e).comp_size.checked_add(data_sz) else {
+                    free(heap_hdr.cast::<c_void>());
+                    return VolParse::Invalid;
+                };
+                (*e).comp_size = new_comp;
+                (*e).span_count += 1;
+                (*e).is_encrypted |= is_encrypted;
+                (*r).spans.push(RarSpan {
+                    vol: vol_idx,
+                    offset: data_off as u64,
+                    len: data_sz,
+                });
+                if fflags & 8u64 == 0 {
+                    (*e).unp_size = unp_sz;
+                }
+                if !split_after {
+                    (*e).has_crc = fflags & 4u64 != 0u64;
+                    (*e).crc32 = fcrc;
+                    st.open_split = None;
+                }
+            } else {
+                if st.open_split.is_some() || (split_after && is_dir) {
+                    free(heap_hdr.cast::<c_void>());
+                    return VolParse::Invalid;
+                }
+                let idx = (*r).count;
+                let e: *mut RarEntry = rar_add_entry(r, &raw mut st.cap);
+                if e.is_null() {
+                    free(heap_hdr.cast::<c_void>());
+                    return VolParse::Invalid;
+                }
+                (*e).name = malloc(nlen as usize + 1usize).cast::<i8>();
+                if (*e).name.is_null() {
+                    free(heap_hdr.cast::<c_void>());
+                    return VolParse::Invalid;
+                }
+                memcpy(
+                    (*e).name as *mut c_void,
+                    hdr.wrapping_add(bp).cast::<c_void>(),
+                    nlen as usize,
+                );
+                *(*e).name.wrapping_add(nlen as usize) = 0i8;
+                {
+                    let mut k: usize = 0;
+                    while k < nlen as usize {
+                        if *(*e).name.wrapping_add(k) as i32 == b'\\' as i32 {
+                            *(*e).name.wrapping_add(k) = b'/' as i32 as i8;
+                        }
+                        k += 1usize;
+                    }
+                }
+                (*e).comp_size = data_sz;
+                (*e).unp_size = unp_sz;
+                (*e).crc32 = if split_after { 0 } else { fcrc };
+                (*e).has_crc = !split_after && fflags & 4u64 != 0u64;
+                (*e).is_dir = is_dir;
+                (*e).is_solid = cinfo & 64u64 != 0u64;
+                (*e).is_encrypted = is_encrypted;
+                (*e).method = (cinfo >> 7 & 7u64) as u8;
+                let dbits: u32 = (cinfo >> 10 & 15u64) as u32;
+                (*e).dict_size = 131072usize << (if dbits > 14u32 { 14u32 } else { dbits });
+                (*e).data_offset = data_off;
+                (*e).first_span = (*r).spans.len();
+                (*e).span_count = 1;
+                (*r).spans.push(RarSpan {
+                    vol: vol_idx,
+                    offset: data_off as u64,
+                    len: data_sz,
+                });
+                if split_after {
+                    st.open_split = Some(idx);
+                }
+            }
+        } else if !st.is_volume && (split_before || split_after) {
+            free(heap_hdr.cast::<c_void>());
+            return VolParse::Invalid;
         }
         free(heap_hdr.cast::<c_void>());
         pos = data_off + data_sz as usize;
     }
-    main_seen && complete
+    let _ = main_seen;
+    VolParse::Invalid
 }
 
-unsafe fn rar_parse_v4(r: *mut RarReader, sig_pos: usize) -> bool {
-    let r#in: *mut KramInput = &raw mut (*r).input;
-    let mut pos: usize = (sig_pos as u64 + size_of::<[u8; 7]>() as u64) as usize;
-    let mut cap: usize = 0;
+unsafe fn rar_parse_v4_vol(
+    r: *mut RarReader,
+    r#in: *mut KramInput,
+    vol_idx: u32,
+    sig_pos: usize,
+    st: &mut RarParseState,
+) -> VolParse {
+    let mut pos: usize = sig_pos + RAR4_SIG.len();
     let mut main_seen: bool = false;
-    let mut complete: bool = false;
-    'cycle1: while pos + 7usize <= (*r#in).len {
+    while pos + 7usize <= (*r#in).len {
         let base: *mut u8 = kram_input_view(r#in, pos, 7usize);
         if base.is_null() {
-            return false;
+            return VolParse::Invalid;
         }
         let hcrc: u16 = rd_u16le(base);
         let htype: u8 = *base.wrapping_add(2);
         let hflags: u16 = rd_u16le(base.wrapping_add(3));
         let hsize: u16 = rd_u16le(base.wrapping_add(5));
         if (hsize as i32) < 7 || hsize as usize > (*r#in).len - pos {
-            return false;
+            return VolParse::Invalid;
         }
         let h: *mut u8 = kram_input_view(r#in, pos, hsize as usize);
         if h.is_null() {
-            return false;
+            return VolParse::Invalid;
         }
         let calc: u32 = kram_crc32(h.wrapping_add(2), hsize as usize - 2usize);
         if (calc & 65535u32) as u16 as i32 != hcrc as i32 {
-            return false;
+            return VolParse::Invalid;
         }
         let mut add_sz: u64 = 0;
         if hflags as u32 & 32768u32 != 0 || htype as i32 == 116 {
             if (hsize as i32) < 11 {
-                return false;
+                return VolParse::Invalid;
             }
             add_sz = rd_u32le(h.wrapping_add(7)) as u64;
+            if htype == 122 && hflags & 0x0100 != 0 && hsize >= 40 {
+                add_sz |= (rd_u32le(h.wrapping_add(32)) as u64) << 32;
+            }
         }
         if !main_seen && htype as i32 != 115 {
-            return false;
+            return VolParse::Invalid;
         }
         if htype as i32 == 115 {
-            if main_seen || (hsize as i32) < 13 || hflags as i32 & 1 != 0 {
-                return false;
+            if main_seen || (hsize as i32) < 13 {
+                return VolParse::Invalid;
+            }
+            if hflags & 0x0080 != 0 {
+                if !st.quiet {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: encrypted RAR4 archive header unsupported\n")
+                    );
+                }
+                return VolParse::Reported;
+            }
+            let is_vol = hflags & 1 != 0;
+            if vol_idx == 0 {
+                st.is_volume = is_vol;
+                st.new_numbering = hflags & 0x0010 != 0;
+            } else if !is_vol || hflags & 0x0100 != 0 {
+                return VolParse::Invalid;
             }
             main_seen = true;
         }
         if htype as i32 == 123 {
-            if add_sz != 0 || hflags as i32 & 1 != 0 {
-                return false;
+            if add_sz != 0 {
+                return VolParse::Invalid;
             }
-            complete = true;
-            break 'cycle1;
+            let next_vol = hflags & 1 != 0;
+            if next_vol {
+                if !st.is_volume {
+                    return VolParse::Invalid;
+                }
+                return VolParse::NextVolume {
+                    new_numbering: st.new_numbering,
+                };
+            }
+            if st.open_split.is_some() {
+                return VolParse::Invalid;
+            }
+            return VolParse::Done;
         }
         if htype as i32 == 116 {
-            if (hsize as i32) < 32 || hflags as i32 & 3 != 0 {
-                return false;
+            let split_before = hflags & 1 != 0;
+            let split_after = hflags & 2 != 0;
+            if (hsize as i32) < 32 || (!st.is_volume && (split_before || split_after)) {
+                return VolParse::Invalid;
             }
             let mut pack_sz: u64 = rd_u32le(h.wrapping_add(7)) as u64;
             let mut unp_sz: u64 = rd_u32le(h.wrapping_add(11)) as u64;
@@ -2582,142 +3816,430 @@ unsafe fn rar_parse_v4(r: *mut RarReader, sig_pos: usize) -> bool {
             let mut np: usize = 32;
             if hflags as u32 & 256u32 != 0 {
                 if np + 8usize > hsize as usize {
-                    return false;
+                    return VolParse::Invalid;
                 }
                 pack_sz |= (rd_u32le(h.wrapping_add(np)) as u64) << 32;
                 unp_sz |= (rd_u32le(h.wrapping_add(np).wrapping_add(4)) as u64) << 32;
                 np += 8usize;
             }
             if nlen == 0 || np + nlen as usize > hsize as usize {
-                return false;
+                return VolParse::Invalid;
             }
             add_sz = pack_sz;
+            if add_sz > ((*r#in).len - pos - hsize as usize) as u64 {
+                return VolParse::Invalid;
+            }
             // Find actual ASCII/UTF-8 name length (before NUL if LHD_UNICODE 0x0200)
             let mut real_nlen: usize = 0;
             while real_nlen < nlen as usize && *h.wrapping_add(np + real_nlen) != 0 {
                 real_nlen += 1usize;
             }
-            let e: *mut RarEntry = rar_add_entry(r, &raw mut cap);
-            if e.is_null() {
-                return false;
-            }
-            (*e).name = malloc(real_nlen + 1usize).cast::<i8>();
-            if (*e).name.is_null() {
-                return false;
-            }
-            memcpy(
-                (*e).name as *mut c_void,
-                h.wrapping_add(np).cast::<c_void>(),
-                real_nlen,
-            );
-            *(*e).name.wrapping_add(real_nlen) = 0i8;
-            {
-                let mut k: usize = 0;
-                while k < real_nlen {
-                    if *(*e).name.wrapping_add(k) as i32 == b'\\' as i32 {
-                        *(*e).name.wrapping_add(k) = b'/' as i32 as i8;
+            let is_dir = hflags as u32 & 224u32 == 224u32;
+            let is_encrypted = hflags as u32 & 4u32 != 0u32;
+            if split_before {
+                let Some(idx) = st.open_split else {
+                    return VolParse::Invalid;
+                };
+                let e = (*r).entries.wrapping_add(idx);
+                if is_dir
+                    || (*e).is_dir
+                    || (*e).unp_size != unp_sz
+                    || !rar_name_eq_norm((*e).name, h.wrapping_add(np), real_nlen)
+                    || (*e).span_count == u32::MAX
+                {
+                    return VolParse::Invalid;
+                }
+                let Some(new_comp) = (*e).comp_size.checked_add(pack_sz) else {
+                    return VolParse::Invalid;
+                };
+                (*e).comp_size = new_comp;
+                (*e).span_count += 1;
+                (*e).is_encrypted |= is_encrypted;
+                (*r).spans.push(RarSpan {
+                    vol: vol_idx,
+                    offset: (pos + hsize as usize) as u64,
+                    len: pack_sz,
+                });
+                if !split_after {
+                    (*e).crc32 = fcrc;
+                    (*e).has_crc = true;
+                    st.open_split = None;
+                }
+            } else {
+                if st.open_split.is_some() || (split_after && is_dir) {
+                    return VolParse::Invalid;
+                }
+                let idx = (*r).count;
+                let e: *mut RarEntry = rar_add_entry(r, &raw mut st.cap);
+                if e.is_null() {
+                    return VolParse::Invalid;
+                }
+                (*e).name = malloc(real_nlen + 1usize).cast::<i8>();
+                if (*e).name.is_null() {
+                    return VolParse::Invalid;
+                }
+                memcpy(
+                    (*e).name as *mut c_void,
+                    h.wrapping_add(np).cast::<c_void>(),
+                    real_nlen,
+                );
+                *(*e).name.wrapping_add(real_nlen) = 0i8;
+                {
+                    let mut k: usize = 0;
+                    while k < real_nlen {
+                        if *(*e).name.wrapping_add(k) as i32 == b'\\' as i32 {
+                            *(*e).name.wrapping_add(k) = b'/' as i32 as i8;
+                        }
+                        k += 1usize;
                     }
-                    k += 1usize;
+                }
+                (*e).comp_size = pack_sz;
+                (*e).unp_size = unp_sz;
+                (*e).crc32 = fcrc;
+                (*e).has_crc = true;
+                (*e).method = (if method as i32 >= 48 {
+                    method as i32 - 48
+                } else {
+                    method as i32
+                }) as u8;
+                (*e).unp_ver = unp_ver;
+                (*e).is_dir = is_dir;
+                (*e).is_solid = hflags as u32 & 16u32 != 0u32;
+                (*e).is_encrypted = is_encrypted;
+                (*e).dict_size = 4194304usize;
+                (*e).data_offset = pos + hsize as usize;
+                (*e).first_span = (*r).spans.len();
+                (*e).span_count = 1;
+                (*r).spans.push(RarSpan {
+                    vol: vol_idx,
+                    offset: (pos + hsize as usize) as u64,
+                    len: pack_sz,
+                });
+                if split_after {
+                    st.open_split = Some(idx);
                 }
             }
-            (*e).comp_size = pack_sz;
-            (*e).unp_size = unp_sz;
-            (*e).crc32 = fcrc;
-            (*e).has_crc = true;
-            (*e).method = (if method as i32 >= 48 {
-                method as i32 - 48
-            } else {
-                method as i32
-            }) as u8;
-            (*e).unp_ver = unp_ver;
-            (*e).is_dir = hflags as u32 & 224u32 == 224u32;
-            (*e).is_solid = hflags as u32 & 16u32 != 0u32;
-            (*e).is_encrypted = hflags as u32 & 4u32 != 0u32;
-            (*e).dict_size = 4194304usize;
-            (*e).data_offset = pos + hsize as usize;
         }
         if add_sz > ((*r#in).len - pos - hsize as usize) as u64 {
-            return false;
+            return VolParse::Invalid;
         }
         pos += hsize as usize + add_sz as usize;
     }
-    main_seen && complete
+    // Older RAR 2.x multi-volume archives omit the 0x7B end header.
+    if main_seen && st.is_volume && pos == (*r#in).len && st.open_split.is_some() {
+        return VolParse::NextVolume {
+            new_numbering: st.new_numbering,
+        };
+    }
+    VolParse::Invalid
 }
 
-unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
-    memset(r.cast::<c_void>(), 0, size_of::<RarReader>());
-    if !kram_input_open(&raw mut (*r).input, path) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error: cannot read RAR archive: %s\n"),
-            path
-        );
-        return false;
+unsafe fn rar_open_candidate(
+    bytes: &[u8],
+    out_input: *mut KramInput,
+) -> Option<alloc::ffi::CString> {
+    let cs = alloc::ffi::CString::new(bytes).ok()?;
+    if kram_input_open(out_input, cs.as_ptr().cast_mut()) {
+        return Some(cs);
     }
-    if rar_read_headers(r) {
-        return true;
-    }
-    if !kram_input_report(&raw const (*r).input, cstr!("RAR"), path) {
-        fprintf!(
-            error_stream(),
-            cstr!("Error: invalid RAR archive: %s\n"),
-            path
-        );
-    }
-    rar_close(r);
-    false
-}
-
-unsafe fn rar_read_headers(r: *mut RarReader) -> bool {
-    let scan: usize = if (*r).input.len > 65536usize {
-        65536usize
-    } else {
-        (*r).input.len
-    };
-    let view_len: usize = if (*r).input.len > (65536 + 8) as usize {
-        (65536 + 8) as usize
-    } else {
-        (*r).input.len
-    };
-    let prefix: *mut u8 = if view_len >= 7usize {
-        kram_input_view(&raw mut (*r).input, 0usize, view_len)
-    } else {
-        ptr::null_mut::<u8>()
-    };
-    if !prefix.is_null() {
-        {
-            let mut p: usize = 0;
-            'cycle1: while p + 7usize <= scan {
-                if p + 8usize <= view_len
-                    && memcmp(
-                        prefix.wrapping_add(p).cast::<c_void>(),
-                        RAR5_SIG.as_ptr().cast::<c_void>(),
-                        8usize,
-                    ) == 0
-                {
-                    if rar_parse_v5(r, p) {
-                        (*r).ver = 5;
-                        return true;
-                    }
-                    break 'cycle1;
-                }
-                if memcmp(
-                    prefix.wrapping_add(p).cast::<c_void>(),
-                    RAR4_SIG.as_ptr().cast::<c_void>(),
-                    7usize,
-                ) == 0
-                {
-                    if rar_parse_v4(r, p) {
-                        (*r).ver = 4;
-                        return true;
-                    }
-                    break 'cycle1;
-                }
-                p += 1usize;
+    #[cfg(target_os = "linux")]
+    if let Some(alt) = rar_case_alt_ext(bytes) {
+        if let Ok(alt_cs) = alloc::ffi::CString::new(alt) {
+            if kram_input_open(out_input, alt_cs.as_ptr().cast_mut()) {
+                return Some(alt_cs);
             }
         }
     }
-    false
+    None
+}
+
+unsafe fn rar_open_internal(r: *mut RarReader, path: *mut i8, quiet: bool) -> bool {
+    *r = RarReader::new();
+    let path_bytes = core::ffi::CStr::from_ptr(path).to_bytes();
+    let Ok(mut cur_path) = alloc::ffi::CString::new(path_bytes) else {
+        return false;
+    };
+    let mut cur_input: KramInput = core::mem::zeroed();
+    match kram_split_discover(path_bytes) {
+        SplitDiscovery::NotSplit => {
+            if !kram_input_open(&raw mut cur_input, cur_path.as_ptr().cast_mut()) {
+                if !quiet {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: cannot read RAR archive: %s\n"),
+                        path
+                    );
+                }
+                return false;
+            }
+        }
+        SplitDiscovery::MissingFirst(m) => {
+            if !quiet {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Error: missing RAR volume: %s\n"),
+                    m.as_ptr().cast_mut()
+                );
+            }
+            return false;
+        }
+        SplitDiscovery::Found { paths, lens } => {
+            if !kram_input_open_multi(&raw mut cur_input, paths, lens) {
+                if !quiet {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: cannot read RAR archive: %s\n"),
+                        path
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    let Some((ver, mut sig_pos)) = rar_find_sig(&raw mut cur_input, 65536) else {
+        if !quiet && !kram_input_report(&raw const cur_input, cstr!("RAR"), path) {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: invalid RAR archive: %s\n"),
+                path
+            );
+        }
+        kram_input_close(&raw mut cur_input);
+        return false;
+    };
+    // If the caller opened a later part (e.g. .part02.rar or .r00), locate volume 1.
+    if let Some(probe) = rar_peek_vol_info(&raw mut cur_input, ver, sig_pos, cur_path.as_bytes()) {
+        if probe.is_non_first {
+            let mut candidates = if probe.new_numbering {
+                rar_first_new_candidates(cur_path.as_bytes())
+            } else {
+                let mut c = rar_first_old_candidates(cur_path.as_bytes());
+                if c.is_empty() {
+                    c = rar_first_new_candidates(cur_path.as_bytes());
+                }
+                c
+            };
+            let mut found = false;
+            for cand in candidates.drain(..) {
+                if cand.as_slice() == cur_path.as_bytes() {
+                    continue;
+                }
+                let mut try_input: KramInput = core::mem::zeroed();
+                if let Some(try_path) = rar_open_candidate(&cand, &raw mut try_input) {
+                    if let Some((v1, s1)) = rar_find_sig(&raw mut try_input, 65536) {
+                        if v1 == ver {
+                            if let Some(p1) =
+                                rar_peek_vol_info(&raw mut try_input, v1, s1, try_path.as_bytes())
+                            {
+                                if p1.is_volume && !p1.is_non_first {
+                                    kram_input_close(&raw mut cur_input);
+                                    cur_input = try_input;
+                                    cur_path = try_path;
+                                    sig_pos = s1;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    kram_input_close(&raw mut try_input);
+                }
+            }
+            if !found {
+                if !quiet {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: missing first RAR volume for: %s\n"),
+                        path
+                    );
+                }
+                kram_input_close(&raw mut cur_input);
+                return false;
+            }
+        }
+    }
+
+    let mut st = RarParseState {
+        cap: 0,
+        is_volume: false,
+        new_numbering: ver == 5,
+        open_split: None,
+        quiet,
+    };
+    let mut vol_idx: u32 = 0;
+    loop {
+        if (*r).volumes.len() >= RAR_MAX_VOLUMES {
+            if !quiet {
+                fprintf!(
+                    error_stream(),
+                    cstr!("Error: invalid RAR archive: %s\n"),
+                    cur_path.as_ptr().cast_mut()
+                );
+            }
+            kram_input_close(&raw mut cur_input);
+            rar_close(r);
+            return false;
+        }
+        (*r).total_bytes = (*r).total_bytes.saturating_add(cur_input.len as u64);
+        let res = if ver == 5 {
+            rar_parse_v5_vol(r, &raw mut cur_input, vol_idx, sig_pos, &mut st)
+        } else {
+            rar_parse_v4_vol(r, &raw mut cur_input, vol_idx, sig_pos, &mut st)
+        };
+        match res {
+            VolParse::Done => {
+                (*r).volumes.push(cur_path);
+                (*r).ver = ver;
+                if vol_idx == 0 {
+                    // Single-volume fast path keeps the already-open stream.
+                    (*r).input = cur_input;
+                } else {
+                    kram_input_close(&raw mut cur_input);
+                }
+                return true;
+            }
+            VolParse::NextVolume { new_numbering } => {
+                kram_input_close(&raw mut cur_input);
+                let primary = if new_numbering {
+                    rar_next_new_name(cur_path.as_bytes())
+                } else {
+                    rar_next_old_name(cur_path.as_bytes())
+                };
+                let fallback = if !new_numbering {
+                    rar_next_new_name(cur_path.as_bytes())
+                } else {
+                    None
+                };
+                let prev_bytes = cur_path.as_bytes().to_vec();
+                (*r).volumes.push(cur_path);
+                let mut next_opened: Option<alloc::ffi::CString> = None;
+                let mut missing_name: Option<alloc::ffi::CString> = None;
+                if let Some(ref p) = primary {
+                    if p.as_slice() != prev_bytes.as_slice() {
+                        next_opened = rar_open_candidate(p, &raw mut cur_input);
+                        if next_opened.is_none() {
+                            missing_name = alloc::ffi::CString::new(p.as_slice()).ok();
+                        }
+                    }
+                }
+                if next_opened.is_none() {
+                    if let Some(ref f) = fallback {
+                        if f.as_slice() != prev_bytes.as_slice() {
+                            next_opened = rar_open_candidate(f, &raw mut cur_input);
+                            if next_opened.is_none() && missing_name.is_none() {
+                                missing_name = alloc::ffi::CString::new(f.as_slice()).ok();
+                            }
+                        }
+                    }
+                }
+                let Some(next_path) = next_opened else {
+                    if !quiet {
+                        if let Some(m) = missing_name {
+                            fprintf!(
+                                error_stream(),
+                                cstr!("Error: missing RAR volume: %s\n"),
+                                m.as_ptr().cast_mut()
+                            );
+                        } else {
+                            fprintf!(
+                                error_stream(),
+                                cstr!("Error: missing next RAR volume after: %s\n"),
+                                (*r).volumes.last().unwrap().as_ptr().cast_mut()
+                            );
+                        }
+                    }
+                    rar_close(r);
+                    return false;
+                };
+                cur_path = next_path;
+                let Some((v_next, s_next)) = rar_find_sig(&raw mut cur_input, 8) else {
+                    if !quiet
+                        && !kram_input_report(
+                            &raw const cur_input,
+                            cstr!("RAR"),
+                            cur_path.as_ptr().cast_mut(),
+                        )
+                    {
+                        fprintf!(
+                            error_stream(),
+                            cstr!("Error: invalid RAR archive: %s\n"),
+                            cur_path.as_ptr().cast_mut()
+                        );
+                    }
+                    kram_input_close(&raw mut cur_input);
+                    rar_close(r);
+                    return false;
+                };
+                if v_next != ver {
+                    if !quiet {
+                        fprintf!(
+                            error_stream(),
+                            cstr!("Error: invalid RAR archive: %s\n"),
+                            cur_path.as_ptr().cast_mut()
+                        );
+                    }
+                    kram_input_close(&raw mut cur_input);
+                    rar_close(r);
+                    return false;
+                }
+                sig_pos = s_next;
+                vol_idx += 1;
+            }
+            VolParse::Invalid => {
+                if !quiet
+                    && !kram_input_report(
+                        &raw const cur_input,
+                        cstr!("RAR"),
+                        cur_path.as_ptr().cast_mut(),
+                    )
+                {
+                    fprintf!(
+                        error_stream(),
+                        cstr!("Error: invalid RAR archive: %s\n"),
+                        cur_path.as_ptr().cast_mut()
+                    );
+                }
+                kram_input_close(&raw mut cur_input);
+                rar_close(r);
+                return false;
+            }
+            VolParse::Reported => {
+                kram_input_close(&raw mut cur_input);
+                rar_close(r);
+                return false;
+            }
+        }
+    }
+}
+
+unsafe fn rar_open(r: *mut RarReader, path: *mut i8) -> bool {
+    rar_open_internal(r, path, false)
+}
+
+unsafe fn rar_read_headers(r: *mut RarReader) -> bool {
+    let Some((ver, sig_pos)) = rar_find_sig(&raw mut (*r).input, 65536) else {
+        return false;
+    };
+    let mut st = RarParseState {
+        cap: 0,
+        is_volume: false,
+        new_numbering: ver == 5,
+        open_split: None,
+        quiet: false,
+    };
+    let input = &raw mut (*r).input;
+    let res = if ver == 5 {
+        rar_parse_v5_vol(r, input, 0, sig_pos, &mut st)
+    } else {
+        rar_parse_v4_vol(r, input, 0, sig_pos, &mut st)
+    };
+    if matches!(res, VolParse::Done) {
+        (*r).ver = ver;
+        (*r).total_bytes = (*r).input.len as u64;
+        true
+    } else {
+        false
+    }
 }
 
 unsafe fn rar_crc_matches(ver: i32, e: *mut RarEntry, crc: u32) -> bool {
@@ -2743,7 +4265,7 @@ fn rar5_is_big(e: &RarEntry) -> bool {
 // Write a stored entry, or a big compressed one, while reading it. The file
 // gets its name only after the checksum matched.
 unsafe fn rar_copy_entry(
-    r#in: *mut KramInput,
+    reader: &mut RarSpanReader,
     ver: i32,
     e: *mut RarEntry,
     big: Option<&mut Rar5DecState>,
@@ -2774,14 +4296,8 @@ unsafe fn rar_copy_entry(
             file.fp
         };
         let crc = match big {
-            Some(st) => rar5_decompress_big(st, r#in, &*e, fp),
-            None => read_stored(
-                r#in,
-                (*e).data_offset,
-                (*e).unp_size as usize,
-                fp,
-                (*e).has_crc,
-            ),
+            Some(st) => rar5_decompress_big(st, reader, &*e, fp),
+            None => rar_read_stored(reader, (*e).unp_size, fp, (*e).has_crc),
         };
         let Some(crc) = crc else {
             break 'fail;
@@ -2804,8 +4320,8 @@ enum RarDecoder<'a> {
     V5(&'a mut Rar5DecState),
 }
 
-unsafe fn rar_read_entry(
-    r#in: *mut KramInput,
+unsafe fn rar_read_entry_spans(
+    reader: &mut RarSpanReader,
     e: *mut RarEntry,
     decoder: RarDecoder,
     keep_history: bool,
@@ -2841,7 +4357,7 @@ unsafe fn rar_read_entry(
     let big = ver == 5 && !keep_history && rar5_is_big(&*e);
     if preview.is_null() && (big || (*e).method == 0 && !buffered) {
         return rar_copy_entry(
-            r#in,
+            reader,
             ver,
             e,
             match decoder {
@@ -2877,14 +4393,8 @@ unsafe fn rar_read_entry(
     } else {
         ptr::null_mut::<u8>()
     };
-    let mut ok: bool = packed.len == 0
-        || !packed.data.is_null()
-            && kram_input_read(
-                r#in,
-                (*e).data_offset,
-                packed.data.cast::<c_void>(),
-                packed.len,
-            );
+    let mut ok: bool =
+        packed.len == 0 || !packed.data.is_null() && reader.read(packed.data, packed.len);
     if ok && (*e).method == 0 {
         if (*e).comp_size == (*e).unp_size {
             out = packed;
@@ -2947,16 +4457,50 @@ unsafe fn rar_read_entry(
     ok
 }
 
+unsafe fn rar_read_entry_from(
+    r: *mut RarReader,
+    e: *mut RarEntry,
+    slot: &mut RarVolSlot,
+    stop: *const i32,
+    decoder: RarDecoder,
+    keep_history: bool,
+    dir: *mut i8,
+    preview: *mut KramBuf,
+) -> bool {
+    let single_span = [RarSpan {
+        vol: 0,
+        offset: (*e).data_offset as u64,
+        len: (*e).comp_size,
+    }];
+    let spans = if (*e).span_count > 0 {
+        let start = (*e).first_span;
+        let end = start + (*e).span_count as usize;
+        &(&(*r).spans)[start..end]
+    } else {
+        &single_span[..]
+    };
+    let mut reader = if (*r).is_multi() {
+        RarSpanReader::from_multi(&(*r).volumes, spans, slot, stop)
+    } else {
+        RarSpanReader::from_single(&raw mut (*r).input, spans, slot)
+    };
+    rar_read_entry_spans(&mut reader, e, decoder, keep_history, dir, preview)
+}
+
 unsafe extern "C" fn par_rar_unpack(i: usize, arg: *mut c_void) {
     let ctx: *mut RarUnpackCtx = arg.cast::<RarUnpackCtx>();
+    let r = (*ctx).reader;
     // Only initialize lightweight control fields; Huffman tables remain
     // uninitialized until built on the first compressed block.
-    let entry = (*ctx).entries.add(i);
-    let rc = if (*ctx).ver == 5 {
+    let entry = (*r).entries.add((*ctx).first + i);
+    let mut slot = RarVolSlot::new();
+    let rc = if (*r).ver == 5 {
         let mut state = Rar5DecState::new();
-        rar_read_entry(
-            (*ctx).input,
+        rar_read_entry_from(
+            r,
             entry,
+            &mut slot,
+            ptr::null(),
             RarDecoder::V5(&mut state),
             false,
             (*ctx).out_dir,
@@ -2964,9 +4508,11 @@ unsafe extern "C" fn par_rar_unpack(i: usize, arg: *mut c_void) {
         )
     } else {
         let mut state = Rar4DecState::new();
-        rar_read_entry(
-            (*ctx).input,
+        rar_read_entry_from(
+            r,
             entry,
+            &mut slot,
+            ptr::null(),
             RarDecoder::V4(&mut state),
             false,
             (*ctx).out_dir,
@@ -3003,7 +4549,7 @@ pub(crate) unsafe fn rar_arc_unpack(
     quiet: bool,
 ) -> bool {
     let t0: f64 = kram_now_sec();
-    let mut r: RarReader = unsafe { core::mem::zeroed() };
+    let mut r: RarReader = RarReader::new();
     if !rar_open(&raw mut r, archive_path) {
         return false;
     }
@@ -3017,7 +4563,9 @@ pub(crate) unsafe fn rar_arc_unpack(
         rar_close(&raw mut r);
         return false;
     }
-    kram_input_prefetch(&raw mut r.input, r.count);
+    if !r.is_multi() {
+        kram_input_prefetch(&raw mut r.input, r.count);
+    }
     let mut has_solid: bool = false;
     {
         let mut i: usize = 0;
@@ -3036,13 +4584,16 @@ pub(crate) unsafe fn rar_arc_unpack(
     if has_solid {
         let mut st5 = Rar5DecState::new();
         let mut st4 = Rar4DecState::new();
+        let mut slot = RarVolSlot::new();
         {
             let mut i: usize = 0;
             while i < r.count {
                 let e: *mut RarEntry = r.entries.wrapping_add(i);
-                let ok: bool = rar_read_entry(
-                    &raw mut r.input,
+                let ok: bool = rar_read_entry_from(
+                    &raw mut r,
                     e,
+                    &mut slot,
+                    ptr::null(),
                     if r.ver == 5 {
                         RarDecoder::V5(&mut st5)
                     } else {
@@ -3087,9 +4638,8 @@ pub(crate) unsafe fn rar_arc_unpack(
                 let rest = core::slice::from_raw_parts(r.entries.add(first), r.count - first);
                 let end: usize = first + rar_next_batch(rest, r.ver, workers, budget);
                 let mut ctx: RarUnpackCtx = RarUnpackCtx {
-                    input: &raw mut r.input,
-                    ver: r.ver,
-                    entries: r.entries.wrapping_add(first),
+                    reader: &raw mut r,
+                    first,
                     out_dir: output_dir_or_null,
                     ok: ok.wrapping_add(first),
                 };
@@ -3122,7 +4672,7 @@ pub(crate) unsafe fn rar_arc_unpack(
         free(ok.cast::<c_void>());
     }
     let ver: i32 = r.ver;
-    if !all_ok {
+    if !all_ok && !r.is_multi() {
         kram_input_report(&raw const r.input, cstr!("RAR"), archive_path);
     }
     rar_close(&raw mut r);
@@ -3158,7 +4708,7 @@ pub(crate) unsafe fn rar_arc_unpack(
 }
 
 pub(crate) unsafe fn rar_arc_info(archive_path: *mut i8) -> bool {
-    let mut r: RarReader = unsafe { core::mem::zeroed() };
+    let mut r: RarReader = RarReader::new();
     if !rar_open(&raw mut r, archive_path) {
         return false;
     }
@@ -3174,19 +4724,38 @@ pub(crate) unsafe fn rar_arc_info(archive_path: *mut i8) -> bool {
             i += 1usize;
         }
     }
-    printf!(
-        cstr!("RAR%d Archive: %s (%zu files, %.2f MB raw -> %.2f MB archive, %.2f%%)\n"),
-        r.ver,
-        archive_path,
-        files,
-        total_raw as f64 / 1048576.0f64,
-        r.input.len as f64 / 1048576.0f64,
-        if total_raw != 0 {
-            100.0f64 * r.input.len as f64 / total_raw as f64
-        } else {
-            0.0f64
-        }
-    );
+    let arc_bytes = r.archive_bytes();
+    let vols = r.vol_count();
+    if vols > 1 {
+        printf!(
+            cstr!("RAR%d Archive: %s (%zu files, %zu volumes, %.2f MB raw -> %.2f MB archive, %.2f%%)\n"),
+            r.ver,
+            archive_path,
+            files,
+            vols,
+            total_raw as f64 / 1048576.0f64,
+            arc_bytes as f64 / 1048576.0f64,
+            if total_raw != 0 {
+                100.0f64 * arc_bytes as f64 / total_raw as f64
+            } else {
+                0.0f64
+            }
+        );
+    } else {
+        printf!(
+            cstr!("RAR%d Archive: %s (%zu files, %.2f MB raw -> %.2f MB archive, %.2f%%)\n"),
+            r.ver,
+            archive_path,
+            files,
+            total_raw as f64 / 1048576.0f64,
+            arc_bytes as f64 / 1048576.0f64,
+            if total_raw != 0 {
+                100.0f64 * arc_bytes as f64 / total_raw as f64
+            } else {
+                0.0f64
+            }
+        );
+    }
     printf!(
         cstr!("  %-8s %12s %12s %8s %8s  %s\n"),
         cstr!("Method"),
@@ -3235,18 +4804,30 @@ pub(crate) unsafe fn rar_arc_info(archive_path: *mut i8) -> bool {
 
 pub(crate) unsafe fn rar_arc_list(archive_path: *mut i8, out: *mut KramArcListing) -> bool {
     memset(out.cast::<c_void>(), 0, size_of::<KramArcListing>());
-    let mut r: RarReader = unsafe { core::mem::zeroed() };
+    let mut r: RarReader = RarReader::new();
     if !rar_open(&raw mut r, archive_path) {
         return false;
     }
+    let vols = r.vol_count();
+    let multi = vols > 1;
     (*out).fmt = ARC_FMT_RAR;
-    snprintf!(
-        &raw mut (*out).format_detail as *mut i8,
-        size_of::<[i8; 32]>(),
-        cstr!("RAR%d"),
-        r.ver
-    );
-    (*out).archive_bytes = r.input.len as u64;
+    if multi {
+        snprintf!(
+            &raw mut (*out).format_detail as *mut i8,
+            size_of::<[i8; 32]>(),
+            cstr!("RAR%d (%zu vols)"),
+            r.ver,
+            vols
+        );
+    } else {
+        snprintf!(
+            &raw mut (*out).format_detail as *mut i8,
+            size_of::<[i8; 32]>(),
+            cstr!("RAR%d"),
+            r.ver
+        );
+    }
+    (*out).archive_bytes = r.archive_bytes();
     (*out).n_entries = r.count;
     if r.count > 0usize {
         (*out).entries = calloc(r.count, size_of::<KramListEntry>()).cast::<KramListEntry>();
@@ -3257,34 +4838,34 @@ pub(crate) unsafe fn rar_arc_list(archive_path: *mut i8, out: *mut KramArcListin
         {
             let mut i: usize = 0;
             while i < r.count {
-                (*(*out).entries.wrapping_add(i)).path = (*r.entries.wrapping_add(i)).name;
+                let re = &*r.entries.wrapping_add(i);
+                let le = &mut *(*out).entries.wrapping_add(i);
+                le.path = re.name;
                 // transfer ownership
                 (*r.entries.wrapping_add(i)).name = ptr::null_mut::<i8>();
-                (*(*out).entries.wrapping_add(i)).raw_size = (*r.entries.wrapping_add(i)).unp_size;
-                (*(*out).entries.wrapping_add(i)).packed_size =
-                    (*r.entries.wrapping_add(i)).comp_size;
-                (*(*out).entries.wrapping_add(i)).checksum = (*r.entries.wrapping_add(i)).crc32;
-                (*(*out).entries.wrapping_add(i)).is_dir = (*r.entries.wrapping_add(i)).is_dir;
-                (*(*out).entries.wrapping_add(i)).offset =
-                    (*r.entries.wrapping_add(i)).data_offset as u64;
-                (*(*out).entries.wrapping_add(i)).how = rar_how(&*r.entries.wrapping_add(i), r.ver);
-                if (*r.entries.wrapping_add(i)).method == 0 {
+                le.raw_size = re.unp_size;
+                le.packed_size = re.comp_size;
+                le.checksum = re.crc32;
+                le.is_dir = re.is_dir;
+                le.offset = if multi { i as u64 } else { re.data_offset as u64 };
+                le.how = rar_how(re, r.ver) | if multi { RAR_MULTI } else { 0 };
+                if re.method == 0 {
                     snprintf!(
-                        &raw mut (*(*out).entries.wrapping_add(i)).method as *mut i8,
+                        &raw mut le.method as *mut i8,
                         size_of::<[i8; 24]>(),
                         cstr!("Store")
                     );
                 } else {
                     snprintf!(
-                        &raw mut (*(*out).entries.wrapping_add(i)).method as *mut i8,
+                        &raw mut le.method as *mut i8,
                         size_of::<[i8; 24]>(),
                         cstr!("M%u-LZSS"),
-                        (*r.entries.wrapping_add(i)).method as i32
+                        re.method as i32
                     );
                 }
-                if !(*r.entries.wrapping_add(i)).is_dir {
+                if !re.is_dir {
                     // A damaged file can claim any size.
-                    let size = (*r.entries.wrapping_add(i)).unp_size;
+                    let size = re.unp_size;
                     (*out).total_raw_bytes = (*out).total_raw_bytes.saturating_add(size);
                 }
                 i += 1usize;
@@ -3299,6 +4880,7 @@ const RAR_HAS_CRC: u32 = 1 << 21;
 const RAR_SOLID: u32 = 1 << 22;
 const RAR_ENCRYPTED: u32 = 1 << 23;
 const RAR_V5: u32 = 1 << 24;
+const RAR_MULTI: u32 = 1 << 25;
 
 // The method, version and dictionary size (a power of two) share a word.
 fn rar_how(e: &RarEntry, ver: i32) -> u32 {
@@ -3312,16 +4894,17 @@ fn rar_how(e: &RarEntry, ver: i32) -> u32 {
         | flag(ver == 5, RAR_V5)
 }
 
-// Read a listed file of up to 256 MiB without its header. Only a solid one
-// needs the files before it.
+// Read a listed file of up to 256 MiB without its header. Solid entries and
+// multi-volume archives use the cached session headers.
 pub(crate) unsafe fn rar_read_listed(
     solid: &mut Option<Box<RarSolid>>,
+    archive_path: *mut i8,
     input: *mut KramInput,
     item: &KramListEntry,
     out: *mut KramBuf,
 ) -> bool {
-    if item.how & RAR_SOLID != 0 {
-        return rar_read_solid(solid, input, item, out);
+    if item.how & (RAR_SOLID | RAR_MULTI) != 0 {
+        return rar_read_solid(solid, archive_path, input, item, out);
     }
     let mut e = RarEntry {
         name: item.path,
@@ -3329,6 +4912,8 @@ pub(crate) unsafe fn rar_read_listed(
         unp_size: item.raw_size,
         crc32: item.checksum,
         data_offset: item.offset as usize,
+        first_span: 0,
+        span_count: 0,
         method: item.how as u8,
         unp_ver: (item.how >> 8) as u8,
         dict_size: 1 << (item.how >> 16 & 31),
@@ -3348,11 +4933,18 @@ pub(crate) unsafe fn rar_read_listed(
         st4 = Rar4DecState::new();
         RarDecoder::V4(&mut st4)
     };
-    rar_read_entry(input, &raw mut e, decoder, false, ptr::null_mut(), out)
+    let span = [RarSpan {
+        vol: 0,
+        offset: e.data_offset as u64,
+        len: e.comp_size,
+    }];
+    let mut slot = RarVolSlot::new();
+    let mut reader = RarSpanReader::from_single(input, &span, &mut slot);
+    rar_read_entry_spans(&mut reader, &raw mut e, decoder, false, ptr::null_mut(), out)
 }
 
-// The headers and decoder of a solid archive. The next preview goes on from
-// here instead of unpacking everything before its file again.
+// The headers and decoder of a solid or multi-volume archive. The next preview
+// goes on from here instead of rescanning headers or unpacking earlier files.
 pub(crate) struct RarSolid {
     r: RarReader,
     st5: Rar5DecState,
@@ -3373,13 +4965,48 @@ impl RarSolid {
     }
 
     unsafe fn read(&mut self, item: &KramListEntry, stop: *const i32, out: *mut KramBuf) -> bool {
+        let multi = item.how & RAR_MULTI != 0;
         let entries = core::slice::from_raw_parts_mut(self.r.entries, self.r.count);
-        let Some(target) = entries
-            .iter()
-            .position(|e| !e.is_dir && e.data_offset as u64 == item.offset)
-        else {
-            return false;
+        let target = if multi {
+            let idx = item.offset as usize;
+            if idx >= entries.len() || entries[idx].is_dir {
+                return false;
+            }
+            idx
+        } else {
+            let Some(pos) = entries
+                .iter()
+                .position(|e| !e.is_dir && e.data_offset as u64 == item.offset)
+            else {
+                return false;
+            };
+            pos
         };
+        let mut slot = RarVolSlot::new();
+        if multi && item.how & RAR_SOLID == 0 {
+            let e = self.r.entries.add(target);
+            if (*e).unp_size > 256 << 20 {
+                return false;
+            }
+            let (mut st4, mut st5);
+            let decoder = if self.r.ver == 5 {
+                st5 = Rar5DecState::new();
+                RarDecoder::V5(&mut st5)
+            } else {
+                st4 = Rar4DecState::new();
+                RarDecoder::V4(&mut st4)
+            };
+            return rar_read_entry_from(
+                &raw mut self.r,
+                e,
+                &mut slot,
+                stop,
+                decoder,
+                false,
+                ptr::null_mut(),
+                out,
+            );
+        }
         // Rewind to the entry that starts the chain, unless the decoder is
         // already somewhere between there and the wanted entry.
         let mut first = target;
@@ -3391,8 +5018,9 @@ impl RarSolid {
         } else {
             self.reset_decoder();
         }
-        for (i, e) in entries.iter_mut().enumerate().take(target + 1).skip(first) {
-            if e.is_dir {
+        for i in first..=target {
+            let e = self.r.entries.add(i);
+            if (*e).is_dir {
                 continue;
             }
             // A preview that ends between two entries can be continued.
@@ -3407,10 +5035,12 @@ impl RarSolid {
             } else {
                 RarDecoder::V4(&mut self.st4)
             };
-            if e.unp_size > 256 << 20
-                || !rar_read_entry(
-                    &raw mut self.r.input,
+            if (*e).unp_size > 256 << 20
+                || !rar_read_entry_from(
+                    &raw mut self.r,
                     e,
+                    &mut slot,
+                    ptr::null(),
                     decoder,
                     true,
                     ptr::null_mut(),
@@ -3441,42 +5071,75 @@ impl Drop for RarSolid {
 
 unsafe fn rar_read_solid(
     solid: &mut Option<Box<RarSolid>>,
+    archive_path: *mut i8,
     input: *mut KramInput,
     item: &KramListEntry,
     out: *mut KramBuf,
 ) -> bool {
+    let multi = item.how & RAR_MULTI != 0;
+    let is_solid = item.how & RAR_SOLID != 0;
     let known = solid.is_some();
     let s = solid.get_or_insert_with(|| {
         Box::new(RarSolid {
-            r: core::mem::zeroed(),
+            r: RarReader::new(),
             st5: Rar5DecState::new(),
             st4: Rar4DecState::new(),
             next: usize::MAX,
             header_bytes: 0,
         })
     });
-    // Borrow the open file for this call only.
-    s.r.input = *input;
-    let mut ok = known || rar_read_headers(&raw mut s.r) && s.r.count != 0;
+    let mut ok = if known {
+        true
+    } else if multi {
+        rar_open_internal(&raw mut s.r, archive_path, true) && s.r.count != 0
+    } else {
+        // Borrow the open file for this call only.
+        s.r.input = *input;
+        rar_read_headers(&raw mut s.r) && s.r.count != 0
+    };
+    if !multi {
+        s.r.input = *input;
+    }
     if ok && !known {
-        s.header_bytes = core::slice::from_raw_parts(s.r.entries, s.r.count)
+        let entry_bytes: usize = core::slice::from_raw_parts(s.r.entries, s.r.count)
             .iter()
             .map(|e| size_of::<RarEntry>() + strlen(e.name) + 1)
             .sum();
+        let vol_bytes: usize = s
+            .r
+            .volumes
+            .iter()
+            .map(|v| v.as_bytes_with_nul().len())
+            .sum();
+        let span_bytes = s.r.spans.len() * size_of::<RarSpan>();
+        s.header_bytes = entry_bytes + vol_bytes + span_bytes;
     }
     if ok {
-        // Finish an entry once it is started. Its data is needed for the next
-        // preview as well.
-        s.r.input.stop = ptr::null();
+        // Finish a solid entry once it is started. Its data is needed for the
+        // next preview as well.
+        if !multi {
+            s.r.input.stop = ptr::null();
+        }
         ok = s.read(item, (*input).stop, out);
     }
-    s.r.input = core::mem::zeroed();
-    let window = if s.r.ver == 5 {
+    if !multi {
+        s.r.input = core::mem::zeroed();
+    }
+    let window = if !is_solid {
+        0
+    } else if s.r.ver == 5 {
         s.st5.win_size
     } else {
         RAR4_WIN_SIZE
     };
-    if s.next == usize::MAX || (s.header_bytes + window) as u64 > kram_preview_limit() {
+    let drop_session = if !s.r.input.multi.is_null() {
+        true
+    } else if is_solid {
+        s.next == usize::MAX || (s.header_bytes + window) as u64 > kram_preview_limit()
+    } else {
+        !ok || s.header_bytes as u64 > kram_preview_limit()
+    };
+    if drop_session {
         *solid = None;
     }
     ok
@@ -3491,7 +5154,7 @@ pub(crate) unsafe fn rar_arc_extract_one(
     if entry_path.is_null() {
         return false;
     }
-    let mut r: RarReader = unsafe { core::mem::zeroed() };
+    let mut r: RarReader = RarReader::new();
     if !rar_open(&raw mut r, archive_path) {
         return false;
     }
@@ -3521,6 +5184,7 @@ pub(crate) unsafe fn rar_arc_extract_one(
     }
     let mut st5 = Rar5DecState::new();
     let mut st4 = Rar4DecState::new();
+    let mut slot = RarVolSlot::new();
     let mut ok: bool = false;
     {
         let mut i: usize = start;
@@ -3535,9 +5199,11 @@ pub(crate) unsafe fn rar_arc_extract_one(
                     break 'cycle3;
                 }
                 let mut tmp: KramBuf = unsafe { core::mem::zeroed() };
-                ok = rar_read_entry(
-                    &raw mut r.input,
+                ok = rar_read_entry_from(
+                    &raw mut r,
                     e,
+                    &mut slot,
+                    ptr::null(),
                     if r.ver == 5 {
                         RarDecoder::V5(&mut st5)
                     } else {
@@ -3790,7 +5456,13 @@ mod table_tests {
             input.stop = &self.stop;
             let entry = &*self.listing.entries.add(i);
             let mut out = KramBuf::EMPTY;
-            let ok = rar_read_listed(&mut self.solid, &mut input, entry, &mut out);
+            let ok = rar_read_listed(
+                &mut self.solid,
+                self.path.as_ptr().cast_mut(),
+                &mut input,
+                entry,
+                &mut out,
+            );
             kram_input_close(&mut input);
             ok.then(|| out.take_vec())
         }
@@ -3955,7 +5627,14 @@ mod window_tests {
         input.cache = packed.as_mut_ptr();
         input.len = packed.len();
         input.end = packed.len();
-        rar5_decompress_big(&mut Rar5DecState::new(), &mut input, e, ptr::null_mut())
+        let span = [RarSpan {
+            vol: 0,
+            offset: e.data_offset as u64,
+            len: e.comp_size,
+        }];
+        let mut slot = RarVolSlot::new();
+        let mut reader = RarSpanReader::from_single(&mut input, &span, &mut slot);
+        rar5_decompress_big(&mut Rar5DecState::new(), &mut reader, e, ptr::null_mut())
     }
 
     unsafe fn as_a_whole(packed: &mut [u8], e: &RarEntry) -> Option<u32> {
@@ -4148,5 +5827,541 @@ mod window_tests {
                 assert!(next(&[e; 50], 5) as u64 >= whole.clamp(1, 50));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod multivolume_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::{ffi::CString, fs, path::PathBuf, vec::Vec};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kram-rar-mv-{tag}-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn c_path(path: &std::path::Path) -> CString {
+        CString::new(path.to_str().unwrap()).unwrap()
+    }
+
+    unsafe fn rar4_push_block(out: &mut Vec<u8>, htype: u8, hflags: u16, body: &[u8]) {
+        let hsize = (7 + body.len()) as u16;
+        let mut hdr = Vec::with_capacity(hsize as usize);
+        hdr.extend_from_slice(&[0u8; 2]);
+        hdr.push(htype);
+        hdr.extend_from_slice(&hflags.to_le_bytes());
+        hdr.extend_from_slice(&hsize.to_le_bytes());
+        hdr.extend_from_slice(body);
+        let crc = (kram_crc32(hdr.as_mut_ptr().add(2), hdr.len() - 2) & 0xffff) as u16;
+        hdr[0..2].copy_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&hdr);
+    }
+
+    unsafe fn rar4_push_file_part(
+        out: &mut Vec<u8>,
+        name: &str,
+        split_before: bool,
+        split_after: bool,
+        is_dir: bool,
+        unp_size: u32,
+        crc32: u32,
+        part_data: &[u8],
+    ) {
+        let mut flags: u16 = 0x8000 | 0x1000;
+        if is_dir {
+            flags |= 0x00e0;
+        } else {
+            flags |= 0x0020;
+        }
+        if split_before {
+            flags |= 0x0001;
+        }
+        if split_after {
+            flags |= 0x0002;
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&(part_data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&unp_size.to_le_bytes());
+        body.push(2); // Host OS: Windows
+        body.extend_from_slice(&crc32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // DOS time
+        body.push(20); // unp_ver
+        body.push(0x30); // Store
+        body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        body.extend_from_slice(&0x20u32.to_le_bytes()); // attr
+        body.extend_from_slice(name.as_bytes());
+        rar4_push_block(out, 0x74, flags, &body);
+        out.extend_from_slice(part_data);
+    }
+
+    unsafe fn rar4_build_vol(
+        vol_idx: usize,
+        has_next: bool,
+        new_numbering: bool,
+        build_entries: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
+        let mut vol = Vec::new();
+        vol.extend_from_slice(&RAR4_SIG);
+        let mut mflags: u16 = 0x0001; // MHD_VOLUME
+        if new_numbering {
+            mflags |= 0x0010; // MHD_NEWNUMBERING
+            if vol_idx == 0 {
+                mflags |= 0x0100; // MHD_FIRSTVOLUME
+            }
+        }
+        rar4_push_block(&mut vol, 0x73, mflags, &[0u8; 6]);
+        build_entries(&mut vol);
+        let eflags: u16 = 0x4000 | if has_next { 0x0001 } else { 0 };
+        rar4_push_block(&mut vol, 0x7b, eflags, &[]);
+        vol
+    }
+
+    unsafe fn rar5_push_file_part(
+        out: &mut KramBuf,
+        name: &str,
+        split_before: bool,
+        split_after: bool,
+        solid: bool,
+        method: u8,
+        unp_size: u64,
+        final_crc: Option<u32>,
+        part_data: &[u8],
+    ) {
+        let mut head = KramBuf::EMPTY;
+        let hflags = 2u64
+            | if split_before { 8 } else { 0 }
+            | if split_after { 16 } else { 0 };
+        head.write_varint(2); // File header
+        head.write_varint(hflags);
+        head.write_varint(part_data.len() as u64);
+        let fflags = if final_crc.is_some() { 4 } else { 0 };
+        head.write_varint(fflags);
+        head.write_varint(unp_size);
+        head.write_varint(32); // attr
+        if let Some(crc) = final_crc {
+            head.append(&crc.to_le_bytes());
+        }
+        let cinfo = (u64::from(method) << 7) | if solid { 64 } else { 0 };
+        head.write_varint(cinfo);
+        head.write_varint(0); // host OS
+        head.write_varint(name.len() as u64);
+        head.append(name.as_bytes());
+        rar5_append_block(out, head.data, head.len);
+        buf_free(&mut head);
+        out.append(part_data);
+    }
+
+    unsafe fn rar5_build_vol(
+        vol_idx: u64,
+        has_next: bool,
+        build_entries: impl FnOnce(&mut KramBuf),
+    ) -> Vec<u8> {
+        let mut out = KramBuf::EMPTY;
+        out.append(&RAR5_SIG);
+        let mut main = KramBuf::EMPTY;
+        main.write_varint(1); // Main header
+        main.write_varint(0); // common flags
+        let aflags = 1u64 | if vol_idx > 0 { 2 } else { 0 };
+        main.write_varint(aflags);
+        if vol_idx > 0 {
+            main.write_varint(vol_idx);
+        }
+        rar5_append_block(&mut out, main.data, main.len);
+        buf_free(&mut main);
+
+        build_entries(&mut out);
+
+        let mut end = KramBuf::EMPTY;
+        end.write_varint(5); // End of archive
+        end.write_varint(0);
+        end.write_varint(u64::from(has_next));
+        rar5_append_block(&mut out, end.data, end.len);
+        buf_free(&mut end);
+        out.take_vec()
+    }
+
+    #[test]
+    fn volume_name_increment_and_first_candidates() {
+        assert_eq!(
+            rar_next_new_name(b"C:\\dir12\\game.part01.rar").unwrap(),
+            b"C:\\dir12\\game.part02.rar"
+        );
+        assert_eq!(
+            rar_next_new_name(b"game.part09.rar").unwrap(),
+            b"game.part10.rar"
+        );
+        assert_eq!(
+            rar_next_new_name(b"game.part99.rar").unwrap(),
+            b"game.part100.rar"
+        );
+        assert_eq!(
+            rar_next_new_name(b"game.part1.rar").unwrap(),
+            b"game.part2.rar"
+        );
+        assert_eq!(
+            rar_next_new_name(b"game.part01.exe").unwrap(),
+            b"game.part02.rar"
+        );
+        assert!(rar_next_new_name(b"C:\\dir12\\plain.rar").is_none());
+
+        assert_eq!(
+            rar_first_new_candidates(b"game.part100.rar"),
+            alloc::vec![
+                b"game.part001.rar".to_vec(),
+                b"game.part01.rar".to_vec(),
+                b"game.part1.rar".to_vec()
+            ]
+        );
+        assert!(rar_first_new_candidates(b"game.part01.rar").is_empty());
+
+        assert_eq!(rar_next_old_name(b"arc.rar").unwrap(), b"arc.r00");
+        assert_eq!(rar_next_old_name(b"arc.RAR").unwrap(), b"arc.R00");
+        assert_eq!(rar_next_old_name(b"arc.exe").unwrap(), b"arc.r00");
+        assert_eq!(rar_next_old_name(b"arc.r00").unwrap(), b"arc.r01");
+        assert_eq!(rar_next_old_name(b"arc.r99").unwrap(), b"arc.s00");
+        assert!(rar_next_old_name(b"arc.z99").is_none());
+
+        assert_eq!(
+            rar_first_old_candidates(b"arc.r05")[0],
+            b"arc.rar".to_vec()
+        );
+        assert_eq!(
+            rar_first_old_candidates(b"arc.R05")[0],
+            b"arc.RAR".to_vec()
+        );
+    }
+
+    #[test]
+    fn rar4_multivolume_new_and_old_numbering_unpack_verify_and_preview() {
+        let first_data = b"header file in part 1\n".to_vec();
+        let mut big_data = Vec::with_capacity(40_000);
+        for i in 0..40_000usize {
+            big_data.push(((i * 37 + i / 13) & 255) as u8);
+        }
+        let tail_data = b"tail file in part 3\n".to_vec();
+
+        for new_numbering in [true, false] {
+            let dir = temp_dir(if new_numbering { "r4new" } else { "r4old" });
+            let names: [&str; 3] = if new_numbering {
+                ["set.part01.rar", "set.part02.rar", "set.part03.rar"]
+            } else {
+                ["set.rar", "set.r00", "set.r01"]
+            };
+            unsafe {
+                let first_crc = kram_crc32(first_data.as_ptr().cast_mut(), first_data.len());
+                let big_crc = kram_crc32(big_data.as_ptr().cast_mut(), big_data.len());
+                let tail_crc = kram_crc32(tail_data.as_ptr().cast_mut(), tail_data.len());
+                let p1_crc = kram_crc32(big_data[..15_000].as_ptr().cast_mut(), 15_000);
+                let p2_crc = kram_crc32(big_data[15_000..31_000].as_ptr().cast_mut(), 16_000);
+
+                let v1 = rar4_build_vol(0, true, new_numbering, |v| {
+                    rar4_push_file_part(
+                        v,
+                        "MD5\\info.txt",
+                        false,
+                        false,
+                        false,
+                        first_data.len() as u32,
+                        first_crc,
+                        &first_data,
+                    );
+                    rar4_push_file_part(
+                        v,
+                        "split.bin",
+                        false,
+                        true,
+                        false,
+                        big_data.len() as u32,
+                        p1_crc, // intermediate CRC differs from full-file CRC
+                        &big_data[..15_000],
+                    );
+                });
+                let v2 = rar4_build_vol(1, true, new_numbering, |v| {
+                    rar4_push_file_part(
+                        v,
+                        "split.bin",
+                        true,
+                        true,
+                        false,
+                        big_data.len() as u32,
+                        p2_crc,
+                        &big_data[15_000..31_000],
+                    );
+                });
+                let v3 = rar4_build_vol(2, false, new_numbering, |v| {
+                    rar4_push_file_part(
+                        v,
+                        "split.bin",
+                        true,
+                        false,
+                        false,
+                        big_data.len() as u32,
+                        big_crc, // final volume carries full-file CRC
+                        &big_data[31_000..],
+                    );
+                    rar4_push_file_part(
+                        v,
+                        "tail.txt",
+                        false,
+                        false,
+                        false,
+                        tail_data.len() as u32,
+                        tail_crc,
+                        &tail_data,
+                    );
+                    rar4_push_file_part(v, "MD5", false, false, true, 0, 0, &[]);
+                });
+                fs::write(dir.join(names[0]), &v1).unwrap();
+                fs::write(dir.join(names[1]), &v2).unwrap();
+                fs::write(dir.join(names[2]), &v3).unwrap();
+
+                // Opening either part 1 or part 3 must list, verify, unpack, and preview all files.
+                for start_name in [names[0], names[2]] {
+                    let arc = c_path(&dir.join(start_name));
+                    let mut listing: KramArcListing = core::mem::zeroed();
+                    assert!(kram_arc_list(arc.as_ptr().cast_mut(), &mut listing));
+                    assert_eq!(listing.n_entries, 4);
+                    assert_eq!(listing.archive_bytes, (v1.len() + v2.len() + v3.len()) as u64);
+                    assert_eq!(
+                        listing.total_raw_bytes,
+                        (first_data.len() + big_data.len() + tail_data.len()) as u64
+                    );
+
+                    // Verify
+                    let mut st: KramUnpackStats = core::mem::zeroed();
+                    assert!(rar_arc_unpack(
+                        arc.as_ptr().cast_mut(),
+                        ptr::null_mut(),
+                        &mut st,
+                        true
+                    ));
+                    assert_eq!(st.file_count, 3);
+                    assert_eq!(st.verified_ok, 3);
+
+                    // Unpack to disk
+                    let out_dir = dir.join(format!("out-{start_name}"));
+                    fs::create_dir_all(&out_dir).unwrap();
+                    let out_c = c_path(&out_dir);
+                    assert!(rar_arc_unpack(
+                        arc.as_ptr().cast_mut(),
+                        out_c.as_ptr().cast_mut(),
+                        &mut st,
+                        true
+                    ));
+                    assert_eq!(fs::read(out_dir.join("MD5/info.txt")).unwrap(), first_data);
+                    assert_eq!(fs::read(out_dir.join("split.bin")).unwrap(), big_data);
+                    assert_eq!(fs::read(out_dir.join("tail.txt")).unwrap(), tail_data);
+
+                    // Preview every file via kram_preview_read
+                    let mut session: *mut c_void = ptr::null_mut();
+                    let stop = 0i32;
+                    let entries = core::slice::from_raw_parts(listing.entries, listing.n_entries);
+                    for (idx, expected) in [
+                        (0usize, first_data.as_slice()),
+                        (1usize, big_data.as_slice()),
+                        (2usize, tail_data.as_slice()),
+                    ] {
+                        let at = KramPreviewAt {
+                            fmt: listing.fmt,
+                            stamp: listing.stamp,
+                            data_end: listing.data_end,
+                            entry: entries[idx],
+                        };
+                        let mut buf = KramBuf::EMPTY;
+                        assert!(kram_preview_read(
+                            &raw mut session,
+                            arc.as_ptr().cast_mut(),
+                            &at,
+                            false,
+                            &stop,
+                            &raw mut buf
+                        ));
+                        assert_eq!(buf.bytes(), expected);
+                        buf_free(&raw mut buf);
+                    }
+                    kram_preview_close(&raw mut session);
+                    kram_arc_listing_free(&mut listing);
+                }
+
+                // Corrupting a byte in part 2 must fail CRC verification.
+                let mut bad_v2 = v2.clone();
+                let mid = bad_v2.len() / 2;
+                bad_v2[mid] ^= 0x55;
+                fs::write(dir.join(names[1]), &bad_v2).unwrap();
+                let arc1 = c_path(&dir.join(names[0]));
+                assert!(!rar_arc_unpack(
+                    arc1.as_ptr().cast_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    true
+                ));
+
+                // Removing part 2 must fail cleanly.
+                fs::remove_file(dir.join(names[1])).unwrap();
+                let mut listing: KramArcListing = core::mem::zeroed();
+                assert!(!kram_arc_list(arc1.as_ptr().cast_mut(), &mut listing));
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rar5_multivolume_compressed_split_and_solid_previews() {
+        let dir = temp_dir("r5");
+        let a_raw = b"Repeating RAR5 text block across volume boundary! ".repeat(400);
+        let b_raw = b"Second file stored cleanly in final RAR5 volume.\n".repeat(50);
+
+        unsafe {
+            let mut a_packed = Vec::new();
+            assert!(rar5_compress(
+                a_raw.as_ptr().cast_mut(),
+                a_raw.len(),
+                0,
+                32,
+                0,
+                &mut a_packed,
+                ptr::null_mut(),
+            ));
+            assert!(a_packed.len() > 20);
+            let cut1 = a_packed.len() / 3;
+            let cut2 = (a_packed.len() * 2) / 3;
+            let a_crc = kram_crc32(a_raw.as_ptr().cast_mut(), a_raw.len());
+            let b_crc = kram_crc32(b_raw.as_ptr().cast_mut(), b_raw.len());
+
+            let v1 = rar5_build_vol(0, true, |out| {
+                rar5_push_file_part(
+                    out,
+                    "compressed.txt",
+                    false,
+                    true,
+                    false,
+                    3,
+                    a_raw.len() as u64,
+                    None,
+                    &a_packed[..cut1],
+                );
+            });
+            let v2 = rar5_build_vol(1, true, |out| {
+                rar5_push_file_part(
+                    out,
+                    "compressed.txt",
+                    true,
+                    true,
+                    false,
+                    3,
+                    a_raw.len() as u64,
+                    None,
+                    &a_packed[cut1..cut2],
+                );
+            });
+            let v3 = rar5_build_vol(2, false, |out| {
+                rar5_push_file_part(
+                    out,
+                    "compressed.txt",
+                    true,
+                    false,
+                    false,
+                    3,
+                    a_raw.len() as u64,
+                    Some(a_crc),
+                    &a_packed[cut2..],
+                );
+                rar5_push_file_part(
+                    out,
+                    "plain.txt",
+                    false,
+                    false,
+                    false,
+                    0,
+                    b_raw.len() as u64,
+                    Some(b_crc),
+                    &b_raw,
+                );
+            });
+            fs::write(dir.join("bundle.part01.rar"), &v1).unwrap();
+            fs::write(dir.join("bundle.part02.rar"), &v2).unwrap();
+            fs::write(dir.join("bundle.part03.rar"), &v3).unwrap();
+
+            for open_name in ["bundle.part01.rar", "bundle.part02.rar"] {
+                let arc = c_path(&dir.join(open_name));
+                let mut st: KramUnpackStats = core::mem::zeroed();
+                assert!(rar_arc_unpack(
+                    arc.as_ptr().cast_mut(),
+                    ptr::null_mut(),
+                    &mut st,
+                    true
+                ));
+                assert_eq!(st.file_count, 2);
+                assert_eq!(st.verified_ok, 2);
+
+                let mut one = KramBuf::EMPTY;
+                let entry_name = CString::new("compressed.txt").unwrap();
+                assert!(rar_arc_extract_one(
+                    arc.as_ptr().cast_mut(),
+                    entry_name.as_ptr().cast_mut(),
+                    &mut one
+                ));
+                assert_eq!(one.bytes(), a_raw.as_slice());
+                buf_free(&mut one);
+
+                let mut listing: KramArcListing = core::mem::zeroed();
+                assert!(kram_arc_list(arc.as_ptr().cast_mut(), &mut listing));
+                let entries = core::slice::from_raw_parts(listing.entries, listing.n_entries);
+                let mut session: *mut c_void = ptr::null_mut();
+                let stop = 0i32;
+                for (idx, expected) in [(0usize, a_raw.as_slice()), (1usize, b_raw.as_slice())] {
+                    let at = KramPreviewAt {
+                        fmt: listing.fmt,
+                        stamp: listing.stamp,
+                        data_end: listing.data_end,
+                        entry: entries[idx],
+                    };
+                    let mut buf = KramBuf::EMPTY;
+                    assert!(kram_preview_read(
+                        &raw mut session,
+                        arc.as_ptr().cast_mut(),
+                        &at,
+                        false,
+                        &stop,
+                        &raw mut buf
+                    ));
+                    assert_eq!(buf.bytes(), expected);
+                    buf_free(&raw mut buf);
+                }
+                kram_preview_close(&raw mut session);
+                kram_arc_listing_free(&mut listing);
+            }
+
+            // Wrong volume number in part 2 must be rejected.
+            let bad_v2 = rar5_build_vol(7, true, |out| {
+                rar5_push_file_part(
+                    out,
+                    "compressed.txt",
+                    true,
+                    true,
+                    false,
+                    3,
+                    a_raw.len() as u64,
+                    None,
+                    &a_packed[cut1..cut2],
+                );
+            });
+            fs::write(dir.join("bundle.part02.rar"), &bad_v2).unwrap();
+            let arc1 = c_path(&dir.join("bundle.part01.rar"));
+            assert!(!rar_arc_unpack(
+                arc1.as_ptr().cast_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                true
+            ));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -95,13 +95,14 @@ fn usage() {
     unsafe {
         printf!(cstr!("KRAM v%s (Lossless Multi-Format Archiver + Direct CUDA Neural Engine)\n\
             Formats: .kram / .krm (KRAM), .zip (ZIP/ZIP64), .rar (RAR5/RAR4), .arj (ARJ)\n\n\
-            Usage:\n  kram pack <input> <output.kram|.krm|.zip|.rar|.arj> [--format kram|krm|zip|rar|arj] [--mode fast|balanced|max|neural] [--model Qwen/Qwen2.5-0.5B|1.5B|3B] [--fp8|--bf16] [--ctx 512|1024]\n  \
+            Usage:\n  kram pack <input> <output.kram|.krm|.zip|.rar|.arj> [--format kram|krm|zip|rar|arj] [--mode fast|balanced|max|neural] [--split <size>] [--model Qwen/Qwen2.5-0.5B|1.5B|3B] [--fp8|--bf16] [--ctx 512|1024]\n  \
             kram unpack <archive> ... <output_dir>\n  \
             kram verify <archive> ...\n  \
             kram info <archive> ...   (alias: list)\n  \
-            kram convert <in_archive> <out_archive> [--format kram|krm|zip|rar|arj] [--mode ...]\n\
+            kram convert <in_archive> <out_archive> [--format kram|krm|zip|rar|arj] [--mode ...] [--split <size>]\n\
             %s  kram bench [corpus_dir] [--modes fast,balanced,max,neural] [--model ...] [--fp8|--bf16] [--ctx 512|1024]\n  \
             kram --version\n\n\
+            --split <size> (or -s <size>) splits output into volumes (e.g. 100M, 2G, 4.7G; minimum 4K).\n\
             unpack, verify and info take one or more archives, also as a pattern such as *.zip.\n\
             unpack puts one archive straight into the folder. With more, each gets its own new subfolder.\n\n\
             Restoring neural data requires a compatible NVIDIA GPU and the matching model.\n\
@@ -112,6 +113,8 @@ fn usage() {
 struct Options<'a> {
     mode: i32,
     format: i32,
+    split: u64,
+    bad_split: Option<&'a CStr>,
     neural: KramNeuralOpts,
     paths: Vec<&'a CStr>,
     unknown: Option<&'a CStr>,
@@ -135,6 +138,8 @@ impl<'a> Options<'a> {
         let mut opt = Self {
             mode: MODE_BALANCED,
             format: ARC_FMT_AUTO,
+            split: 0,
+            bad_split: None,
             paths: Vec::new(),
             unknown: None,
             modes: None,
@@ -150,13 +155,22 @@ impl<'a> Options<'a> {
             match arg.to_bytes() {
                 b"--fp8" => opt.neural.use_fp8 = 1,
                 b"--bf16" => opt.neural.use_fp8 = 0,
-                flag @ (b"--mode" | b"--format" | b"-f" | b"--modes" | b"--model" | b"--ctx"
-                | b"--batch") => {
-                    let Some(value) = args.next() else { break };
+                flag @ (b"--mode" | b"--format" | b"-f" | b"--split" | b"-s" | b"--modes"
+                | b"--model" | b"--ctx" | b"--batch") => {
+                    let Some(value) = args.next() else {
+                        if flag == b"--split" || flag == b"-s" {
+                            opt.bad_split = Some(arg);
+                        }
+                        break;
+                    };
                     let p = value.as_ptr().cast_mut();
                     match flag {
                         b"--mode" => opt.mode = mode(value.to_bytes()),
                         b"--format" | b"-f" => opt.format = unsafe { arc_fmt_parse(p) },
+                        b"--split" | b"-s" => match kram_parse_split_size(value.to_bytes()) {
+                            Some(sz) => opt.split = sz,
+                            None => opt.bad_split = Some(value),
+                        },
                         b"--modes" => opt.modes = Some(value),
                         b"--model" => opt.neural.model_spec = p,
                         b"--ctx" => opt.neural.chunk_len = unsafe { atoi(p) },
@@ -183,6 +197,7 @@ impl<'a> Options<'a> {
             progress.bar.get_mut().start = kram_now_sec();
             kram_progress_set(Some(report), (&raw mut progress).cast());
         }
+        kram_split_set(self.split);
         let ok = kram_arc_pack(
             input,
             output,
@@ -192,6 +207,7 @@ impl<'a> Options<'a> {
             null_mut(),
             false,
         );
+        kram_split_set(0);
         if tty {
             kram_progress_set(None, null_mut());
             let bar = progress.bar.get_mut();
@@ -501,6 +517,14 @@ fn run<'a>(mut args: impl Iterator<Item = &'a CStr>) -> i32 {
             );
             return 1;
         }
+        if let Some(bad) = opt.bad_split {
+            fprintf!(
+                error_stream(),
+                cstr!("Error: invalid split volume size: %s (minimum 4K, e.g. 100M or 2G)\n"),
+                path(bad)
+            );
+            return 1;
+        }
         let ok = match (command.to_bytes(), paths.as_slice()) {
             (b"--version" | b"-v" | b"version", _) => {
                 printf!(cstr!("kram %s\n"), VERSION);
@@ -517,7 +541,11 @@ fn run<'a>(mut args: impl Iterator<Item = &'a CStr>) -> i32 {
             (b"verify" | b"test", [_, ..]) => each_archive(Job::Verify, &paths),
             (b"info" | b"list", [_, ..]) => each_archive(Job::Info, &paths),
             (b"convert", [p, q]) => {
-                kram_arc_convert(path(p), path(q), opt.format, opt.mode, &raw mut opt.neural)
+                kram_split_set(opt.split);
+                let ok =
+                    kram_arc_convert(path(p), path(q), opt.format, opt.mode, &raw mut opt.neural);
+                kram_split_set(0);
+                ok
             }
             #[cfg(not(all(windows, feature = "standalone")))]
             (b"gui", _) => open_gui(paths.first().copied()),

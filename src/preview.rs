@@ -60,7 +60,7 @@ pub(crate) unsafe fn kram_preview_read(
         })
     }));
     if at.fmt == ARC_FMT_KRM {
-        return kram_preview_krm(&raw mut s.krm, fp, stamp, &at.entry, stop, out);
+        return kram_preview_krm(&raw mut s.krm, path, fp, stamp, &at.entry, stop, out);
     }
     if stamp != Some(at.stamp) {
         // The archive changed after it was listed. Search it by name.
@@ -74,9 +74,9 @@ pub(crate) unsafe fn kram_preview_read(
     }
     input.stop = stop;
     let ok = match at.fmt {
-        ARC_FMT_ZIP => zip_read_listed(&raw mut input, at, out),
-        ARC_FMT_RAR => rar_read_listed(&mut s.solid, &raw mut input, &at.entry, out),
-        ARC_FMT_ARJ => arj_read_listed(&raw mut input, &at.entry, out),
+        ARC_FMT_ZIP => zip_read_listed(path, &raw mut input, at, out),
+        ARC_FMT_RAR => rar_read_listed(&mut s.solid, path, &raw mut input, &at.entry, out),
+        ARC_FMT_ARJ => arj_read_listed(path, &raw mut input, &at.entry, out),
         _ => false,
     };
     kram_input_close(&raw mut input);
