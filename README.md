@@ -1,24 +1,24 @@
-# KRAM Archiver 1.6.0
+# KRAM Archiver 1.6.1
 
-KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives and ISO disc images. Version 1.6.0 adds ISO support to the Windows desktop and the Windows and Linux command lines. Existing KRAM v3 archives still open directly.
+KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives and ISO disc images. Version 1.6.1 adds KRAM Archiver to the Windows **Open with** list for ISO files without changing your default app. Existing KRAM v3 archives still open directly.
 
 ## Downloads
 
 | Platform | Release file |
 | --- | --- |
-| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.6.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/KRAM-Setup-1.6.0-x64.exe) |
-| Debian or Ubuntu, amd64 | [kram_1.6.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/kram_1.6.0_amd64.deb) |
-| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/SHA256SUMS.txt) |
-| Signed Windows update manifest | [KRAM-Update-x64.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/KRAM-Update-x64.txt) |
+| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.6.1-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.1/KRAM-Setup-1.6.1-x64.exe) |
+| Debian or Ubuntu, amd64 | [kram_1.6.1_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.1/kram_1.6.1_amd64.deb) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.1/SHA256SUMS.txt) |
+| Signed Windows update manifest | [KRAM-Update-x64.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.1/KRAM-Update-x64.txt) |
 
 **Windows** users can run the installer over the previous release. It keeps the same installation folder, Explorer integration and settings. Launch **KRAM Archiver** from Start or run `kramgui.exe`. Use `kram.exe` in a terminal. The installer offers Explorer commands, file associations, a PATH entry and a desktop shortcut.
 
-If you have 1.3.1 or earlier, download and run this installer manually once. The update manifest is signed. The installer itself has no Windows publisher signature. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.6.0-x64.exe` with the published SHA-256 checksum.
+If you have 1.3.1 or earlier, download and run this installer manually once. The update manifest is signed. The installer itself has no Windows publisher signature. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.6.1-x64.exe` with the published SHA-256 checksum.
 
 **Debian and Ubuntu** users can install the command line with the package manager.
 
 ```sh
-sudo apt install ./kram_1.6.0_amd64.deb
+sudo apt install ./kram_1.6.1_amd64.deb
 kram --version
 ```
 
@@ -59,7 +59,9 @@ Before removing any originals, verify your archive and check the restored files.
 
 ## ISO disc images
 
-Open an `.iso` in KRAM to browse, preview or extract files without mounting the disc. Explorer integration adds KRAM commands and leaves Windows Mount available. To make a data disc, choose **ISO** in Pack or Convert, use an `.iso` destination, or specify `--format iso`.
+With Explorer integration enabled, right-click an `.iso` file in Windows and choose **Open with > KRAM Archiver**. You can browse, preview and extract files without mounting the disc. KRAM leaves your existing ISO default and Windows Mount in place.
+
+To make a data disc, choose **ISO** in Pack or Convert, use an `.iso` destination, or specify `--format iso`.
 
 ```sh
 kram info disc.iso
@@ -119,7 +121,7 @@ Use `.\build.ps1 -Shared` to build the installer's split layout in the project r
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
-To produce `dist/KRAM-Setup-1.6.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+To produce `dist/KRAM-Setup-1.6.1-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
 For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt`, then create and publish the release tag with all four files.
 
@@ -200,7 +202,7 @@ make test
 make deb
 ```
 
-The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.6.0_amd64.deb`.
+The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.6.1_amd64.deb`.
 
 ## Source layout
 

@@ -1,3 +1,11 @@
+kram-archiver (1.6.1) unstable; urgency=medium
+
+  * Add KRAM Archiver to Open with for ISO files on Windows while keeping
+    the current default ISO handler. Refresh the Debian CLI package and manual
+    for the same release. Linux archive behavior is unchanged.
+
+ -- KRAM Contributors <noreply@github.com>  Sat, 02 Jan 2027 11:47:56 -0500
+
 kram-archiver (1.6.0) unstable; urgency=medium
 
   * Browse, extract and verify ISO 9660, Joliet, Rock Ridge and UDF data images.

@@ -3429,10 +3429,10 @@ unsafe extern "C" fn settings_shell_worker(arg: *mut c_void) -> u32 {
                     wcscat(pending.as_mut_ptr(), wide!(".arj"));
                 }
                 if pending[0] != 0 {
-                    let _ = swprintf!(&raw mut (*ev).msg as *mut u16, 320usize, wide!("Menus & associations registered. Click 'Default Apps...' to confirm %s in Windows Settings."), &raw mut pending as *mut u16);
+                    let _ = swprintf!(&raw mut (*ev).msg as *mut u16, 320usize, wide!("ISO files now offer Open with > KRAM Archiver. Click 'Default Apps...' to confirm %s."), &raw mut pending as *mut u16);
                     (*ev).status_kind = SET_STATUS_INFO;
                 } else {
-                    wcscpy(&raw mut (*ev).msg as *mut u16, wide!("Explorer context menus & archive associations (.kram/.krm/.zip/.rar/.arj) installed."));
+                    wcscpy(&raw mut (*ev).msg as *mut u16, wide!("Explorer menus, archive associations and Open with for ISO files are ready."));
                     (*ev).status_kind = SET_STATUS_OK;
                 }
             }
@@ -3976,7 +3976,7 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
                 bottom: card.bottom - gui_dpi(6),
             };
             let mut desc: [u16; 512] = [0; 512];
-            let _ = swprintf!(&raw mut desc as *mut u16, 512usize, wide!("• Right-click to create %s, .zip, .rar, .arj or .iso. ISO keeps Windows Mount.\n• Registers .kram, .krm, .zip, .rar, and .arj per-user (no Admin elevation needed).\n• Windows protects existing .zip/.rar defaults: click \"Default Apps...\" to confirm KRAM.\n• Click \"Remove Menus\" below to cleanly unregister Explorer right-click entries."), gui_kram_ext_w());
+            let _ = swprintf!(&raw mut desc as *mut u16, 512usize, wide!("• Right-click to create %s, .zip, .rar, .arj or .iso files.\n• For ISO files, choose Open with > KRAM Archiver. Windows Mount stays available.\n• Use \"Default Apps...\" to choose KRAM for .kram, .krm, .zip, .rar or .arj.\n• Click \"Remove Menus\" to remove KRAM commands from Explorer."), gui_kram_ext_w());
             DrawTextW(hdc, desc.as_mut_ptr(), -1, &raw mut cr, (16 | 2048) as u32);
             if (*st).status_msg[0] != 0 {
                 let mut sm: tagRECT = tagRECT {

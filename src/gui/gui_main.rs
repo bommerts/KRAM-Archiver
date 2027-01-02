@@ -5996,7 +5996,7 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                         }
                         if pending[0] != 0 {
                             let mut msg: [u16; 512] = [0; 512];
-                            let _ = swprintf!(&raw mut msg as *mut u16, 512usize, wide!("KRAM Explorer context menus & archive associations have been registered!\n\nWindows requires your confirmation in Default Apps to switch %s to KRAM.\n\nOpen Windows Default Apps for KRAM now?"), &raw mut pending as *mut u16);
+                            let _ = swprintf!(&raw mut msg as *mut u16, 512usize, wide!("KRAM Explorer menus and archive associations are ready. For ISO files, choose Open with > KRAM Archiver.\n\nWindows requires your confirmation in Default Apps to switch %s to KRAM.\n\nOpen Windows Default Apps for KRAM now?"), &raw mut pending as *mut u16);
                             if gui_msgbox(
                                 hwnd,
                                 msg.as_mut_ptr(),
@@ -6007,7 +6007,7 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                                 gui_shell_open_default_apps(hwnd);
                             }
                         } else {
-                            gui_msgbox(hwnd, wide!("KRAM Windows Explorer context menus & archive associations (.kram/.krm/.zip/.rar/.arj) installed!\n\nRight-click any file, folder, or archive in Explorer.\n(Installed for both the Windows 11 top-level menu and classic 'Show more options'.)"), wide!("KRAM Settings"), 64u32);
+                            gui_msgbox(hwnd, wide!("KRAM Explorer menus and archive associations are ready.\n\nRight-click an ISO file and choose Open with > KRAM Archiver. Your default ISO app is unchanged."), wide!("KRAM Settings"), 64u32);
                         }
                     }
                 } else {
@@ -6648,7 +6648,7 @@ pub(crate) unsafe fn run_desktop(
                 if ok && err[0] == 0 {
                     wcscpy(
                         wmsg.as_mut_ptr(),
-                        wide!("KRAM Windows Explorer context menus & .krm association installed!"),
+                        wide!("Explorer menus, archive associations and Open with for ISO files are ready."),
                     );
                 } else {
                     gui_a2w(
@@ -6705,9 +6705,9 @@ pub(crate) unsafe fn run_desktop(
                     wcscpy(
                         wmsg.as_mut_ptr(),
                         if remove_assoc {
-                            wide!("KRAM Windows Explorer context menus & .krm association removed.")
+                            wide!("KRAM Explorer menus and file associations removed.")
                         } else {
-                            wide!("KRAM Windows Explorer context menus removed (.krm association kept).")
+                            wide!("KRAM Explorer menus removed. File associations kept.")
                         },
                     );
                 } else {

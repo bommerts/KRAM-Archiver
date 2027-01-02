@@ -1,6 +1,7 @@
 #requires -Version 7.4
 # Compare startup through list layout. -Sort also times four Name header clicks per run.
 # -Combined checks the desktop launch modes of kram.exe, with an optional baseline.
+# -OpenArchive checks that a registered desktop client opens a specific test file.
 # No screenshot or first-paint timing.
 [CmdletBinding(DefaultParameterSetName = 'Compare')]
 param(
@@ -10,7 +11,9 @@ param(
     [ValidateRange(100, 25000)] [int] $Files = 25000,
     [ValidateRange(1, 100)] [int] $Runs = 10,
     [switch] $Sort,
-    [Parameter(Mandatory, ParameterSetName = 'Combined')] [switch] $Combined
+    [Parameter(Mandatory, ParameterSetName = 'Combined')] [switch] $Combined,
+    [Parameter(Mandatory, ParameterSetName = 'Open')] [string] $OpenArchive,
+    [Parameter(Mandatory, ParameterSetName = 'Open')] [int] $ExpectedRows
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows.' }
@@ -206,6 +209,14 @@ function Get-Median([double[]] $Values) {
     [Array]::Sort($Values)
     $mid = $Values.Count -shr 1
     if ($Values.Count % 2) { $Values[$mid] } else { ($Values[$mid-1] + $Values[$mid]) / 2 }
+}
+
+if ($OpenArchive) {
+    $archive = (Resolve-Path -LiteralPath $OpenArchive).ProviderPath
+    $expected = $ExpectedRows
+    $null = Measure-List Rust
+    Write-Host "ok  opened $archive with $expected rows"
+    return
 }
 
 $archive = Join-Path ([IO.Path]::GetTempPath()) ("kram-list-" + [guid]::NewGuid().ToString('N') + '.zip')

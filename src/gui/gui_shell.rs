@@ -67,13 +67,22 @@ pub(crate) struct AppxTask {
     pub(crate) err: [i8; 256],
 }
 
-#[repr(C)]
+const HKCU: *mut HKEY__ = 18446744071562067969usize as *mut HKEY__;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Association {
+    Native,
+    Shared,
+    OpenWithOnly,
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct KramAssocDef {
-    pub(crate) ext: *mut u16,
-    pub(crate) progid: *mut u16,
-    pub(crate) desc: *mut u16,
-    pub(crate) icon_idx: i32,
+struct KramAssocDef {
+    ext: *mut u16,
+    progid: *mut u16,
+    desc: *mut u16,
+    icon_idx: i32,
+    mode: Association,
 }
 // Which Explorer menus the last check found, or 0 to check again
 static EXPLORER_MENUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
@@ -476,9 +485,7 @@ unsafe fn prune_empty_archive_menu_parents(root: *mut HKEY__, classes_key: *mut 
         wide!("%s\\SystemFileAssociations"),
         classes_key
     );
-    for i in 0..5 {
-        let d: *mut KramAssocDef =
-            (&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize);
+    for d in ASSOCIATIONS {
         let mut sfa_ext: [u16; 256] = [0; 256];
         let mut sfa_shell: [u16; 256] = [0; 256];
         let _ = swprintf!(
@@ -486,7 +493,7 @@ unsafe fn prune_empty_archive_menu_parents(root: *mut HKEY__, classes_key: *mut 
             256usize,
             wide!("%s\\%s"),
             &raw mut sfa as *mut u16,
-            (*d).ext
+            d.ext
         );
         let _ = swprintf!(
             &raw mut sfa_shell as *mut u16,
@@ -2246,19 +2253,10 @@ unsafe fn register_pack_menu(root_key: *mut u16, exe_path: *mut u16) -> bool {
     )
 }
 
-// Offer KRAM commands on .iso without changing the Windows Mount handler.
 unsafe fn register_archive_menus(exe: *mut u16) -> bool {
-    let exts = [
-        wide!(".kram"),
-        wide!(".krm"),
-        wide!(".zip"),
-        wide!(".rar"),
-        wide!(".arj"),
-        wide!(".iso"),
-    ];
-    exts.into_iter()
-        .enumerate()
-        .all(|(i, ext)| register_archive_menu(ext, exe, i >= 2))
+    ASSOCIATIONS
+        .into_iter()
+        .all(|d| register_archive_menu(d.ext, exe, d.mode != Association::Native))
 }
 
 unsafe fn register_archive_menu(ext: *mut u16, exe_path: *mut u16, can_convert: bool) -> bool {
@@ -2420,46 +2418,80 @@ unsafe fn register_archive_menu(ext: *mut u16, exe_path: *mut u16, can_convert: 
     }
     true
 }
-static mut k_assoc_defs: [KramAssocDef; 5] = [
+const ASSOCIATIONS: [KramAssocDef; 6] = [
     KramAssocDef {
         ext: wide!(".kram"),
         progid: wide!("KRAM.Archive"),
         desc: wide!("KRAM Compressed Archive"),
         icon_idx: KRAM_ICO_KRM,
+        mode: Association::Native,
     },
     KramAssocDef {
         ext: wide!(".krm"),
         progid: wide!("KRAM.Archive"),
         desc: wide!("KRAM Compressed Archive"),
         icon_idx: KRAM_ICO_KRM,
+        mode: Association::Native,
     },
     KramAssocDef {
         ext: wide!(".zip"),
         progid: wide!("KRAM.ZIP"),
         desc: wide!("ZIP Archive"),
         icon_idx: KRAM_ICO_ZIP,
+        mode: Association::Shared,
     },
     KramAssocDef {
         ext: wide!(".rar"),
         progid: wide!("KRAM.RAR"),
         desc: wide!("RAR Archive"),
         icon_idx: KRAM_ICO_RAR,
+        mode: Association::Shared,
     },
     KramAssocDef {
         ext: wide!(".arj"),
         progid: wide!("KRAM.ARJ"),
         desc: wide!("ARJ Archive"),
         icon_idx: KRAM_ICO_ARJ,
+        mode: Association::Shared,
+    },
+    KramAssocDef {
+        ext: wide!(".iso"),
+        progid: wide!("KRAM.ISO"),
+        desc: wide!("ISO Disc Image"),
+        icon_idx: KRAM_ICO_APP,
+        mode: Association::OpenWithOnly,
     },
 ];
 
-unsafe fn register_all_file_associations(exe_path: *mut u16) -> bool {
-    let mut open_cmd: [u16; 1024] = [0; 1024];
-    let mut app_icon: [u16; 536] = [0; 536];
-    let mut icon_ref: [u16; 536] = [0; 536];
+unsafe fn class_key(name: *mut u16) -> [u16; 256] {
+    let mut path = [0; 256];
     let _ = swprintf!(
-        &raw mut open_cmd as *mut u16,
-        1024usize,
+        path.as_mut_ptr(),
+        path.len(),
+        wide!("Software\\Classes\\%s"),
+        name
+    );
+    path
+}
+
+unsafe fn open_with_progids(extension_key: *mut u16) -> [u16; 256] {
+    let mut path = [0; 256];
+    let _ = swprintf!(
+        path.as_mut_ptr(),
+        path.len(),
+        wide!("%s\\OpenWithProgids"),
+        extension_key
+    );
+    path
+}
+
+unsafe fn register_all_file_associations(root: *mut HKEY__, exe_path: *mut u16) -> bool {
+    let mut open_cmd = [0u16; 1024];
+    let mut app_icon = [0u16; 536];
+    let mut icon_ref = [0u16; 536];
+    let _ = swprintf!(
+        open_cmd.as_mut_ptr(),
+        open_cmd.len(),
         wide!("\"%s\" \"%%1\""),
         exe_path
     );
@@ -2467,248 +2499,141 @@ unsafe fn register_all_file_associations(exe_path: *mut u16) -> bool {
         exe_path,
         KRAM_ICO_APP,
         app_icon.as_mut_ptr(),
-        (MAX_PATH * 2 + 16) as usize,
+        app_icon.len(),
     );
-    // Per-format ProgIDs, icons, HKCU defaults, and OpenWithProgids
-    for i in 0..5 {
-        let d: *mut KramAssocDef =
-            (&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize);
-        let mut pk: [u16; 256] = [0; 256];
-        let mut pk_ico: [u16; 256] = [0; 256];
-        let mut pk_open: [u16; 256] = [0; 256];
-        let mut pk_cmd: [u16; 256] = [0; 256];
-        let mut ek: [u16; 256] = [0; 256];
-        let mut ek_owp: [u16; 256] = [0; 256];
+    let default = ptr::null_mut();
+    for d in ASSOCIATIONS {
+        let mut pk = class_key(d.progid);
+        let mut pk_ico = [0u16; 256];
+        let mut pk_open = [0u16; 256];
+        let mut pk_cmd = [0u16; 256];
+        let mut ek = class_key(d.ext);
+        let mut ek_owp = open_with_progids(ek.as_mut_ptr());
         let _ = swprintf!(
-            &raw mut pk as *mut u16,
-            256usize,
-            wide!("Software\\Classes\\%s"),
-            (*d).progid
-        );
-        let _ = swprintf!(
-            &raw mut pk_ico as *mut u16,
-            256usize,
-            wide!("%s\\DefaultIcon"),
-            &raw mut pk as *mut u16
-        );
-        let _ = swprintf!(
-            &raw mut pk_open as *mut u16,
-            256usize,
-            wide!("%s\\shell\\open"),
-            &raw mut pk as *mut u16
-        );
-        let _ = swprintf!(
-            &raw mut pk_cmd as *mut u16,
-            256usize,
-            wide!("%s\\command"),
-            &raw mut pk_open as *mut u16
-        );
-        let _ = swprintf!(
-            &raw mut ek as *mut u16,
-            256usize,
-            wide!("Software\\Classes\\%s"),
-            (*d).ext
-        );
-        let _ = swprintf!(
-            &raw mut ek_owp as *mut u16,
-            256usize,
-            wide!("%s\\OpenWithProgids"),
-            &raw mut ek as *mut u16
-        );
-        fmt_icon_ref(
-            exe_path,
-            (*d).icon_idx,
-            icon_ref.as_mut_ptr(),
-            (MAX_PATH * 2 + 16) as usize,
-        );
-        if !reg_set_str(
-            18446744071562067969usize as *mut HKEY__,
-            pk.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
-            (*d).desc,
-        ) || !reg_set_str(
-            18446744071562067969usize as *mut HKEY__,
             pk_ico.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
-            icon_ref.as_mut_ptr(),
-        ) || !reg_set_str(
-            18446744071562067969usize as *mut HKEY__,
+            pk_ico.len(),
+            wide!("%s\\DefaultIcon"),
+            pk.as_mut_ptr()
+        );
+        let _ = swprintf!(
             pk_open.as_mut_ptr(),
-            wide!("FriendlyAppName"),
-            wide!("KRAM Archiver"),
-        ) || !reg_set_str(
-            18446744071562067969usize as *mut HKEY__,
+            pk_open.len(),
+            wide!("%s\\shell\\open"),
+            pk.as_mut_ptr()
+        );
+        let _ = swprintf!(
             pk_cmd.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
-            open_cmd.as_mut_ptr(),
-        ) || !reg_set_str(
-            18446744071562067969usize as *mut HKEY__,
-            ek.as_mut_ptr(),
-            ptr::null_mut::<u16>(),
-            (*d).progid,
-        ) || !reg_set_none(
-            18446744071562067969usize as *mut HKEY__,
-            ek_owp.as_mut_ptr(),
-            (*d).progid,
-        ) {
+            pk_cmd.len(),
+            wide!("%s\\command"),
+            pk_open.as_mut_ptr()
+        );
+        fmt_icon_ref(exe_path, d.icon_idx, icon_ref.as_mut_ptr(), icon_ref.len());
+        if !reg_set_str(root, pk.as_mut_ptr(), default, d.desc)
+            || !reg_set_str(root, pk_ico.as_mut_ptr(), default, icon_ref.as_mut_ptr())
+            || !reg_set_str(
+                root,
+                pk_open.as_mut_ptr(),
+                wide!("FriendlyAppName"),
+                wide!("KRAM Archiver"),
+            )
+            || !reg_set_str(root, pk_cmd.as_mut_ptr(), default, open_cmd.as_mut_ptr())
+            || !reg_set_none(root, ek_owp.as_mut_ptr(), d.progid)
+        {
+            return false;
+        }
+        // Offer KRAM for ISO images without changing the Windows Mount handler
+        // or the user's preferred application, even on a fresh installation.
+        if d.mode != Association::OpenWithOnly
+            && !reg_set_str(root, ek.as_mut_ptr(), default, d.progid)
+        {
             return false;
         }
     }
-    // Register the program under its own name in Explorer's Open With list.
+
+    // Explorer uses the running client's executable name for Open with.
     if !reg_set_str(
-        18446744071562067969usize as *mut HKEY__,
+        root,
         open_with_key!(""),
         wide!("FriendlyAppName"),
         wide!("KRAM Archiver"),
     ) || !reg_set_str(
-        18446744071562067969usize as *mut HKEY__,
+        root,
         open_with_key!("\\DefaultIcon"),
-        ptr::null_mut::<u16>(),
+        default,
         app_icon.as_mut_ptr(),
     ) || !reg_set_str(
-        18446744071562067969usize as *mut HKEY__,
+        root,
         open_with_key!("\\shell\\open\\command"),
-        ptr::null_mut::<u16>(),
+        default,
         open_cmd.as_mut_ptr(),
     ) {
         return false;
     }
-    for i in 0..5 {
-        if !reg_set_str(
-            18446744071562067969usize as *mut HKEY__,
-            open_with_key!("\\SupportedTypes"),
-            (*(&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize)).ext,
-            wide!(""),
-        ) {
-            return false;
-        }
-    }
-    // Register Windows Default Apps capabilities (enables ms-settings:defaultapps?registeredAppUser=...)
+    let capabilities = wide!("Software\\KRAM\\Capabilities");
     if !reg_set_str(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\KRAM\\Capabilities"),
+        root,
+        capabilities,
         wide!("ApplicationName"),
         wide!("KRAM Archiver"),
     ) || !reg_set_str(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\KRAM\\Capabilities"),
+        root,
+        capabilities,
         wide!("ApplicationDescription"),
-        wide!("Multi-format lossless archiver (.kram, .krm, .zip, .rar, .arj)"),
+        wide!("Multi-format archiver and ISO disc image tool"),
     ) || !reg_set_str(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\KRAM\\Capabilities"),
+        root,
+        capabilities,
         wide!("ApplicationIcon"),
         app_icon.as_mut_ptr(),
     ) {
         return false;
     }
-    for i in 0..5 {
-        if !reg_set_str(
-            18446744071562067969usize as *mut HKEY__,
-            wide!("Software\\KRAM\\Capabilities\\FileAssociations"),
-            (*(&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize)).ext,
-            (*(&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize)).progid,
-        ) {
+    for d in ASSOCIATIONS {
+        if !reg_set_str(root, open_with_key!("\\SupportedTypes"), d.ext, wide!(""))
+            || !reg_set_str(
+                root,
+                wide!("Software\\KRAM\\Capabilities\\FileAssociations"),
+                d.ext,
+                d.progid,
+            )
+        {
             return false;
         }
     }
-    if !reg_set_str(
-        18446744071562067969usize as *mut HKEY__,
+    reg_set_str(
+        root,
         wide!("Software\\RegisteredApplications"),
         wide!("KRAM Archiver"),
-        wide!("Software\\KRAM\\Capabilities"),
-    ) {
-        return false;
-    }
-    true
+        capabilities,
+    )
 }
 
-unsafe fn unregister_all_file_associations() -> bool {
-    let mut ok: bool = true;
-    for i in 0..5 {
-        let d: *mut KramAssocDef =
-            (&raw mut k_assoc_defs as *mut KramAssocDef).wrapping_offset(i as isize);
-        let mut ek: [u16; 256] = [0; 256];
-        let mut ek_owp: [u16; 256] = [0; 256];
-        let _ = swprintf!(
-            &raw mut ek as *mut u16,
-            256usize,
-            wide!("Software\\Classes\\%s"),
-            (*d).ext
-        );
-        let _ = swprintf!(
-            &raw mut ek_owp as *mut u16,
-            256usize,
-            wide!("%s\\OpenWithProgids"),
-            &raw mut ek as *mut u16
-        );
-        if !reg_delete_value_ok(
-            18446744071562067969usize as *mut HKEY__,
-            ek_owp.as_mut_ptr(),
-            (*d).progid,
-        ) {
-            ok = false;
-        }
-        if reg_default_equals(
-            18446744071562067969usize as *mut HKEY__,
-            ek.as_mut_ptr(),
-            (*d).progid,
-        ) {
-            if i < 2 {
-                // Native KRAM extensions: remove full HKCU key
-                if !reg_delete_tree_ok(18446744071562067969usize as *mut HKEY__, ek.as_mut_ptr()) {
-                    ok = false;
-                }
+unsafe fn unregister_all_file_associations(root: *mut HKEY__) -> bool {
+    let mut ok = true;
+    for d in ASSOCIATIONS {
+        let mut ek = class_key(d.ext);
+        let mut ek_owp = open_with_progids(ek.as_mut_ptr());
+        ok &= reg_delete_value_ok(root, ek_owp.as_mut_ptr(), d.progid);
+        if d.mode != Association::OpenWithOnly
+            && reg_default_equals(root, ek.as_mut_ptr(), d.progid)
+        {
+            if d.mode == Association::Native {
+                ok &= reg_delete_tree_ok(root, ek.as_mut_ptr());
             } else {
-                // Shared extensions (.zip/.rar/.arj): only clear default value owned by KRAM
-                if !reg_delete_value_ok(
-                    18446744071562067969usize as *mut HKEY__,
-                    ek.as_mut_ptr(),
-                    ptr::null_mut::<u16>(),
-                ) {
-                    ok = false;
-                }
+                ok &= reg_delete_value_ok(root, ek.as_mut_ptr(), ptr::null_mut());
             }
         }
-        reg_delete_empty_key(
-            18446744071562067969usize as *mut HKEY__,
-            ek_owp.as_mut_ptr(),
-        );
-        reg_delete_empty_key(
-            18446744071562067969usize as *mut HKEY__,
-            ek.as_mut_ptr(),
-        );
+        reg_delete_empty_key(root, ek_owp.as_mut_ptr());
+        reg_delete_empty_key(root, ek.as_mut_ptr());
+        ok &= reg_delete_tree_ok(root, class_key(d.progid).as_mut_ptr());
     }
-    let mut progids: [*mut u16; 4] = [
-        wide!("Software\\Classes\\KRAM.Archive"),
-        wide!("Software\\Classes\\KRAM.ZIP"),
-        wide!("Software\\Classes\\KRAM.RAR"),
-        wide!("Software\\Classes\\KRAM.ARJ"),
-    ];
-    for i in 0..4 {
-        if !reg_delete_tree_ok(
-            18446744071562067969usize as *mut HKEY__,
-            *(&raw mut progids as *mut *mut u16).wrapping_offset(i as isize),
-        ) {
-            ok = false;
-        }
-    }
-    if !reg_delete_tree_ok(18446744071562067969usize as *mut HKEY__, open_with_key!("")) {
-        ok = false;
-    }
-    if !reg_delete_tree_ok(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\KRAM\\Capabilities"),
-    ) {
-        ok = false;
-    }
-    if !reg_delete_value_ok(
-        18446744071562067969usize as *mut HKEY__,
+    ok &= reg_delete_tree_ok(root, open_with_key!(""));
+    ok &= reg_delete_tree_ok(root, wide!("Software\\KRAM\\Capabilities"));
+    ok &= reg_delete_value_ok(
+        root,
         wide!("Software\\RegisteredApplications"),
         wide!("KRAM Archiver"),
-    ) {
-        ok = false;
-    }
+    );
     ok
 }
 
@@ -2745,6 +2670,125 @@ fn complete_paths_get_their_ordinary_form() {
             std::string::String::from_utf16_lossy(plain_path(&mut wide)),
             plain
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn iso_open_with_preserves_defaults_and_other_handlers() {
+    // Run the complete registration under a disposable subkey, never the
+    // real file associations of the account running the tests.
+    struct Sandbox(*mut HKEY__, std::vec::Vec<u16>);
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+                reg_delete_tree_ok(HKCU, self.1.as_mut_ptr());
+            }
+        }
+    }
+    let mut name: std::vec::Vec<u16> = format!("Software\\KRAM_AssocTest_{}\0", std::process::id())
+        .encode_utf16()
+        .collect();
+    let mut root = ptr::null_mut();
+    let mut created = 0;
+    unsafe {
+        assert_eq!(
+            RegCreateKeyExW(
+                HKCU,
+                name.as_mut_ptr(),
+                0,
+                ptr::null_mut(),
+                0,
+                0xf003f,
+                ptr::null_mut(),
+                &mut root,
+                &mut created
+            ),
+            0
+        );
+        assert_eq!(created, 1);
+        let _sandbox = Sandbox(root, name);
+        let iso = wide!("Software\\Classes\\.iso");
+        let others = wide!("Software\\Classes\\.iso\\OpenWithProgids");
+        let progid = wide!("Software\\Classes\\KRAM.ISO");
+        let command = wide!("Software\\Classes\\KRAM.ISO\\shell\\open\\command");
+        let exe = wide!("C:\\Test Folder\\KRAM\\kram.exe");
+        let expected = wide!("\"C:\\Test Folder\\KRAM\\kram.exe\" \"%1\"");
+        let get = |key, value| {
+            let mut buf = [0u16; 512];
+            reg_get_str(root, key, value, buf.as_mut_ptr(), buf.len()).then(|| {
+                let n = wcslen(buf.as_mut_ptr());
+                std::string::String::from_utf16_lossy(&buf[..n])
+            })
+        };
+        for existing in [false, true] {
+            if existing {
+                assert!(reg_set_str(root, iso, ptr::null_mut(), wide!("Other.ISO")));
+                assert!(reg_set_str(root, others, wide!("Other.ISO"), wide!("")));
+            }
+            for _ in 0..2 {
+                assert!(register_all_file_associations(root, exe));
+                assert_eq!(
+                    get(iso, ptr::null_mut()).as_deref(),
+                    existing.then_some("Other.ISO")
+                );
+                assert!(reg_default_equals(root, command, expected));
+                assert!(reg_default_equals(
+                    root,
+                    open_with_key!("\\shell\\open\\command"),
+                    expected
+                ));
+                assert_eq!(
+                    get(open_with_key!("\\SupportedTypes"), wide!(".iso")).as_deref(),
+                    Some("")
+                );
+                assert_eq!(
+                    get(
+                        wide!("Software\\KRAM\\Capabilities\\FileAssociations"),
+                        wide!(".iso")
+                    )
+                    .as_deref(),
+                    Some("KRAM.ISO")
+                );
+                assert!(reg_default_equals(
+                    root,
+                    wide!("Software\\Classes\\.krm"),
+                    wide!("KRAM.Archive")
+                ));
+                assert!(reg_default_equals(
+                    root,
+                    wide!("Software\\Classes\\.zip"),
+                    wide!("KRAM.ZIP")
+                ));
+                let mut handlers = ptr::null_mut();
+                assert_eq!(RegOpenKeyExW(root, others, 0, 1, &mut handlers), 0);
+                let (mut kind, mut bytes) = (u32::MAX, u32::MAX);
+                let rc = RegQueryValueExW(
+                    handlers,
+                    wide!("KRAM.ISO"),
+                    ptr::null_mut(),
+                    &mut kind,
+                    ptr::null_mut(),
+                    &mut bytes,
+                );
+                RegCloseKey(handlers);
+                assert_eq!((rc, kind, bytes), (0, 0, 0));
+            }
+            assert!(unregister_all_file_associations(root));
+            assert!(!reg_key_exists(root, progid));
+            assert!(!reg_key_exists(root, open_with_key!("")));
+            assert!(!reg_key_exists(root, wide!("Software\\KRAM\\Capabilities")));
+            assert_eq!(reg_key_exists(root, iso), existing);
+            assert_eq!(
+                get(iso, ptr::null_mut()).as_deref(),
+                existing.then_some("Other.ISO")
+            );
+            assert_eq!(
+                get(others, wide!("Other.ISO")).as_deref(),
+                existing.then_some("")
+            );
+        }
     }
 }
 
@@ -2912,7 +2956,7 @@ pub(crate) unsafe fn gui_shell_open_default_apps(owner: *mut HWND__) -> bool {
         (MAX_PATH * 2) as u32,
     ) > 0u32
     {
-        register_all_file_associations(exe_path.as_mut_ptr());
+        register_all_file_associations(HKCU, exe_path.as_mut_ptr());
         SHChangeNotify(
             134217728,
             0u32,
@@ -3053,23 +3097,10 @@ pub(crate) unsafe fn gui_shell_get_status(out: *mut GuiShellStatus) {
     {
         (*out).classic_menu = true;
     }
-    // Check whether KRAM ProgIDs / Default Apps capabilities exist in HKCU
-    (*out).assoc_registered = reg_key_exists(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\KRAM.Archive"),
-    ) || reg_key_exists(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\KRAM.ZIP"),
-    ) || reg_key_exists(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\KRAM.RAR"),
-    ) || reg_key_exists(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\Classes\\KRAM.ARJ"),
-    ) || reg_key_exists(
-        18446744071562067969usize as *mut HKEY__,
-        wide!("Software\\KRAM\\Capabilities"),
-    );
+    (*out).assoc_registered = reg_key_exists(HKCU, wide!("Software\\KRAM\\Capabilities"))
+        || ASSOCIATIONS
+            .into_iter()
+            .any(|d| reg_key_exists(HKCU, class_key(d.progid).as_mut_ptr()));
     // Check actual effective default handlers reported by Windows
     (*out).krm_assoc = is_ext_effective_kram(wide!(".kram"), wide!("KRAM.Archive"))
         && is_ext_effective_kram(wide!(".krm"), wide!("KRAM.Archive"));
@@ -3186,8 +3217,8 @@ pub(crate) unsafe fn gui_shell_register(err_buf: *mut i8, err_cap: usize) -> boo
         }
         return false;
     }
-    // 2. Archive file associations (.kram/.krm/.zip/.rar/.arj) + Windows Default Apps registration
-    if !register_all_file_associations(exe_path.as_mut_ptr()) {
+    // 2. Archive file associations, Open with and Windows Default Apps.
+    if !register_all_file_associations(HKCU, exe_path.as_mut_ptr()) {
         if !err_buf.is_null() {
             snprintf!(
                 err_buf,
@@ -3334,7 +3365,7 @@ pub(crate) unsafe fn gui_shell_unregister_ex(
     }
     let mut assoc_ok: bool = true;
     if remove_krm_assoc {
-        assoc_ok = unregister_all_file_associations();
+        assoc_ok = unregister_all_file_associations(HKCU);
     }
     let mut appx_ok: bool = true;
     let mut appx_err: [i8; 256] = [0; 256];

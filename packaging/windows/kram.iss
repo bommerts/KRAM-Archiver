@@ -51,7 +51,7 @@ DisableProgramGroupPage=auto
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "shellmenu";   Description: "Install Windows Explorer right-click context menus && .kram/.krm file associations"; GroupDescription: "Windows Integration:"
+Name: "shellmenu";   Description: "Add Explorer menus, archive associations and Open with for ISO files"; GroupDescription: "Windows Integration:"
 Name: "addpath";     Description: "Add KRAM CLI (kram.exe) to PATH"; GroupDescription: "Windows Integration:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
