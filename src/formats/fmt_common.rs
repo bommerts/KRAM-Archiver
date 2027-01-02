@@ -719,6 +719,7 @@ pub(crate) unsafe fn arc_fmt_name(fmt: i32) -> *mut i8 {
         ARC_FMT_ARJ => {
             cstr!("ARJ (.arj)")
         }
+        ARC_FMT_ISO => cstr!("ISO (.iso)"),
         _ => {
             cstr!("AUTO")
         }
@@ -741,10 +742,16 @@ pub(crate) unsafe fn arc_fmt_parse(name: *mut i8) -> i32 {
     if _stricmp(name, cstr!("arj")) == 0 {
         return ARC_FMT_ARJ;
     }
+    if _stricmp(name, cstr!("iso")) == 0 {
+        return ARC_FMT_ISO;
+    }
     ARC_FMT_AUTO
 }
 
 fn arc_fmt_from_ext_bytes(ext: &[u8]) -> i32 {
+    if ext.eq_ignore_ascii_case(b"iso") {
+        return ARC_FMT_ISO;
+    }
     if ext.eq_ignore_ascii_case(b"zip")
         || ext.eq_ignore_ascii_case(b"docx")
         || ext.eq_ignore_ascii_case(b"xlsx")
@@ -841,6 +848,14 @@ unsafe fn detect_magic(fp: *mut _iobuf) -> i32 {
     if n >= 4usize && hdr[0] as i32 == 96 && hdr[1] as i32 == 234 {
         return ARC_FMT_ARJ;
     }
+    // Disc images reserve the first 16 sectors for system and boot data.
+    if n == hdr.len()
+        && _fseeki64(fp, 16 * 2048, 0) == 0
+        && fread(hdr.as_mut_ptr().cast(), 1, 7, fp) == 7
+        && iso_signature(&hdr[..7])
+    {
+        return ARC_FMT_ISO;
+    }
     ARC_FMT_AUTO
 }
 
@@ -848,28 +863,42 @@ unsafe fn detect_format(path: *mut i8, fp: *mut _iobuf) -> i32 {
     if fp.is_null() {
         return ARC_FMT_AUTO;
     }
-    let fmt = detect_magic(fp);
-    if fmt != ARC_FMT_AUTO {
-        return fmt;
-    }
-    // For later raw-split parts (.002+), inspect part .001's magic bytes.
+    // A later part can start with arbitrary file data. Identify the set by
+    // its first part, including ISO descriptors beyond a small first volume.
     if !path.is_null() {
         let bytes = core::ffi::CStr::from_ptr(path).to_bytes();
         if let Some((dot, width)) = kram_split_parse(bytes) {
-            let first = kram_split_part_name(&bytes[..dot], 1, width);
-            if first.as_slice() != bytes {
-                if let Ok(cs) = CString::new(first) {
-                    let fp1 = kram_open_read(cs.as_ptr().cast_mut());
-                    if !fp1.is_null() {
-                        let f1 = detect_magic(fp1);
-                        fclose(fp1);
-                        if f1 != ARC_FMT_AUTO {
-                            return f1;
-                        }
-                    }
+            let prefix = &bytes[..dot];
+            let first = kram_split_part_name(prefix, 1, width);
+            let first_file = if first == bytes {
+                fp
+            } else {
+                CString::new(first)
+                    .map_or(ptr::null_mut(), |p| kram_open_read(p.as_ptr().cast_mut()))
+            };
+            if !first_file.is_null() {
+                let first_fmt = detect_magic(first_file);
+                let small = _fseeki64(first_file, 0, 2) == 0 && _ftelli64(first_file) < 32775;
+                if first_file != fp {
+                    fclose(first_file);
+                }
+                if first_fmt != ARC_FMT_AUTO {
+                    return first_fmt;
+                }
+                if arc_fmt_from_ext(path) == ARC_FMT_ISO
+                    || small && iso_split_signature(prefix, width)
+                {
+                    return ARC_FMT_ISO;
+                }
+                if first_file == fp {
+                    return arc_fmt_from_ext(path);
                 }
             }
         }
+    }
+    let fmt = detect_magic(fp);
+    if fmt != ARC_FMT_AUTO {
+        return fmt;
     }
     // Fallback to extension if SFX/prefixed or later split volume
     arc_fmt_from_ext(path)
@@ -2323,6 +2352,9 @@ pub(crate) unsafe fn kram_arc_pack(
     if fmt == ARC_FMT_AUTO {
         fmt = arc_fmt_from_ext(output_path);
     }
+    if fmt == ARC_FMT_ISO {
+        return kram_arc_pack_multi(&[input_path], output_path, fmt, mode, nopts, stats, quiet);
+    }
     kram_output_begin(output_path);
     kram_progress_report(0.0f64, cstr!("Scanning files..."));
     match fmt {
@@ -2360,6 +2392,7 @@ pub(crate) unsafe fn kram_arc_unpack(
         ARC_FMT_ZIP => zip_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_RAR => rar_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         ARC_FMT_ARJ => arj_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
+        ARC_FMT_ISO => iso_arc_unpack(archive_path, output_dir_or_null, stats, quiet),
         // Every readable file gets a format, if only from its extension.
         _ => {
             fprintf!(
@@ -2387,6 +2420,7 @@ pub(crate) unsafe fn kram_arc_info(archive_path: *mut i8) -> bool {
         ARC_FMT_ZIP => zip_arc_info(archive_path),
         ARC_FMT_RAR => rar_arc_info(archive_path),
         ARC_FMT_ARJ => arj_arc_info(archive_path),
+        ARC_FMT_ISO => iso_arc_info(archive_path),
         _ => {
             fprintf!(
                 error_stream(),
@@ -2435,6 +2469,7 @@ pub(crate) unsafe fn kram_arc_list(archive_path: *mut i8, out: *mut KramArcListi
         ARC_FMT_ZIP => zip_arc_list(archive_path, out),
         ARC_FMT_RAR => rar_arc_list(archive_path, out),
         ARC_FMT_ARJ => arj_arc_list(archive_path, out),
+        ARC_FMT_ISO => iso_arc_list(archive_path, out),
         _ => false,
     };
     (*out).stamp = stamp.unwrap_or_default();
@@ -2453,6 +2488,7 @@ pub(crate) unsafe fn kram_arc_extract_one(
         ARC_FMT_ZIP => zip_arc_extract_one(archive_path, entry_path, out),
         ARC_FMT_RAR => rar_arc_extract_one(archive_path, entry_path, out),
         ARC_FMT_ARJ => arj_arc_extract_one(archive_path, entry_path, out),
+        ARC_FMT_ISO => iso_arc_extract_one(archive_path, entry_path, ptr::null(), out),
         _ => false,
     }
 }
@@ -2494,6 +2530,7 @@ unsafe fn pack_inputs(
         ARC_FMT_ZIP => zip_arc_pack_list(fl, output_path, mode, stats, quiet),
         ARC_FMT_RAR => rar_arc_pack_list(fl, output_path, mode, stats, quiet),
         ARC_FMT_ARJ => arj_arc_pack_list(fl, output_path, mode, stats, quiet),
+        ARC_FMT_ISO => iso_arc_pack_list(fl, output_path, stats, quiet),
         _ => kram_pack_list(fl, output_path, mode, nopts, stats, quiet),
     }
 }
@@ -2995,7 +3032,12 @@ mod split_create_tests {
                 "{label}: kram_arc_list failed on {}",
                 arc_path.display()
             );
-            assert_eq!(lst.n_entries, files.len(), "{label}: entry count mismatch");
+            let entries = core::slice::from_raw_parts(lst.entries, lst.n_entries);
+            assert_eq!(
+                entries.iter().filter(|e| !e.is_dir).count(),
+                files.len(),
+                "{label}: entry count mismatch"
+            );
             kram_arc_listing_free(&raw mut lst);
 
             // Verify (in-memory)
@@ -3048,6 +3090,42 @@ mod split_create_tests {
         for (rel, expected) in files {
             let got = std::fs::read(out_dir.join(rel)).unwrap();
             assert_eq!(got, *expected, "{label}: unpacked bytes mismatch for {rel}");
+        }
+    }
+
+    #[test]
+    fn split_iso_detects_the_descriptor_across_volumes() {
+        let _guard = SplitGuard;
+        let tmp = TempDir::new("iso");
+        let src = tmp.0.join("src");
+        let files = make_payloads();
+        write_inputs(&src, &files);
+        for (name, limit) in [("image.iso", 4096), ("renamed", 32770)] {
+            let base = cpath(&tmp.0.join(name));
+            unsafe {
+                kram_split_set(limit);
+                assert!(kram_arc_pack(
+                    cpath(&src).as_ptr().cast_mut(),
+                    base.as_ptr().cast_mut(),
+                    ARC_FMT_ISO,
+                    MODE_BALANCED,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    true
+                ));
+                kram_split_set(0);
+            }
+            let part = tmp.0.join(std::format!("{name}.002"));
+            verify_and_roundtrip(&part, &tmp.0.join("out"), &files, name);
+            std::fs::remove_file(tmp.0.join(std::format!("{name}.003"))).unwrap();
+            unsafe {
+                assert!(!kram_arc_unpack(
+                    cpath(&part).as_ptr().cast_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    true
+                ));
+            }
         }
     }
 

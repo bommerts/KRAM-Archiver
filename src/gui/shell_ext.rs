@@ -16,7 +16,7 @@ pub(crate) struct KramEnum {
     pub(crate) lpVtbl: *mut IEnumExplorerCommandVtbl,
     pub(crate) r#ref: i32,
     pub(crate) index: u32,
-    pub(crate) cmds: [*mut IExplorerCommand; 12],
+    pub(crate) cmds: [*mut IExplorerCommand; CMD_CHILD_COUNT as usize],
 }
 
 #[repr(C)]
@@ -67,7 +67,8 @@ const CMD_ADD_KRM: i32 = 9;
 const CMD_ADD_ZIP: i32 = 10;
 const CMD_ADD_RAR: i32 = 11;
 const CMD_ADD_ARJ: i32 = 12;
-const CMD_CHILD_COUNT: i32 = 12;
+const CMD_ADD_ISO: i32 = 13;
+const CMD_CHILD_COUNT: i32 = 13;
 
 // Distinct canonical GUIDs per subcommand
 unsafe fn make_cmd_guid(cmd_id: i32) -> _GUID {
@@ -154,6 +155,7 @@ unsafe fn is_archive_path(path: *mut u16) -> bool {
         || has_ext_ci(path, wide!(".zip"))
         || has_ext_ci(path, wide!(".rar"))
         || has_ext_ci(path, wide!(".arj"))
+        || has_ext_ci(path, wide!(".iso"))
 }
 
 unsafe fn extract_stem_for_selection(
@@ -481,6 +483,14 @@ unsafe extern "C" fn Cmd_GetTitle(
                 &raw mut stem as *mut u16
             );
         }
+        CMD_ADD_ISO => {
+            let _ = swprintf!(
+                buf.as_mut_ptr(),
+                buf.len(),
+                wide!("Create \"%s.iso\""),
+                stem.as_mut_ptr()
+            );
+        }
         _ => {
             wcscpy(buf.as_mut_ptr(), wide!("KRAM"));
         }
@@ -513,7 +523,7 @@ unsafe extern "C" fn Cmd_GetIcon(
         CMD_ADD_KRM => {
             idx = 1;
         }
-        CMD_ADD_DIALOG => {
+        CMD_ADD_DIALOG | CMD_ADD_ISO => {
             idx = 2;
         }
         CMD_EXTRACT_DIALOG | CMD_EXTRACT_HERE | CMD_EXTRACT_FOLDER => {
@@ -623,7 +633,7 @@ unsafe extern "C" fn Cmd_GetState(
         CMD_ADD_DIALOG => {
             *pCmdState = ECS_ENABLED as u32;
         }
-        CMD_ADD_KRM | CMD_ADD_ZIP | CMD_ADD_RAR | CMD_ADD_ARJ => {
+        CMD_ADD_KRM | CMD_ADD_ZIP | CMD_ADD_RAR | CMD_ADD_ARJ | CMD_ADD_ISO => {
             *pCmdState = (if is_arc { ECS_HIDDEN } else { ECS_ENABLED }) as u32;
         }
         _ => {
@@ -687,6 +697,9 @@ unsafe extern "C" fn Cmd_Invoke(
         }
         CMD_ADD_ARJ => {
             launch_kramgui(wide!("--quick-pack"), wide!("arj"), psiItemArray);
+        }
+        CMD_ADD_ISO => {
+            launch_kramgui(wide!("--quick-pack"), wide!("iso"), psiItemArray);
         }
         _ => {}
     }
@@ -893,7 +906,7 @@ unsafe fn create_enum(ppEnum: *mut *mut IEnumExplorerCommand) -> i32 {
     (*e).r#ref = 1;
     (*e).index = 0u32;
     _InterlockedIncrement(&raw mut g_cDllRef);
-    static mut order: [i32; 12] = [
+    static mut order: [i32; CMD_CHILD_COUNT as usize] = [
         CMD_OPEN,
         CMD_EXTRACT_DIALOG,
         CMD_EXTRACT_HERE,
@@ -906,6 +919,7 @@ unsafe fn create_enum(ppEnum: *mut *mut IEnumExplorerCommand) -> i32 {
         CMD_ADD_ZIP,
         CMD_ADD_RAR,
         CMD_ADD_ARJ,
+        CMD_ADD_ISO,
     ];
     for i in 0..CMD_CHILD_COUNT {
         *(&raw mut (*e).cmds as *mut *mut IExplorerCommand).wrapping_offset(i as isize) =

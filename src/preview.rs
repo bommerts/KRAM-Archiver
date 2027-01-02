@@ -77,6 +77,7 @@ pub(crate) unsafe fn kram_preview_read(
         ARC_FMT_ZIP => zip_read_listed(path, &raw mut input, at, out),
         ARC_FMT_RAR => rar_read_listed(&mut s.solid, path, &raw mut input, &at.entry, out),
         ARC_FMT_ARJ => arj_read_listed(path, &raw mut input, &at.entry, out),
+        ARC_FMT_ISO => iso_read_listed(path, &mut input, &at.entry, out),
         _ => false,
     };
     kram_input_close(&raw mut input);
@@ -332,7 +333,7 @@ mod tests {
             ("a.txt", b"new text"),
             ("b.txt", b"no change"),
         ];
-        for fmt in FORMATS {
+        for fmt in FORMATS.into_iter().chain([ARC_FMT_ISO]) {
             for in_place in [false, true] {
                 unsafe {
                     let mut desktop = Desktop::new(fmt, &old);
@@ -416,6 +417,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn iso_preview_checks_crc_and_preserves_unicode() {
+        unsafe {
+            let name = "Café 東京.txt";
+            let mut desktop = Desktop::new(ARC_FMT_ISO, &[(name, b"hello"), ("zero", b"")]);
+            let i = desktop.find(name);
+            assert_eq!(desktop.read(i).unwrap(), b"hello");
+            assert_eq!(desktop.read(desktop.find("zero")).unwrap(), b"");
+            let mut image = fs::read(desktop.archive()).unwrap();
+            image[desktop.entries()[i].offset as usize] ^= 1;
+            desktop.rewrite(&image);
+            desktop.list();
+            assert!(desktop.read(i).is_none());
+        }
+    }
+
     // A solid block takes long to decode, so the next preview uses it again.
     #[test]
     fn decoded_blocks_stay_until_the_session_is_idle() {
@@ -453,7 +470,7 @@ mod tests {
 
     #[test]
     fn stopped_previews_can_start_again() {
-        for fmt in FORMATS {
+        for fmt in FORMATS.into_iter().chain([ARC_FMT_ISO]) {
             unsafe {
                 let mut desktop = Desktop::new(fmt, &[("a", b"first"), ("b", b"second")]);
                 let (a, b) = (desktop.find("a"), desktop.find("b"));

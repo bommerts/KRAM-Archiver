@@ -1,24 +1,24 @@
-# KRAM Archiver 1.5.0
+# KRAM Archiver 1.6.0
 
-KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives. Version 1.5.0 adds full multi-volume archive support: reading, listing, verifying, extracting, previewing and creating split archives across RAR4/RAR5, PKWARE Split ZIP, ARJ and KRAM (`.001`), via CLI `--split` / `-s` and the Windows Pack and Convert dialogs. Windows includes signed update manifests, and you can open existing KRAM v3 archives without converting them.
+KRAM creates, opens, verifies and converts KRAM, ZIP, RAR and ARJ archives and ISO disc images. Version 1.6.0 adds ISO support to the Windows desktop and the Windows and Linux command lines. Existing KRAM v3 archives still open directly.
 
 ## Downloads
 
 | Platform | Release file |
 | --- | --- |
-| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.5.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.5.0/KRAM-Setup-1.5.0-x64.exe) |
-| Debian or Ubuntu, amd64 | [kram_1.5.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.5.0/kram_1.5.0_amd64.deb) |
-| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.5.0/SHA256SUMS.txt) |
-| Signed Windows update manifest | [KRAM-Update-x64.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.5.0/KRAM-Update-x64.txt) |
+| Windows 10 or 11, x64 with AVX2 | [KRAM-Setup-1.6.0-x64.exe](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/KRAM-Setup-1.6.0-x64.exe) |
+| Debian or Ubuntu, amd64 | [kram_1.6.0_amd64.deb](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/kram_1.6.0_amd64.deb) |
+| SHA-256 checksums | [SHA256SUMS.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/SHA256SUMS.txt) |
+| Signed Windows update manifest | [KRAM-Update-x64.txt](https://github.com/bommerts/KRAM-Archiver/releases/download/v1.6.0/KRAM-Update-x64.txt) |
 
 **Windows** users can run the installer over the previous release. It keeps the same installation folder, Explorer integration and settings. Launch **KRAM Archiver** from Start or run `kramgui.exe`. Use `kram.exe` in a terminal. The installer offers Explorer commands, file associations, a PATH entry and a desktop shortcut.
 
-If you have 1.3.1 or earlier, download and run this installer manually once. The update manifest is signed. The installer itself has no Windows publisher signature. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.5.0-x64.exe` with the published SHA-256 checksum.
+If you have 1.3.1 or earlier, download and run this installer manually once. The update manifest is signed. The installer itself has no Windows publisher signature. Windows may show an unknown publisher warning. You can compare `Get-FileHash .\KRAM-Setup-1.6.0-x64.exe` with the published SHA-256 checksum.
 
 **Debian and Ubuntu** users can install the command line with the package manager.
 
 ```sh
-sudo apt install ./kram_1.5.0_amd64.deb
+sudo apt install ./kram_1.6.0_amd64.deb
 kram --version
 ```
 
@@ -56,6 +56,27 @@ With several archives, `unpack` puts each one in its own new subfolder, here `re
 Use Fast when time matters most. Max spends more CPU time searching for a smaller archive. Neural can use a supported NVIDIA GPU to compress text. If the stored result uses NeuralGPU, recovery requires a compatible GPU and the matching model. For an archive you must be able to open on a CPU alone, choose Fast, Balanced or Max.
 
 Before removing any originals, verify your archive and check the restored files. If extraction is interrupted, files that were already restored can remain in the destination. Kram represents files by their relative paths. Empty subfolders have no entries. Links and junctions inside a selection are rejected.
+
+## ISO disc images
+
+Open an `.iso` in KRAM to browse, preview or extract files without mounting the disc. Explorer integration adds KRAM commands and leaves Windows Mount available. To make a data disc, choose **ISO** in Pack or Convert, use an `.iso` destination, or specify `--format iso`.
+
+```sh
+kram info disc.iso
+kram verify disc.iso
+kram unpack disc.iso ./restored
+kram pack ./photos photos.iso
+kram convert photos.iso photos.zip
+kram convert backup.zip backup.iso --split 2G
+kram verify backup.iso.001
+```
+
+- KRAM reads ISO 9660, Joliet, Rock Ridge names and UDF images with a physical partition and optional metadata partition. It skips symbolic links and special files. Use a short destination folder on Windows if the image has deep paths.
+- New images are **uncompressed, non-bootable ISO 9660 data discs**. Joliet preserves Unicode names up to 103 UTF-16 units per component. Older readers may limit names to 64 units or show short aliases. Conversion copies regular files and omits boot records, permissions and empty folders. Keep the original ISO if you need a bootable disc.
+- Verification reads every regular file and checks the disc structure. KRAM also stores and checks CRC32 values for files in its own images. Without those checksums, a readable file can still contain changed data.
+- Keep numbered parts together. KRAM reads them as one image. Use a single file when you plan to mount the ISO.
+
+All five formats support split archives. Use `--split` or `-s` on the command line, or **Split into Volumes** in the Windows Pack and Convert dialogs.
 
 ## Memory and temporary space
 
@@ -98,7 +119,7 @@ Use `.\build.ps1 -Shared` to build the installer's split layout in the project r
 
 If clang-cl is available in the bin directory under `LLVM_HOME`, `%LOCALAPPDATA%\Programs\LLVM` or `%ProgramFiles%\LLVM`, the build uses it for liblzma, the zlib Deflate match search and selected Zstandard encoders. It uses MSVC for the rest of the native code. Without clang-cl, all native libraries use MSVC. The compiler choice affects throughput and binary sizes.
 
-To produce `dist/KRAM-Setup-1.5.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
+To produce `dist/KRAM-Setup-1.6.0-x64.exe`, use Inno Setup 6 and run `.\build.ps1 -Installer`. This command rebuilds the programs and checks their versions before packaging them.
 
 For a Windows release, run `.\build.ps1 -Installer -SignUpdate` under the Windows account holding the KRAM release key. Verify the final installer with `.\packaging\windows\update-manifest.ps1 -Verify`. Commit `dist/KRAM-Update-x64.txt` with the two packages and their updated `SHA256SUMS.txt`, then create and publish the release tag with all four files.
 
@@ -108,7 +129,7 @@ The target directory is Cargo's build cache. The script does not register Explor
 
 ## Test the Windows build
 
-The comparison examples assume a separate folder containing the baseline programs and a sample corpus. You can substitute your own paths. The regular tests exercise all four formats, damaged input, Unicode names, duplicate files, parallel work, conversion and refusal to replace existing files. The optional large test writes a file over 4 GiB. Allow at least 12 GiB free. The GPU test checks for actual neural output and exact recovery, including the error shown without the model.
+The comparison examples assume a separate folder containing the baseline programs and a sample corpus. You can substitute your own paths. The regular tests exercise all five formats, damaged input, Unicode names, duplicate files, parallel work, conversion and refusal to replace existing files. The optional large test writes a file over 4 GiB. Allow at least 12 GiB free. The GPU test checks for actual neural output and exact recovery, including the error shown without the model.
 
 ```powershell
 cargo test --release --locked --bin kram --features standalone
@@ -123,7 +144,7 @@ The comparison uses a warm file cache, reverses the run order each time and incl
 
 Use `-Mode fast`, `-Mode max` or `-Mode neural` to change compression. For neural tests use a text file and a local model. Use `-Format zip`, `-Format rar` or `-Format arj` to measure other formats. The total counts the shared engine once. Add `-Strict` to fail the run if a median time, a median memory peak, a comparable binary size or the total size exceeds the baseline. `-AsObject` returns the raw samples as well as medians.
 
-The desktop test needs 64-bit PowerShell 7.4 or newer. It generates a temporary ZIP with 25,000 entries, opens each build in a hidden window, checks the list length and closes that window. It discards one warm-up per build and alternates the order for ten measured runs. Add `-Sort` to time four clicks on the Name column per run and verify that the preview changes with the order. If automatic updates are enabled, the test uses a short timeout to finish before an update check. Use `-Files 1000` if the list takes too long to load.
+The desktop test needs 64-bit PowerShell 7.4 or newer. In combined mode it also checks an ISO with the same files outside the timed runs. It generates a temporary ZIP with 25,000 entries, opens each build in a hidden window, checks the list length and closes that window. It discards one warm-up per build and alternates the order for ten measured runs. Add `-Sort` to time four clicks on the Name column per run and verify that the preview changes with the order. If automatic updates are enabled, the test uses a short timeout to finish before an update check. Use `-Files 1000` if the list takes too long to load.
 
 `tests/installer.ps1` and `tests/package.sh` test the finished packages in `dist` on a throwaway machine because they replace and remove the installed KRAM.
 
@@ -179,7 +200,7 @@ make test
 make deb
 ```
 
-The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.5.0_amd64.deb`.
+The build creates `kram` at the repository root. The `make deb` target packages that same CLI as `dist/kram_1.6.0_amd64.deb`.
 
 ## Source layout
 

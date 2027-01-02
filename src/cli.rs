@@ -94,15 +94,17 @@ fn usage() {
     const GUI: &CStr = c"";
     unsafe {
         printf!(cstr!("KRAM v%s (Lossless Multi-Format Archiver + Direct CUDA Neural Engine)\n\
-            Formats: .kram / .krm (KRAM), .zip (ZIP/ZIP64), .rar (RAR5/RAR4), .arj (ARJ)\n\n\
-            Usage:\n  kram pack <input> <output.kram|.krm|.zip|.rar|.arj> [--format kram|krm|zip|rar|arj] [--mode fast|balanced|max|neural] [--split <size>] [--model Qwen/Qwen2.5-0.5B|1.5B|3B] [--fp8|--bf16] [--ctx 512|1024]\n  \
+            Formats: .kram / .krm (KRAM), .zip (ZIP/ZIP64), .rar (RAR5/RAR4), .arj (ARJ), .iso (disc image)\n\n\
+            Usage:\n  kram pack <input> <output.kram|.krm|.zip|.rar|.arj|.iso> [--format kram|krm|zip|rar|arj|iso] [--mode fast|balanced|max|neural] [--split <size>] [--model Qwen/Qwen2.5-0.5B|1.5B|3B] [--fp8|--bf16] [--ctx 512|1024]\n  \
             kram unpack <archive> ... <output_dir>\n  \
             kram verify <archive> ...\n  \
             kram info <archive> ...   (alias: list)\n  \
-            kram convert <in_archive> <out_archive> [--format kram|krm|zip|rar|arj] [--mode ...] [--split <size>]\n\
+            kram convert <in_archive> <out_archive> [--format kram|krm|zip|rar|arj|iso] [--mode ...] [--split <size>]\n\
             %s  kram bench [corpus_dir] [--modes fast,balanced,max,neural] [--model ...] [--fp8|--bf16] [--ctx 512|1024]\n  \
             kram --version\n\n\
             --split <size> (or -s <size>) splits output into volumes (e.g. 100M, 2G, 4.7G; minimum 4K).\n\
+            ISO output is an uncompressed, non-bootable ISO 9660 data disc with Joliet names.\n\
+            ISO verification checks structure, file readability and available checksums.\n\
             unpack, verify and info take one or more archives, also as a pattern such as *.zip.\n\
             unpack puts one archive straight into the folder. With more, each gets its own new subfolder.\n\n\
             Restoring neural data requires a compatible NVIDIA GPU and the matching model.\n\

@@ -1,3 +1,11 @@
+kram-archiver (1.6.0) unstable; urgency=medium
+
+  * Browse, extract and verify ISO 9660, Joliet, Rock Ridge and UDF data images.
+  * Create uncompressed ISO 9660 data discs with Unicode names, file checksums
+    and optional split volumes. Convert between ISO and other archive formats.
+
+ -- KRAM Contributors <noreply@github.com>  Sat, 02 Jan 2027 11:21:45 -0500
+
 kram-archiver (1.5.0) unstable; urgency=medium
 
   * Add multi-volume archive reading, listing, verification, extraction, conversion, and preview support for RAR4/RAR5, PKWARE Split ZIP, ARJ, and raw split sets (.001/.002/...).

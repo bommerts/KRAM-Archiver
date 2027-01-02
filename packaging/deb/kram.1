@@ -1,6 +1,6 @@
-.TH KRAM 1 "2026" "KRAM 1.5.0" "User Commands"
+.TH KRAM 1 "2027" "KRAM 1.6.0" "User Commands"
 .SH NAME
-kram \- multi-format lossless archiver (.kram, .krm, .zip, .rar, .arj)
+kram \- multi-format archiver and ISO disc image tool
 .SH SYNOPSIS
 .B kram
 .I command
@@ -11,16 +11,16 @@ is a bit-for-bit lossless compression and archive tool.
 It supports the native KRAM format (\fB.kram\fR and \fB.krm\fR) using semantic
 domain transforms, FastCDC/BLAKE3 deduplication, Zstd, LZMA2, rANS, and optional
 CUDA neural compression, as well as native ZIP/ZIP64 (\fB.zip\fR), RAR5/RAR4
-(\fB.rar\fR), and ARJ (\fB.arj\fR).
+(\fB.rar\fR), ARJ (\fB.arj\fR) and ISO disc images (\fB.iso\fR).
 .SH COMMANDS
 .TP
-.B pack \fIinput output\fR [\fB--format\fR kram|krm|zip|rar|arj] [\fB--mode\fR fast|balanced|max|neural] [\fB--split\fR \fIsize\fR]
+.B pack \fIinput output\fR [\fB--format\fR kram|krm|zip|rar|arj|iso] [\fB--mode\fR fast|balanced|max|neural] [\fB--split\fR \fIsize\fR]
 Create an archive from a file or directory.
 Restoring or verifying neural data requires a compatible NVIDIA GPU and the matching model.
 Use \fB--mode max\fR for CPU-only recovery.
 .TP
 .B unpack \fIarchive\fR ... \fIoutput_dir\fR
-Extract and checksum-verify all entries from an archive (alias: \fBextract\fR).
+Extract files and check available checksums (alias: \fBextract\fR).
 With several archives, each one goes into its own new subfolder of
 \fIoutput_dir\fR, named after the archive without its extension.
 .TP
@@ -31,13 +31,24 @@ Verify archive integrity without writing files (alias: \fBtest\fR).
 List archive contents, sizes, ratios, and semantic buckets (alias: \fBlist\fR).
 .TP
 .B convert \fIin_archive out_archive\fR [\fB--format\fR ...] [\fB--mode\fR ...] [\fB--split\fR \fIsize\fR]
-Convert between supported archive formats (.kram, .krm, .zip, .rar, .arj).
+Convert between supported archive formats (.kram, .krm, .zip, .rar, .arj, .iso).
 .TP
 .B --version
 Display the installed KRAM version.
 .PP
 With several archives, a failure does not stop the others. The exit status is 0
 only if all of them succeeded.
+.SH ISO DISC IMAGES
+Open ISO 9660, Joliet, Rock Ridge and UDF images with a physical partition
+and an optional metadata partition.
+Extraction skips symbolic links and special files.
+KRAM checks the disc structure and reads each file during verification.
+Images written by KRAM also carry file CRC32 checksums.
+.PP
+Packing or converting to ISO creates an uncompressed, non-bootable ISO 9660
+data disc with Joliet names. Compression modes have no effect.
+Conversion keeps regular files and omits boot records, permissions and empty folders.
+Use \fB\-\-split\fR to create numbered parts. Keep them together when reading.
 .SH EXAMPLES
 .EX
 kram pack ./project backup.kram --mode max
@@ -45,6 +56,10 @@ kram verify backup.kram
 kram verify backups/*.kram
 kram unpack backup.kram ./restored
 kram convert legacy.zip shrunk.kram --mode max
+kram pack ./project project.iso
+kram info project.iso
+kram unpack project.iso ./files
+kram convert project.iso project.zip
 .EE
 .SH AUTHOR
 KRAM Contributors <https://github.com/bommerts/KRAM-Archiver>

@@ -24,7 +24,7 @@ test: kram
 	printf 'Hello KRAM archiver on Linux!\n%.0s' $$(seq 1 200) > "$$TMP/src/prose.txt"; \
 	printf '{"id":1,"name":"alpha","v":100}\n{"id":2,"name":"beta","v":101}\n' > "$$TMP/src/sub/data.ndjson"; \
 	./kram --version; \
-	for ext in kram krm zip rar arj; do \
+	for ext in kram krm zip rar arj iso; do \
 		./kram pack "$$TMP/src" "$$TMP/test.$$ext" --mode balanced; \
 		./kram verify "$$TMP/test.$$ext"; \
 		./kram info "$$TMP/test.$$ext" > /dev/null; \

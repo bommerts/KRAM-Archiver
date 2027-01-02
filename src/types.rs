@@ -169,6 +169,8 @@ pub(crate) struct KramUnpackStats {
     pub(crate) total_raw_bytes: u64,
     pub(crate) elapsed_sec: f64,
     pub(crate) neural_decode_failed: bool,
+    pub(crate) structure_only: bool,
+    pub(crate) skipped: u32,
 }
 
 #[repr(C)]
@@ -225,7 +227,7 @@ pub(crate) struct KramListEntry {
     pub(crate) raw_size: u64,
     pub(crate) packed_size: u64,
     // Where the entry is. This is its number in a KRAM manifest, the local
-    // header in a ZIP, and the packed data in a RAR or ARJ.
+    // header in a ZIP, the packed data in a RAR or ARJ, or a disc byte offset.
     pub(crate) offset: u64,
     // The remaining header fields of a ZIP, RAR or ARJ entry.
     pub(crate) how: u32,
@@ -467,5 +469,7 @@ pub(crate) const ARC_FMT_KRM: i32 = 1;
 pub(crate) const ARC_FMT_ZIP: i32 = 2;
 pub(crate) const ARC_FMT_RAR: i32 = 3;
 pub(crate) const ARC_FMT_ARJ: i32 = 4;
+pub(crate) const ARC_FMT_ISO: i32 = 5;
+pub(crate) const ISO_HAS_CRC: u32 = 1;
 
 pub(crate) const KRAM_HEADER_WINDOW: i32 = 65600;

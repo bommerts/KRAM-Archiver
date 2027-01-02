@@ -77,7 +77,7 @@ try {
     [IO.File]::WriteAllText("$src/$unicode", 'UTF-8')
     # RGB fixture with scanlines split across two IDAT chunks.
     [IO.File]::WriteAllBytes("$src/pixels.png", [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAZElEQVR4nO3PA0IeAACA0T/btm3b5pbtFpdtG8tctm1drSN0ge/d4AkEQsIiomLiEpJS0jKycvIKikrKKqpq6hqaWto6unr6BoZGxiamZuYWllbWNrZ29g6OTs4urm7uHp5e3j6+fv4BfbXPkQAAAL5JREFUgUHBIaFh4RGRUdExsXHxv34nJCYlp6SmpWdkZmXn5OblFxQWFf8pKS0rr6j8W1VdU1tX39DY1NzS2tbe0dnV3dPb1z8wODQ8Mjo2PjE5Nf1vZnZufmFxaXlldW39/8bm1vbO7t7+weHR8cnp2fnF5dX1ze3d/cPj0/PL69v7x+eXgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECBAgAABAgQIECDwU+AbY8rpANhwGpUAAAAASUVORK5CYII='))
-    foreach ($ext in 'kram','zip','rar','arj') {
+    foreach ($ext in 'kram','zip','rar','arj','iso') {
         $archive = "$root/sample.$ext"
         $dest = "$root/out-$ext"
         Invoke-KramTest @('pack', $src, $archive, '--mode', 'balanced')
@@ -104,13 +104,34 @@ try {
         if ($message -notmatch 'invalid') { throw "Expected a damaged $ext archive. $message" }
     }
 
+    # Check real disc descriptors, conversion in both directions and detection
+    # without a .iso suffix. Data damage must fail before publishing the file.
+    $image = [IO.File]::ReadAllBytes("$root/sample.iso")
+    if ([Text.Encoding]::ASCII.GetString($image, 32769, 5) -ne 'CD001' -or
+        [Text.Encoding]::ASCII.GetString($image, 17 * 2048 + 88, 3) -ne '%/E') {
+        throw 'Expected ISO 9660 and Joliet descriptors.'
+    }
+    $null = Invoke-KramTest @('convert', "$root/sample.zip", "$root/converted.disc", '--format', 'iso')
+    $null = Invoke-KramTest @('convert', "$root/converted.disc", "$root/from-iso.zip")
+    $null = Invoke-KramTest @('unpack', "$root/from-iso.zip", "$root/from-iso")
+    foreach ($name in 'empty','sub/quotes.xml','pixels.png',$unicode) {
+        Assert-SameFile "$src/$name" "$root/from-iso/$name"
+    }
+    $at = [Text.Encoding]::ASCII.GetString($image).IndexOf('<data>', [StringComparison]::Ordinal)
+    if ($at -lt 0) { throw 'Expected uncompressed ISO file data.' }
+    $image[$at] = $image[$at] -bxor 1
+    [IO.File]::WriteAllBytes("$root/damaged.iso", $image)
+    $null = Invoke-KramTest @('verify', "$root/damaged.iso") 1
+    $null = Invoke-KramTest @('unpack', "$root/damaged.iso", "$root/failed-iso") 1
+    if (Test-Path -LiteralPath "$root/failed-iso/sub/quotes.xml") { throw 'Published a damaged ISO file.' }
+
     # One archive prints one line, as before. With several, each result has a
     # name, a failure does not stop the rest, and only full success returns 0.
     $text = Invoke-KramTest @('verify', "$root/sample.zip")
     if ($text -notmatch '^Verified ZIP 4/4 files \(\d+\.\d\d MB\) in \d+\.\d\ds \(\d+\.\d MB/s\)$') {
         throw "The output for one archive has changed: $text"
     }
-    $all = foreach ($ext in 'kram','zip','rar','arj') { "$root/sample.$ext" }
+    $all = foreach ($ext in 'kram','zip','rar','arj','iso') { "$root/sample.$ext" }
     $text = Invoke-KramTest (@('verify') + $all)
     $list = Invoke-KramTest (@('info') + $all)
     foreach ($archive in $all) {
@@ -118,7 +139,7 @@ try {
             throw "Skipped $archive. $text $list"
         }
     }
-    if (!$text.EndsWith('Verified 4 of 4 archives, 0 failed') -or !$list.EndsWith('Listed 4 of 4 archives, 0 failed')) {
+    if (!$text.EndsWith('Verified 5 of 5 archives, 0 failed') -or !$list.EndsWith('Listed 5 of 5 archives, 0 failed')) {
         throw "Wrong summary. $text $list"
     }
     $data = [IO.File]::ReadAllBytes("$root/sample.arj")
@@ -1231,7 +1252,7 @@ public static extern bool GetProcessIoCounters(IntPtr process, [Out] ulong[] cou
         if (Test-Path "$root/busy.krm") { throw 'Unreadable files produced an archive' }
         # Stop each packer once it writes. Windows then removes what it wrote.
         $killed = New-Item -ItemType Directory -Path "$root/killed"
-        foreach ($ext in 'krm','zip','rar','arj') {
+        foreach ($ext in 'krm','zip','rar','arj','iso') {
             $archive = "$killed/many.$ext"
             $process = Start-Process $exe 'pack', "`"$many`"", "`"$archive`"", '--mode', 'max' -NoNewWindow -PassThru -RedirectStandardOutput NUL
             while (!$process.HasExited -and !$killed.GetFiles('.kram-*')) { }
@@ -1248,6 +1269,12 @@ public static extern bool GetProcessIoCounters(IntPtr process, [Out] ulong[] cou
             if (Test-Path $archive) { Invoke-KramTest @('verify', $archive) }
         }
     }
+    Invoke-KramTest @('pack', $many, "$root/many.iso")
+    Invoke-KramTest @('unpack', "$root/many.iso", "$root/iso-many")
+    foreach ($name in 'large.bin','99.txt','tail.txt') {
+        Assert-SameFile "$many/$name" "$root/iso-many/$name"
+    }
+    Remove-Item -LiteralPath "$root/many.iso", "$root/iso-many/large.bin"
     Invoke-KramTest @('pack', $many, "$root/blocks.krm", '--mode', 'fast')
     Invoke-KramTest @('unpack', "$root/blocks.krm", "$root/blocks")
     Assert-SameFile "$many/large.bin" "$root/blocks/large.bin"

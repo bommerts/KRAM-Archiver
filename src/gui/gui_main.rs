@@ -123,7 +123,7 @@ pub(crate) struct MainState {
     pub(crate) nav_hover: i32,
     pub(crate) rc_addr_box: tagRECT,
     pub(crate) rc_filter_box: tagRECT,
-    pub(crate) insp_quick_rc: [tagRECT; 4],
+    pub(crate) insp_quick_rc: [tagRECT; 5],
     pub(crate) insp_quick_hover: i32,
     pub(crate) show_sidebar: bool,
     pub(crate) show_inspector: bool,
@@ -244,6 +244,14 @@ const IDM_OPEN_ITEM: i32 = 3027;
 const IDM_NAV_BACK: i32 = 3028;
 const IDM_NAV_UP: i32 = 3029;
 const IDM_NAV_HOME: i32 = 3030;
+const IDM_QUICK_ISO: i32 = 3031;
+const QUICK_COMMANDS: [i32; 5] = [
+    IDM_QUICK_KRM,
+    IDM_QUICK_ZIP,
+    IDM_QUICK_RAR,
+    IDM_QUICK_ARJ,
+    IDM_QUICK_ISO,
+];
 
 const ROW_PARENT: i32 = 0;
 const ROW_DIR: i32 = 1;
@@ -550,6 +558,9 @@ fn archive_label_for_ext(ext: &[u8]) -> Option<&'static [u8]> {
             && ext[2].is_ascii_digit())
     {
         return Some(b"RAR\0");
+    }
+    if ext.eq_ignore_ascii_case(b"iso") {
+        return Some(b"ISO\0");
     }
     if ext.eq_ignore_ascii_case(b"arj")
         || (ext.len() >= 3
@@ -1258,6 +1269,10 @@ unsafe fn list_cell(st: *mut MainState, item: &mut tagLVITEMW) {
         5 if !(*row).entry.is_null() => {
             gui_a2w((*(*row).entry).method.as_mut_ptr(), p, cap as i32)
         }
+        6 if (*st).listing.fmt == ARC_FMT_ISO && !(*row).entry.is_null()
+            && (*(*row).entry).how & ISO_HAS_CRC == 0 => {
+            wcscpy(p, wide!("-"));
+        }
         6 if !(*row).entry.is_null() => {
             let _ = swprintf!(p, cap, wide!("%08X"), (*row).checksum);
         }
@@ -1467,7 +1482,9 @@ unsafe fn reload_view(st: *mut MainState) {
                 while i < (*st).listing.n_entries {
                     'step2: {
                         let e: *mut KramListEntry = (*st).listing.entries.wrapping_add(i);
-                        if (*e).is_dir {
+                        // ISO directories include a trailing slash, so even
+                        // empty folders can be opened in the archive browser.
+                        if (*e).is_dir && (*st).listing.fmt != ARC_FMT_ISO {
                             break 'step2;
                         }
                         if plen > 0usize
@@ -2489,18 +2506,12 @@ unsafe fn action_pack_paths(
     );
     cfg.neural_fp8 = 1;
     cfg.neural_ctx = 512;
-    let ext: *mut i8 = if cfg.fmt == ARC_FMT_ZIP {
-        cstr!(".zip")
-    } else {
-        if cfg.fmt == ARC_FMT_RAR {
-            cstr!(".rar")
-        } else {
-            if cfg.fmt == ARC_FMT_ARJ {
-                cstr!(".arj")
-            } else {
-                gui_kram_ext_a()
-            }
-        }
+    let ext = match cfg.fmt {
+        ARC_FMT_ZIP => cstr!(".zip"),
+        ARC_FMT_RAR => cstr!(".rar"),
+        ARC_FMT_ARJ => cstr!(".arj"),
+        ARC_FMT_ISO => cstr!(".iso"),
+        _ => gui_kram_ext_a(),
     };
     let mut out_len: i32 = 0;
     if n_paths == 1usize {
@@ -3174,9 +3185,8 @@ unsafe fn layout_main(st: *mut MainState, cw: i32, ch: i32) {
     );
     if in_w > 0 {
         let mut card_h: i32 = body_h * 50 / 100;
-        if card_h < gui_dpi(180) {
-            card_h = gui_dpi(180);
-        }
+        let minimum = gui_dpi(if (*st).in_archive { 180 } else { 210 });
+        card_h = card_h.max(minimum);
         if card_h > gui_dpi(290) {
             card_h = gui_dpi(290);
         }
@@ -3350,7 +3360,7 @@ unsafe fn paint_menu_bar(st: *mut MainState, mem: *mut HDC__, _part: &tagRECT) {
     let _ = swprintf!(
         &raw mut brand_txt as *mut u16,
         128usize,
-        wide!("KRAM v%s  •  .kram / .krm / .zip / .rar / .arj"),
+        wide!("KRAM v%s  •  .kram / .krm / .zip / .rar / .arj / .iso"),
         &raw mut wver_b as *mut u16
     );
     let mut bsz: tagSIZE = unsafe { core::mem::zeroed() };
@@ -3927,19 +3937,8 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
                 &raw mut h1,
                 (4 | 32) as u32,
             );
-            let bc: u32 = if (*l).fmt == ARC_FMT_KRM {
-                g_theme.badge_krm
-            } else {
-                if (*l).fmt == ARC_FMT_ZIP {
-                    g_theme.badge_zip
-                } else {
-                    if (*l).fmt == ARC_FMT_RAR {
-                        g_theme.badge_rar
-                    } else {
-                        g_theme.badge_arj
-                    }
-                }
-            };
+            let bc = gui_format_color((*l).fmt);
+            let iso = (*l).fmt == ARC_FMT_ISO;
             let mut pill: tagRECT = tagRECT {
                 left: x1 - gui_dpi(84),
                 top: y - gui_dpi(1),
@@ -3949,23 +3948,28 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
             gui_draw_pill(
                 mem,
                 &raw mut pill,
-                wfmt.as_mut_ptr(),
+                if iso { wide!("ISO") } else { wfmt.as_mut_ptr() },
                 bc,
                 (255 | 255 << 8) as u32 | 255u32 << 16,
             );
             y += gui_dpi(26);
-            // Big bold savings headline
-            let mut big: [u16; 64] = [0; 64];
-            let _ = swprintf!(
-                &raw mut big as *mut u16,
-                64usize,
-                wide!("%.1f%% Smaller"),
-                if saved > 0.0f64 { saved } else { 0.0f64 }
-            );
+            let mut big = [0u16; 64];
+            if iso {
+                wcscpy(big.as_mut_ptr(), wfmt.as_mut_ptr());
+            } else {
+                let _ = swprintf!(
+                    big.as_mut_ptr(),
+                    big.len(),
+                    wide!("%.1f%% Smaller"),
+                    saved.max(0.0)
+                );
+            }
             SelectObject(mem, g_theme.font_ui_title.cast::<c_void>());
             SetTextColor(
                 mem,
-                if saved >= 60.0f64 {
+                if iso {
+                    g_theme.text_primary
+                } else if saved >= 60.0f64 {
                     g_theme.success
                 } else {
                     if saved >= 30.0f64 {
@@ -4021,7 +4025,11 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
             let _ = swprintf!(
                 &raw mut meta as *mut u16,
                 160usize,
-                wide!("%s  ->  %s  (%zu files)"),
+                if iso {
+                    wide!("%s data  |  %s image  |  %zu items")
+                } else {
+                    wide!("%s  ->  %s  (%zu files)")
+                },
                 &raw mut wraw as *mut u16,
                 &raw mut warc as *mut u16,
                 (*l).n_entries
@@ -4098,7 +4106,7 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
             };
             DrawTextW(
                 mem,
-                wide!("QUICK COMPRESS & INSPECTOR"),
+                wide!("QUICK ARCHIVE & INSPECTOR"),
                 -1,
                 &raw mut h1,
                 (32 | 2048) as u32,
@@ -4145,7 +4153,7 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
             };
             DrawTextW(
                 mem,
-                wide!("One-click compress selection to:"),
+                wide!("Create an archive from the selection"),
                 -1,
                 &raw mut h2,
                 32_u32,
@@ -4158,21 +4166,19 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
                 wide!("KRAM (%s)"),
                 gui_kram_ext_w()
             );
-            let mut qlbl: [*mut u16; 4] = [
+            let qlbl = [
                 kram_qlbl.as_mut_ptr(),
                 wide!("ZIP (.zip)"),
                 wide!("RAR5 (.rar)"),
                 wide!("ARJ (.arj)"),
+                wide!("ISO disc image (.iso)"),
             ];
-            let mut qcol: [u32; 4] = [
-                g_theme.badge_krm,
-                g_theme.badge_zip,
-                g_theme.badge_rar,
-                g_theme.badge_arj,
-            ];
-            let bw: i32 = (x1 - x0 - gui_dpi(8)) / 2;
-            let bh: i32 = gui_dpi(32);
-            for k in 0..4 {
+            let half = (x1 - x0 - gui_dpi(8)) / 2;
+            let bh = gui_dpi(32);
+            for (i, &label) in qlbl.iter().enumerate() {
+                let k = i as i32;
+                let color = gui_format_color(k + 1);
+                let bw = if i == 4 { x1 - x0 } else { half };
                 let rx: i32 = x0 + k % 2 * (bw + gui_dpi(8));
                 let ry: i32 = y + k / 2 * (bh + gui_dpi(8));
                 let qhov: bool = k == (*st).insp_quick_hover;
@@ -4191,11 +4197,11 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
                     (&raw mut (*st).insp_quick_rc as *mut tagRECT).wrapping_offset(k as isize),
                     gui_dpi(6),
                     if qhov {
-                        *(qcol.as_mut_ptr()).wrapping_offset(k as isize)
+                        color
                     } else {
                         g_theme.bg_elevated
                     },
-                    *(qcol.as_mut_ptr()).wrapping_offset(k as isize),
+                    color,
                 );
                 gui_draw_vector_icon(
                     mem,
@@ -4206,7 +4212,7 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
                     if qhov {
                         (255 | 255 << 8) as u32 | 255u32 << 16
                     } else {
-                        *(qcol.as_mut_ptr()).wrapping_offset(k as isize)
+                        color
                     },
                 );
                 SelectObject(mem, g_theme.font_ui_bold.cast::<c_void>());
@@ -4226,7 +4232,7 @@ unsafe fn paint_inspector(st: *mut MainState, mem: *mut HDC__, part: &tagRECT) {
                 };
                 DrawTextW(
                     mem,
-                    *(&raw mut qlbl as *mut *mut u16).wrapping_offset(k as isize),
+                    label,
                     -1,
                     &raw mut qtr,
                     (4 | 32) as u32,
@@ -4314,7 +4320,7 @@ unsafe fn paint_status_bar(st: *mut MainState, mem: *mut HDC__, _part: &tagRECT)
             &raw mut wa as *mut u16
         );
     } else {
-        let _ = swprintf!(&raw mut sleft as *mut u16, 256usize, wide!("  %zu items  |  %d selected  |  Drag & drop files to pack, or double-click any .kram / .krm / .zip / .rar / .arj"), (*st).n_rows, scnt);
+        let _ = swprintf!(&raw mut sleft as *mut u16, 256usize, wide!("  %zu items  |  %d selected  |  Drop files to pack or open a .kram / .krm / .zip / .rar / .arj / .iso file"), (*st).n_rows, scnt);
     }
     let (modern_menu, classic_menu) = gui_shell_explorer_menus();
     let menu_st: *mut u16 = if (*st).shell_busy {
@@ -4751,6 +4757,15 @@ unsafe fn show_menubar_popup(st: *mut MainState, tab_idx: i32) {
             VICON_ARCHIVE,
             g_theme.badge_arj,
         );
+        menu_add_item(
+            m,
+            &raw mut pool,
+            0,
+            IDM_QUICK_ISO as u32,
+            wide!("Create ISO disc image"),
+            VICON_ARCHIVE,
+            gui_format_color(ARC_FMT_ISO),
+        );
         AppendMenuW(m, 2048u32, 0usize, ptr::null_mut::<u16>());
         menu_add_item(
             m,
@@ -4775,7 +4790,7 @@ unsafe fn show_menubar_popup(st: *mut MainState, tab_idx: i32) {
             &raw mut pool,
             0u32,
             IDM_TEST_ARCHIVE as u32,
-            wide!("Test Integrity (BLAKE3/CRC32)\tCtrl+T"),
+            wide!("Test Integrity\tCtrl+T"),
             VICON_TEST,
             g_theme.info,
         );
@@ -5003,7 +5018,7 @@ unsafe fn show_list_context_menu(st: *mut MainState, screen_pt: tagPOINT) {
             &raw mut pool,
             0u32,
             IDM_TEST_ARCHIVE as u32,
-            wide!("Test Integrity (BLAKE3/CRC32)"),
+            wide!("Test Integrity"),
             VICON_TEST,
             g_theme.info,
         );
@@ -5159,6 +5174,15 @@ unsafe fn show_list_context_menu(st: *mut MainState, screen_pt: tagPOINT) {
             VICON_ARCHIVE,
             g_theme.badge_arj,
         );
+        menu_add_item(
+            m,
+            &raw mut pool,
+            0,
+            IDM_QUICK_ISO as u32,
+            wide!("Create ISO disc image"),
+            VICON_ARCHIVE,
+            gui_format_color(ARC_FMT_ISO),
+        );
     }
     TrackPopupMenuEx(
         m,
@@ -5210,7 +5234,7 @@ unsafe fn handle_command(st: *mut MainState, id: i32) {
                 let mut ofn: tagOFNW = unsafe { core::mem::zeroed() };
                 ofn.lStructSize = size_of::<tagOFNW>() as u32;
                 ofn.hwndOwner = (*st).hwnd;
-                ofn.lpstrFilter = wide!("All Supported Archives (*.kram;*.krm;*.zip;*.z01;*.rar;*.r00;*.arj;*.a01;*.001)\0*.kram;*.krm;*.zip;*.z01;*.rar;*.r00;*.arj;*.a01;*.001\0KRAM (*.kram;*.krm;*.001)\0*.kram;*.krm;*.001\0ZIP (*.zip;*.z01;*.001)\0*.zip;*.z01;*.001\0RAR (*.rar;*.r00;*.001)\0*.rar;*.r00;*.001\0ARJ (*.arj;*.a01;*.001)\0*.arj;*.a01;*.001\0All Files (*.*)\0*.*\0");
+                ofn.lpstrFilter = wide!("All Supported Archives (*.kram;*.krm;*.zip;*.z01;*.rar;*.r00;*.arj;*.a01;*.iso;*.001)\0*.kram;*.krm;*.zip;*.z01;*.rar;*.r00;*.arj;*.a01;*.iso;*.001\0KRAM (*.kram;*.krm;*.001)\0*.kram;*.krm;*.001\0ZIP (*.zip;*.z01;*.001)\0*.zip;*.z01;*.001\0RAR (*.rar;*.r00;*.001)\0*.rar;*.r00;*.001\0ARJ (*.arj;*.a01;*.001)\0*.arj;*.a01;*.001\0ISO disc image (*.iso)\0*.iso\0All Files (*.*)\0*.*\0");
                 ofn.lpstrFile = fbuf.as_mut_ptr();
                 ofn.nMaxFile = (MAX_PATH * 2) as u32;
                 ofn.Flags = (524288 | 4096 | 2048) as u32;
@@ -5224,7 +5248,8 @@ unsafe fn handle_command(st: *mut MainState, id: i32) {
                     nav_open_archive(st, p.as_mut_ptr(), true);
                 }
             }
-            IDM_ADD_ARCHIVE | IDM_QUICK_KRM | IDM_QUICK_ZIP | IDM_QUICK_RAR | IDM_QUICK_ARJ => {
+            IDM_ADD_ARCHIVE | IDM_QUICK_KRM | IDM_QUICK_ZIP | IDM_QUICK_RAR | IDM_QUICK_ARJ
+            | IDM_QUICK_ISO => {
                 let selected: usize =
                     SendMessageW((*st).h_list, (4096 + 50) as u32, 0usize, 0isize) as u32 as usize;
                 let paths: *mut *mut i8 = calloc(
@@ -5251,18 +5276,12 @@ unsafe fn handle_command(st: *mut MainState, id: i32) {
                     *paths = &raw mut (*st).cur_dir as *mut i8;
                     n = 1usize;
                 }
-                let dfmt: i32 = if id == IDM_QUICK_ZIP {
-                    ARC_FMT_ZIP
-                } else {
-                    if id == IDM_QUICK_RAR {
-                        ARC_FMT_RAR
-                    } else {
-                        if id == IDM_QUICK_ARJ {
-                            ARC_FMT_ARJ
-                        } else {
-                            ARC_FMT_KRM
-                        }
-                    }
+                let dfmt = match id {
+                    IDM_QUICK_ZIP => ARC_FMT_ZIP,
+                    IDM_QUICK_RAR => ARC_FMT_RAR,
+                    IDM_QUICK_ARJ => ARC_FMT_ARJ,
+                    IDM_QUICK_ISO => ARC_FMT_ISO,
+                    _ => ARC_FMT_KRM,
                 };
                 action_pack_paths((*st).hwnd, paths, n, dfmt, id != IDM_ADD_ARCHIVE);
                 free(paths.cast::<c_void>());
@@ -5273,7 +5292,9 @@ unsafe fn handle_command(st: *mut MainState, id: i32) {
                 if !get_active_archive_path(st, arc.as_mut_ptr(), size_of::<[i8; 4096]>()) {
                     gui_msgbox(
                         (*st).hwnd,
-                        wide!("Open or select a .kram, .krm, .zip, .rar, or .arj archive first."),
+                        wide!(
+                            "Open or select a .kram, .krm, .zip, .rar, .arj, or .iso file first."
+                        ),
                         wide!("KRAM"),
                         64u32,
                     );
@@ -6189,7 +6210,7 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 }
             }
             if !(*st).in_archive && IsRectEmpty(&raw mut (*st).rc_insp_card) == 0 {
-                for i in 0..4 {
+                for i in 0..QUICK_COMMANDS.len() as i32 {
                     if PtInRect(
                         (&raw mut (*st).insp_quick_rc as *mut tagRECT).wrapping_offset(i as isize),
                         pt,
@@ -6291,15 +6312,9 @@ unsafe extern "C" fn main_wnd_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 return 0isize;
             }
             if !(*st).in_archive && IsRectEmpty(&raw mut (*st).rc_insp_card) == 0 {
-                let mut qids: [i32; 4] =
-                    [IDM_QUICK_KRM, IDM_QUICK_ZIP, IDM_QUICK_RAR, IDM_QUICK_ARJ];
-                for i in 0..4 {
-                    if PtInRect(
-                        (&raw mut (*st).insp_quick_rc as *mut tagRECT).wrapping_offset(i as isize),
-                        pt,
-                    ) != 0
-                    {
-                        handle_command(st, *(qids.as_mut_ptr()).wrapping_offset(i as isize));
+                for (i, &cmd) in QUICK_COMMANDS.iter().enumerate() {
+                    if PtInRect(&raw mut (*st).insp_quick_rc[i], pt) != 0 {
+                        handle_command(st, cmd);
                         return 0isize;
                     }
                 }
@@ -7071,7 +7086,7 @@ mod paint_tests {
                     (&raw mut (*st).tb_hover, 9),
                     (&raw mut (*st).nav_hover, 4),
                     (&raw mut (*st).sb_hover, 7),
-                    (&raw mut (*st).insp_quick_hover, 4),
+                    (&raw mut (*st).insp_quick_hover, QUICK_COMMANDS.len() as i32),
                     (&raw mut (*st).upd_hover, 2),
                 ];
                 for (kind, (hover, count)) in places.into_iter().enumerate() {

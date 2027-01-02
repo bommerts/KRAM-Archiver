@@ -32,6 +32,7 @@ pub(crate) struct ConvDlgState {
     pub(crate) src_archive: *mut i8,
     pub(crate) h_path: *mut HWND__,
     pub(crate) h_split: *mut HWND__,
+    pub(crate) h_hint: *mut HWND__,
     pub(crate) done: bool,
 }
 
@@ -283,13 +284,17 @@ unsafe fn draw_seg_button_icon(
     let hdc: *mut HDC__ = (*dis).hDC;
     let mut rc: tagRECT = (*dis).rcItem;
     FillRect(hdc, &raw mut rc, g_theme.br_window);
-    let bg: u32 = if active {
+    let enabled = (*dis).itemState & 4 == 0;
+    let active = active && enabled;
+    let bg = if active {
         active_col
     } else {
         g_theme.bg_elevated
     };
-    let fg: u32 = if active {
-        (255 | 255 << 8) as u32 | 255u32 << 16
+    let fg = if !enabled {
+        g_theme.text_muted
+    } else if active {
+        0xffffff
     } else {
         g_theme.text_primary
     };
@@ -323,6 +328,11 @@ unsafe fn draw_seg_button_icon(
         let isz: i32 = gui_dpi(15);
         let gap: i32 = gui_dpi(6);
         let total_w: i32 = isz + gap + tsz.cx;
+        if total_w + gui_dpi(8) > rc.right - rc.left {
+            DrawTextW(hdc, txt.as_mut_ptr(), -1, &raw mut rc, (1 | 4 | 32) as u32);
+            SelectObject(hdc, of);
+            return;
+        }
         let start_x: i32 = (rc.left + rc.right - total_w) / 2;
         let cy: i32 = (rc.top + rc.bottom) / 2;
         gui_draw_vector_icon(
@@ -598,33 +608,143 @@ const ID_PACK_OK: i32 = 1014;
 const ID_PACK_CANCEL: i32 = 1015;
 const ID_PACK_SPLIT: i32 = 1016;
 
-unsafe fn pack_update_ext(st: *mut PackDlgState) {
-    let mut cur: [u16; 520] = [0; 520];
-    GetWindowTextW((*st).h_path, cur.as_mut_ptr(), MAX_PATH * 2);
-    let mut new_ext: *mut u16 = gui_kram_ext_w();
-    if (*(*st).cfg).fmt == ARC_FMT_ZIP {
-        new_ext = wide!(".zip");
-    } else if (*(*st).cfg).fmt == ARC_FMT_RAR {
-        new_ext = wide!(".rar");
-    } else if (*(*st).cfg).fmt == ARC_FMT_ARJ {
-        new_ext = wide!(".arj");
+const ID_PACK_FMT_ISO: i32 = 1017;
+const PACK_FORMATS: [i32; 5] = [
+    ID_PACK_FMT_KRM,
+    ID_PACK_FMT_ZIP,
+    ID_PACK_FMT_RAR,
+    ID_PACK_FMT_ARJ,
+    ID_PACK_FMT_ISO,
+];
+const CONVERT_FORMATS: [i32; 5] = [
+    ID_CONV_KRM,
+    ID_CONV_ZIP,
+    ID_CONV_RAR,
+    ID_CONV_ARJ,
+    ID_CONV_ISO,
+];
+
+// Format IDs also give the one-based position in the Save As dialog.
+fn button_format(ids: &[i32; 5], id: i32) -> Option<i32> {
+    ids.iter()
+        .position(|&item| item == id)
+        .map(|i| i as i32 + 1)
+}
+
+unsafe fn make_format_buttons(hwnd: *mut HWND__, ids: &[i32; 5], top: i32, width: i32) {
+    let mut label = [0u16; 32];
+    let _ = swprintf!(
+        label.as_mut_ptr(),
+        label.len(),
+        wide!("KRAM (%s)"),
+        gui_kram_ext_w()
+    );
+    let labels = [
+        label.as_mut_ptr(),
+        wide!("ZIP (.zip)"),
+        wide!("RAR5 (.rar)"),
+        wide!("ARJ (.arj)"),
+        wide!("ISO (.iso)"),
+    ];
+    let mut x = 20;
+    for (i, &id) in ids.iter().enumerate() {
+        let w = (width - 60) / 5 + [24, 0, 12, 0, 0][i];
+        make_btn(hwnd, id, labels[i], x, top, w, 34);
+        x += w + 6;
     }
-    let dot: *mut u16 = wcsrchr(cur.as_mut_ptr(), b'.' as u16);
-    let sl1: *mut u16 = wcsrchr(cur.as_mut_ptr(), b'\\' as u16);
-    let sl2: *mut u16 = wcsrchr(cur.as_mut_ptr(), b'/' as u16);
-    let sl: *mut u16 = if sl1 > sl2 { sl1 } else { sl2 };
+}
+
+unsafe fn output_ext(fmt: i32) -> *mut u16 {
+    match fmt {
+        ARC_FMT_ZIP => wide!(".zip"),
+        ARC_FMT_RAR => wide!(".rar"),
+        ARC_FMT_ARJ => wide!(".arj"),
+        ARC_FMT_ISO => wide!(".iso"),
+        _ => gui_kram_ext_w(),
+    }
+}
+
+unsafe fn update_output_ext(edit: *mut HWND__, fmt: i32) {
+    let mut cur = [0u16; 520];
+    GetWindowTextW(edit, cur.as_mut_ptr(), MAX_PATH * 2);
+    let dot = wcsrchr(cur.as_mut_ptr(), b'.' as u16);
+    let sl = wcsrchr(cur.as_mut_ptr(), b'\\' as u16).max(wcsrchr(cur.as_mut_ptr(), b'/' as u16));
     if !dot.is_null() && (sl.is_null() || dot > sl) {
-        *dot = 0u16;
+        *dot = 0;
     }
-    if wcslen(cur.as_mut_ptr()) + wcslen(new_ext) >= (MAX_PATH * 2) as usize {
-        return;
+    let ext = output_ext(fmt);
+    if wcslen(cur.as_mut_ptr()) + wcslen(ext) < cur.len() {
+        wcscat(cur.as_mut_ptr(), ext);
+        SetWindowTextW(edit, cur.as_mut_ptr());
     }
-    wcscat(cur.as_mut_ptr(), new_ext);
-    SetWindowTextW((*st).h_path, cur.as_mut_ptr());
+}
+
+unsafe fn browse_output(hwnd: *mut HWND__, edit: *mut HWND__, fmt: &mut i32) {
+    let mut name = [0u16; 520];
+    GetWindowTextW(edit, name.as_mut_ptr(), MAX_PATH * 2);
+    let mut ofn: tagOFNW = core::mem::zeroed();
+    ofn.lStructSize = size_of::<tagOFNW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = wide!("KRAM (*.kram;*.krm)\0*.kram;*.krm\0ZIP (*.zip)\0*.zip\0RAR5 (*.rar)\0*.rar\0ARJ (*.arj)\0*.arj\0ISO disc image (*.iso)\0*.iso\0All Files (*.*)\0*.*\0");
+    ofn.nFilterIndex = *fmt as u32;
+    ofn.lpstrFile = name.as_mut_ptr();
+    ofn.nMaxFile = name.len() as u32;
+    ofn.Flags = (524288 | 2048) as u32;
+    if GetSaveFileNameW(&raw mut ofn) != 0 {
+        SetWindowTextW(edit, name.as_mut_ptr());
+        let mut path = [0i8; 4096];
+        gui_w2a(name.as_mut_ptr(), path.as_mut_ptr(), path.len() as i32);
+        let selected = ofn.nFilterIndex as i32;
+        let extension = kram_get_ext(path.as_mut_ptr());
+        let typed = arc_fmt_parse(extension);
+        if (ARC_FMT_KRM..=ARC_FMT_ISO).contains(&selected)
+            && (*extension == 0 || typed == *fmt && selected != *fmt)
+        {
+            *fmt = selected;
+            update_output_ext(edit, selected);
+        } else if typed != ARC_FMT_AUTO {
+            *fmt = typed;
+        } else if (ARC_FMT_KRM..=ARC_FMT_ISO).contains(&selected) {
+            *fmt = selected;
+        }
+    }
+}
+
+unsafe fn pack_update_ext(st: *mut PackDlgState) {
+    update_output_ext((*st).h_path, (*(*st).cfg).fmt);
+}
+
+unsafe fn enable_compression(hwnd: *mut HWND__, fmt: i32, modes: &[i32]) {
+    for &id in modes {
+        EnableWindow(GetDlgItem(hwnd, id), i32::from(fmt != ARC_FMT_ISO));
+    }
+    InvalidateRect(hwnd, ptr::null_mut(), 1);
 }
 
 unsafe fn pack_update_neural_controls(hwnd: *mut HWND__, st: *mut PackDlgState) {
-    let neural_on: bool = (*(*st).cfg).fmt == ARC_FMT_KRM && (*(*st).cfg).mode == MODE_NEURAL;
+    let cfg = &mut *(*st).cfg;
+    if cfg.fmt != ARC_FMT_KRM && cfg.mode == MODE_NEURAL {
+        cfg.mode = MODE_MAX;
+    }
+    let neural_on = cfg.fmt == ARC_FMT_KRM && cfg.mode == MODE_NEURAL;
+    enable_compression(
+        hwnd,
+        cfg.fmt,
+        &[
+            ID_PACK_MODE_FAST,
+            ID_PACK_MODE_BAL,
+            ID_PACK_MODE_MAX,
+            ID_PACK_MODE_NEURAL,
+        ],
+    );
+    SetWindowTextW(
+        GetDlgItem(hwnd, ID_PACK_OK),
+        if cfg.fmt == ARC_FMT_ISO {
+            wide!("Create ISO")
+        } else {
+            wide!("Compress")
+        },
+    );
     EnableWindow((*st).h_model, neural_on as i32);
     EnableWindow((*st).h_fp8, neural_on as i32);
     EnableWindow((*st).h_ctx, neural_on as i32);
@@ -649,6 +769,9 @@ unsafe fn pack_advisor_text(fmt: i32, mode: i32) -> *mut u16 {
     }
     if fmt == ARC_FMT_RAR {
         return wide!("RAR5: Standard RAR 5.0 LZSS + Canonical Huffman with LRU distance cache. Interoperable with WinRAR, 7-Zip & libarchive.");
+    }
+    if fmt == ARC_FMT_ISO {
+        return wide!("ISO 9660 data image with Joliet names and CRC32 checks. Files are stored without compression. The image is not bootable.");
     }
     wide!("ARJ: Classic ARJ format - Method 4 Fastest LZSS (Fast) or Method 1 26 KB LZSS + Block Huffman (Balanced/Max) with full CRC32.")
 }
@@ -687,49 +810,7 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             (*st).h_path = make_edit(hwnd, ID_PACK_PATH, wout.as_mut_ptr(), [20, 94, 428, 28]);
             make_btn(hwnd, ID_PACK_BROWSE, wide!("Browse..."), 456, 94, 84, 28);
             make_label(hwnd, wide!("Archive Format"), 20, 134, 200, 18, true);
-            let mut kram_lbl: [u16; 32] = [0; 32];
-            let _ = swprintf!(
-                &raw mut kram_lbl as *mut u16,
-                32usize,
-                wide!("KRAM (%s)"),
-                gui_kram_ext_w()
-            );
-            make_btn(
-                hwnd,
-                ID_PACK_FMT_KRM,
-                kram_lbl.as_mut_ptr(),
-                20,
-                156,
-                124,
-                34,
-            );
-            make_btn(
-                hwnd,
-                ID_PACK_FMT_ZIP,
-                wide!("ZIP (.zip)"),
-                152,
-                156,
-                124,
-                34,
-            );
-            make_btn(
-                hwnd,
-                ID_PACK_FMT_RAR,
-                wide!("RAR5 (.rar)"),
-                284,
-                156,
-                124,
-                34,
-            );
-            make_btn(
-                hwnd,
-                ID_PACK_FMT_ARJ,
-                wide!("ARJ (.arj)"),
-                416,
-                156,
-                124,
-                34,
-            );
+            make_format_buttons(hwnd, &PACK_FORMATS, 156, 520);
             make_label(hwnd, wide!("Compression Profile"), 20, 204, 200, 18, true);
             make_btn(hwnd, ID_PACK_MODE_FAST, wide!("Fast"), 20, 226, 124, 32);
             make_btn(hwnd, ID_PACK_MODE_BAL, wide!("Balanced"), 152, 226, 124, 32);
@@ -923,32 +1004,11 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 gui_draw_button(dis, true, false);
             } else if id == ID_PACK_CANCEL || id == ID_PACK_BROWSE {
                 gui_draw_button(dis, false, false);
-            } else if id == ID_PACK_FMT_KRM {
+            } else if let Some(fmt) = button_format(&PACK_FORMATS, id) {
                 draw_seg_button_icon(
                     dis,
-                    (*(*st).cfg).fmt == ARC_FMT_KRM,
-                    g_theme.badge_krm,
-                    VICON_ARCHIVE,
-                );
-            } else if id == ID_PACK_FMT_ZIP {
-                draw_seg_button_icon(
-                    dis,
-                    (*(*st).cfg).fmt == ARC_FMT_ZIP,
-                    g_theme.badge_zip,
-                    VICON_ARCHIVE,
-                );
-            } else if id == ID_PACK_FMT_RAR {
-                draw_seg_button_icon(
-                    dis,
-                    (*(*st).cfg).fmt == ARC_FMT_RAR,
-                    g_theme.badge_rar,
-                    VICON_ARCHIVE,
-                );
-            } else if id == ID_PACK_FMT_ARJ {
-                draw_seg_button_icon(
-                    dis,
-                    (*(*st).cfg).fmt == ARC_FMT_ARJ,
-                    g_theme.badge_arj,
+                    (*(*st).cfg).fmt == fmt,
+                    gui_format_color(fmt),
                     VICON_ARCHIVE,
                 );
             } else if id == ID_PACK_MODE_FAST {
@@ -964,29 +1024,8 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
         }
         WM_COMMAND => {
             let id: i32 = (wp & 65535usize) as u16 as i32;
-            if id == ID_PACK_FMT_KRM {
-                (*(*st).cfg).fmt = ARC_FMT_KRM;
-                pack_update_ext(st);
-                pack_update_neural_controls(hwnd, st);
-            } else if id == ID_PACK_FMT_ZIP {
-                (*(*st).cfg).fmt = ARC_FMT_ZIP;
-                if (*(*st).cfg).mode == MODE_NEURAL {
-                    (*(*st).cfg).mode = MODE_MAX;
-                }
-                pack_update_ext(st);
-                pack_update_neural_controls(hwnd, st);
-            } else if id == ID_PACK_FMT_RAR {
-                (*(*st).cfg).fmt = ARC_FMT_RAR;
-                if (*(*st).cfg).mode == MODE_NEURAL {
-                    (*(*st).cfg).mode = MODE_MAX;
-                }
-                pack_update_ext(st);
-                pack_update_neural_controls(hwnd, st);
-            } else if id == ID_PACK_FMT_ARJ {
-                (*(*st).cfg).fmt = ARC_FMT_ARJ;
-                if (*(*st).cfg).mode == MODE_NEURAL {
-                    (*(*st).cfg).mode = MODE_MAX;
-                }
+            if let Some(fmt) = button_format(&PACK_FORMATS, id) {
+                (*(*st).cfg).fmt = fmt;
                 pack_update_ext(st);
                 pack_update_neural_controls(hwnd, st);
             } else if id == ID_PACK_MODE_FAST {
@@ -1004,28 +1043,8 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 pack_update_ext(st);
                 pack_update_neural_controls(hwnd, st);
             } else if id == ID_PACK_BROWSE {
-                let mut fbuf: [u16; 520] = [0; 520];
-                GetWindowTextW((*st).h_path, fbuf.as_mut_ptr(), MAX_PATH * 2);
-                let mut ofn: tagOFNW = unsafe { core::mem::zeroed() };
-                memset(&raw mut ofn as *mut c_void, 0, size_of::<tagOFNW>());
-                ofn.lStructSize = size_of::<tagOFNW>() as u32;
-                ofn.hwndOwner = hwnd;
-                ofn.lpstrFilter = wide!("KRAM Archive (*.kram;*.krm)\0*.kram;*.krm\0ZIP Archive (*.zip)\0*.zip\0RAR5 Archive (*.rar)\0*.rar\0ARJ Archive (*.arj)\0*.arj\0All Files (*.*)\0*.*\0");
-                ofn.nFilterIndex = (*(*st).cfg).fmt as u32;
-                ofn.lpstrFile = fbuf.as_mut_ptr();
-                ofn.nMaxFile = (MAX_PATH * 2) as u32;
-                ofn.Flags = (524288 | 2048) as u32;
-                if GetSaveFileNameW(&raw mut ofn) != 0 {
-                    SetWindowTextW((*st).h_path, fbuf.as_mut_ptr());
-                    let mut tmp: [i8; 4096] = [0; 4096];
-                    gui_w2a(
-                        fbuf.as_mut_ptr(),
-                        tmp.as_mut_ptr(),
-                        size_of::<[i8; 4096]>() as i32,
-                    );
-                    (*(*st).cfg).fmt = arc_fmt_from_ext(tmp.as_mut_ptr());
-                    pack_update_neural_controls(hwnd, st);
-                }
+                browse_output(hwnd, (*st).h_path, &mut (*(*st).cfg).fmt);
+                pack_update_neural_controls(hwnd, st);
             } else if id == ID_PACK_OK {
                 let mut wout: [u16; 520] = [0; 520];
                 GetWindowTextW((*st).h_path, wout.as_mut_ptr(), MAX_PATH * 2);
@@ -1043,6 +1062,10 @@ unsafe extern "C" fn pack_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                     &raw mut (*(*st).cfg).out_path as *mut i8,
                     size_of::<[i8; 4096]>() as i32,
                 );
+                let typed = arc_fmt_parse(kram_get_ext(&raw mut (*(*st).cfg).out_path as *mut i8));
+                if typed != ARC_FMT_AUTO {
+                    (*(*st).cfg).fmt = typed;
+                }
                 if GetFileAttributesW(wout.as_mut_ptr()) != u32::MAX {
                     gui_msgbox(
                         hwnd,
@@ -1430,32 +1453,17 @@ const ID_CONV_OK: i32 = 1210;
 const ID_CONV_CANCEL: i32 = 1211;
 const ID_CONV_SPLIT: i32 = 1212;
 
-unsafe fn conv_update_ext(st: *mut ConvDlgState) {
-    let mut cur: [u16; 520] = [0; 520];
-    GetWindowTextW((*st).h_path, cur.as_mut_ptr(), MAX_PATH * 2);
-    let ext: *mut u16 = if (*(*st).cfg).fmt == ARC_FMT_ZIP {
-        wide!(".zip")
+const ID_CONV_ISO: i32 = 1213;
+
+unsafe fn conv_update_controls(hwnd: *mut HWND__, st: *mut ConvDlgState) {
+    let fmt = (*(*st).cfg).fmt;
+    enable_compression(hwnd, fmt, &[ID_CONV_FAST, ID_CONV_BAL, ID_CONV_MAX]);
+    let hint = if fmt == ARC_FMT_ISO || arc_fmt_from_ext((*st).src_archive) == ARC_FMT_ISO {
+        wide!("Files only. No boot records or links.")
     } else {
-        if (*(*st).cfg).fmt == ARC_FMT_RAR {
-            wide!(".rar")
-        } else {
-            if (*(*st).cfg).fmt == ARC_FMT_ARJ {
-                wide!(".arj")
-            } else {
-                gui_kram_ext_w()
-            }
-        }
+        wide!("Optional: 100 MB, 4.7 GB, or Single file")
     };
-    let dot: *mut u16 = wcsrchr(cur.as_mut_ptr(), b'.' as u16);
-    let sl: *mut u16 = wcsrchr(cur.as_mut_ptr(), b'\\' as u16);
-    if !dot.is_null() && (sl.is_null() || dot > sl) {
-        *dot = 0u16;
-    }
-    if wcslen(cur.as_mut_ptr()) + wcslen(ext) >= (MAX_PATH * 2) as usize {
-        return;
-    }
-    wcscat(cur.as_mut_ptr(), ext);
-    SetWindowTextW((*st).h_path, cur.as_mut_ptr());
+    SetWindowTextW((*st).h_hint, hint);
 }
 
 unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: isize) -> isize {
@@ -1488,17 +1496,7 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             );
             make_label(hwnd, ws.as_mut_ptr(), 52, 40, 448, 20, false);
             make_label(hwnd, wide!("Target Format"), 20, 74, 200, 18, true);
-            let mut kram_lbl: [u16; 32] = [0; 32];
-            let _ = swprintf!(
-                &raw mut kram_lbl as *mut u16,
-                32usize,
-                wide!("KRAM (%s)"),
-                gui_kram_ext_w()
-            );
-            make_btn(hwnd, ID_CONV_KRM, kram_lbl.as_mut_ptr(), 20, 96, 114, 34);
-            make_btn(hwnd, ID_CONV_ZIP, wide!("ZIP (.zip)"), 142, 96, 114, 34);
-            make_btn(hwnd, ID_CONV_RAR, wide!("RAR5 (.rar)"), 264, 96, 114, 34);
-            make_btn(hwnd, ID_CONV_ARJ, wide!("ARJ (.arj)"), 386, 96, 114, 34);
+            make_format_buttons(hwnd, &CONVERT_FORMATS, 96, 480);
             make_label(hwnd, wide!("Compression Mode"), 20, 142, 200, 18, true);
             make_btn(hwnd, ID_CONV_FAST, wide!("Fast"), 20, 164, 154, 32);
             make_btn(hwnd, ID_CONV_BAL, wide!("Balanced"), 183, 164, 154, 32);
@@ -1516,7 +1514,7 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             (*st).h_split = make_split_combo(hwnd, ID_CONV_SPLIT, 20, 290, 200);
             let hhint = make_label(
                 hwnd,
-                wide!("Optional: 100 MB, 4.7 GB, or Single file"),
+                wide!(""),
                 232,
                 294,
                 268,
@@ -1526,8 +1524,10 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             if !hhint.is_null() {
                 SendMessageW(hhint, 48u32, g_theme.font_ui_small as usize, 1isize);
             }
+            (*st).h_hint = hhint;
             make_btn(hwnd, ID_CONV_CANCEL, wide!("Cancel"), 296, 338, 96, 34);
             make_btn(hwnd, ID_CONV_OK, wide!("Convert"), 400, 338, 100, 34);
+            conv_update_controls(hwnd, st);
             return 0isize;
         }
         WM_ERASEBKGND => {
@@ -1560,32 +1560,11 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 gui_draw_button(dis, true, false);
             } else if id == ID_CONV_CANCEL || id == ID_CONV_BROWSE {
                 gui_draw_button(dis, false, false);
-            } else if id == ID_CONV_KRM {
+            } else if let Some(fmt) = button_format(&CONVERT_FORMATS, id) {
                 draw_seg_button_icon(
                     dis,
-                    (*(*st).cfg).fmt == ARC_FMT_KRM,
-                    g_theme.badge_krm,
-                    VICON_ARCHIVE,
-                );
-            } else if id == ID_CONV_ZIP {
-                draw_seg_button_icon(
-                    dis,
-                    (*(*st).cfg).fmt == ARC_FMT_ZIP,
-                    g_theme.badge_zip,
-                    VICON_ARCHIVE,
-                );
-            } else if id == ID_CONV_RAR {
-                draw_seg_button_icon(
-                    dis,
-                    (*(*st).cfg).fmt == ARC_FMT_RAR,
-                    g_theme.badge_rar,
-                    VICON_ARCHIVE,
-                );
-            } else if id == ID_CONV_ARJ {
-                draw_seg_button_icon(
-                    dis,
-                    (*(*st).cfg).fmt == ARC_FMT_ARJ,
-                    g_theme.badge_arj,
+                    (*(*st).cfg).fmt == fmt,
+                    gui_format_color(fmt),
                     VICON_ARCHIVE,
                 );
             } else if id == ID_CONV_FAST {
@@ -1599,22 +1578,10 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
         }
         WM_COMMAND => {
             let id: i32 = (wp & 65535usize) as u16 as i32;
-            if id == ID_CONV_KRM {
-                (*(*st).cfg).fmt = ARC_FMT_KRM;
-                conv_update_ext(st);
-                InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
-            } else if id == ID_CONV_ZIP {
-                (*(*st).cfg).fmt = ARC_FMT_ZIP;
-                conv_update_ext(st);
-                InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
-            } else if id == ID_CONV_RAR {
-                (*(*st).cfg).fmt = ARC_FMT_RAR;
-                conv_update_ext(st);
-                InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
-            } else if id == ID_CONV_ARJ {
-                (*(*st).cfg).fmt = ARC_FMT_ARJ;
-                conv_update_ext(st);
-                InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
+            if let Some(fmt) = button_format(&CONVERT_FORMATS, id) {
+                (*(*st).cfg).fmt = fmt;
+                update_output_ext((*st).h_path, fmt);
+                conv_update_controls(hwnd, st);
             } else if id == ID_CONV_FAST {
                 (*(*st).cfg).mode = MODE_FAST;
                 InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
@@ -1625,18 +1592,8 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 (*(*st).cfg).mode = MODE_MAX;
                 InvalidateRect(hwnd, ptr::null_mut::<tagRECT>(), 1);
             } else if id == ID_CONV_BROWSE {
-                let mut fbuf: [u16; 520] = [0; 520];
-                GetWindowTextW((*st).h_path, fbuf.as_mut_ptr(), MAX_PATH * 2);
-                let mut ofn: tagOFNW = unsafe { core::mem::zeroed() };
-                ofn.lStructSize = size_of::<tagOFNW>() as u32;
-                ofn.hwndOwner = hwnd;
-                ofn.lpstrFilter = wide!("KRAM (*.kram;*.krm)\0*.kram;*.krm\0ZIP (*.zip)\0*.zip\0RAR5 (*.rar)\0*.rar\0ARJ (*.arj)\0*.arj\0");
-                ofn.lpstrFile = fbuf.as_mut_ptr();
-                ofn.nMaxFile = (MAX_PATH * 2) as u32;
-                ofn.Flags = (524288 | 2048) as u32;
-                if GetSaveFileNameW(&raw mut ofn) != 0 {
-                    SetWindowTextW((*st).h_path, fbuf.as_mut_ptr());
-                }
+                browse_output(hwnd, (*st).h_path, &mut (*(*st).cfg).fmt);
+                conv_update_controls(hwnd, st);
             } else if id == ID_CONV_OK {
                 let mut wo: [u16; 520] = [0; 520];
                 GetWindowTextW((*st).h_path, wo.as_mut_ptr(), MAX_PATH * 2);
@@ -1654,6 +1611,10 @@ unsafe extern "C" fn conv_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                     &raw mut (*(*st).cfg).out_path as *mut i8,
                     size_of::<[i8; 4096]>() as i32,
                 );
+                let typed = arc_fmt_parse(kram_get_ext(&raw mut (*(*st).cfg).out_path as *mut i8));
+                if typed != ARC_FMT_AUTO {
+                    (*(*st).cfg).fmt = typed;
+                }
                 if GetFileAttributesW(wo.as_mut_ptr()) != u32::MAX {
                     gui_msgbox(
                         hwnd,
@@ -1714,6 +1675,7 @@ pub(crate) unsafe fn gui_show_convert_dialog(
         src_archive: archive_path,
         h_path: ptr::null_mut::<HWND__>(),
         h_split: ptr::null_mut::<HWND__>(),
+        h_hint: ptr::null_mut(),
         done: false,
     };
     let mut wr: tagRECT = tagRECT {
@@ -1804,28 +1766,41 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
             _InterlockedExchange(&raw mut (*st).pct_x100, 10000);
             let r_mb: f64 = ps.total_raw_bytes as f64 / 1048576.0f64;
             let a_mb: f64 = ps.archive_bytes as f64 / 1048576.0f64;
-            let saved: f64 = if ps.total_raw_bytes != 0 {
-                100.0f64 * (1.0f64 - ps.archive_bytes as f64 / ps.total_raw_bytes as f64)
+            if (*t).fmt == ARC_FMT_ISO {
+                snprintf!(
+                    (*t).summary.as_mut_ptr(),
+                    512usize,
+                    cstr!(
+                        "Created and verified an ISO disc image with %zu files (%.2f MB) in %.2fs"
+                    ),
+                    ps.file_count,
+                    a_mb,
+                    ps.elapsed_sec
+                );
             } else {
-                0.0f64
-            };
-            snprintf!(
-                &raw mut (*t).summary as *mut i8,
-                size_of::<[i8; 512]>(),
-                cstr!(
-                    "Packed %zu file(s): %.2f MB -> %.2f MB (%.1f%% smaller) in %.2fs (%.1f MB/s)"
-                ),
-                ps.file_count,
-                r_mb,
-                a_mb,
-                saved,
-                ps.elapsed_sec,
-                if ps.elapsed_sec > 0.0f64 {
-                    r_mb / ps.elapsed_sec
+                let saved: f64 = if ps.total_raw_bytes != 0 {
+                    100.0f64 * (1.0f64 - ps.archive_bytes as f64 / ps.total_raw_bytes as f64)
                 } else {
                     0.0f64
-                }
-            );
+                };
+                snprintf!(
+                    &raw mut (*t).summary as *mut i8,
+                    size_of::<[i8; 512]>(),
+                    cstr!(
+                        "Packed %zu file(s): %.2f MB -> %.2f MB (%.1f%% smaller) in %.2fs (%.1f MB/s)"
+                    ),
+                    ps.file_count,
+                    r_mb,
+                    a_mb,
+                    saved,
+                    ps.elapsed_sec,
+                    if ps.elapsed_sec > 0.0f64 {
+                        r_mb / ps.elapsed_sec
+                    } else {
+                        0.0f64
+                    }
+                );
+            }
         } else {
             snprintf!(
                 &raw mut (*t).summary as *mut i8,
@@ -1847,7 +1822,11 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
             snprintf!(
                 &raw mut (*t).summary as *mut i8,
                 size_of::<[i8; 512]>(),
-                cstr!("Extracted %zu/%zu file(s) (%.2f MB) in %.2fs (%.1f MB/s)"),
+                if us.skipped != 0 {
+                    cstr!("Extracted %zu/%zu files (%.2f MB) in %.2fs. Skipped links and special entries.")
+                } else {
+                    cstr!("Extracted %zu/%zu file(s) (%.2f MB) in %.2fs (%.1f MB/s)")
+                },
                 us.verified_ok,
                 us.file_count,
                 r_mb,
@@ -1876,7 +1855,17 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
             snprintf!(
                 &raw mut (*t).summary as *mut i8,
                 size_of::<[i8; 512]>(),
-                cstr!("Integrity PASS: %zu/%zu file(s) (%.2f MB) bit-exact in %.2fs (%.1f MB/s)"),
+                if us.structure_only {
+                    if us.skipped != 0 {
+                        cstr!("ISO structure checked. %zu/%zu files are readable. No file checksums. Skipped links and special entries.")
+                    } else {
+                        cstr!("ISO structure checked. %zu/%zu files are readable. No file checksums in this image.")
+                    }
+                } else {
+                    cstr!(
+                        "Integrity PASS: %zu/%zu file(s) (%.2f MB) bit-exact in %.2fs (%.1f MB/s)"
+                    )
+                },
                 us.verified_ok,
                 us.file_count,
                 r_mb,
@@ -1918,7 +1907,7 @@ unsafe extern "C" fn prog_worker_thread(arg: *mut c_void) -> u32 {
         kram_split_set(0);
         let dt: f64 = kram_now_sec() - t0;
         if (*t).ok {
-            if (*t).split_bytes > 0 {
+            if (*t).split_bytes > 0 || (*t).fmt == ARC_FMT_ISO {
                 snprintf!(
                     &raw mut (*t).summary as *mut i8,
                     size_of::<[i8; 512]>(),
@@ -2078,7 +2067,11 @@ unsafe extern "C" fn prog_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             let mut head: *mut u16 = wide!("Working...");
             if !(*st).finished {
                 if (*(*st).task).kind == OP_PACK_MULTI {
-                    head = wide!("Compressing Archive...");
+                    head = if (*(*st).task).fmt == ARC_FMT_ISO {
+                        wide!("Creating ISO Image...")
+                    } else {
+                        wide!("Compressing Archive...")
+                    };
                 } else if (*(*st).task).kind == OP_UNPACK {
                     head = wide!("Extracting Archive...");
                 } else if (*(*st).task).kind == OP_VERIFY {
@@ -2823,19 +2816,8 @@ unsafe extern "C" fn info_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             gui_format_size((*l).total_raw_bytes, wraw.as_mut_ptr(), 64usize);
             gui_format_size((*l).archive_bytes, warc.as_mut_ptr(), 64usize);
             gui_format_size((*l).dedup_saved_bytes, wdedup.as_mut_ptr(), 64usize);
-            let bcol: u32 = if (*l).fmt == ARC_FMT_KRM {
-                g_theme.badge_krm
-            } else {
-                if (*l).fmt == ARC_FMT_ZIP {
-                    g_theme.badge_zip
-                } else {
-                    if (*l).fmt == ARC_FMT_RAR {
-                        g_theme.badge_rar
-                    } else {
-                        g_theme.badge_arj
-                    }
-                }
-            };
+            let bcol = gui_format_color((*l).fmt);
+            let iso = (*l).fmt == ARC_FMT_ISO;
             gui_draw_vector_icon(
                 hdc,
                 gui_dpi(32),
@@ -2868,7 +2850,7 @@ unsafe extern "C" fn info_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             gui_draw_pill(
                 hdc,
                 &raw mut pill,
-                wfmt.as_mut_ptr(),
+                if iso { wide!("ISO") } else { wfmt.as_mut_ptr() },
                 bcol,
                 (255 | 255 << 8) as u32 | 255u32 << 16,
             );
@@ -2896,9 +2878,11 @@ unsafe extern "C" fn info_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             let _ = swprintf!(
                 &raw mut stat as *mut u16,
                 256usize,
-                wide!(
-                    "Files: %zu   |   Raw: %s   |   Archive: %s   |   Ratio: %.2f%% (%.1f%% saved)"
-                ),
+                if iso {
+                    wide!("Items: %zu   |   File data: %s   |   Disc image: %s")
+                } else {
+                    wide!("Files: %zu   |   Raw: %s   |   Archive: %s   |   Ratio: %.2f%% (%.1f%% saved)")
+                },
                 (*l).n_entries,
                 &raw mut wraw as *mut u16,
                 &raw mut warc as *mut u16,
@@ -2952,7 +2936,9 @@ unsafe extern "C" fn info_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
                 hdc,
                 &raw mut bf,
                 gui_dpi(5),
-                if saved >= 60.0f64 {
+                if iso {
+                    bcol
+                } else if saved >= 60.0f64 {
                     g_theme.success
                 } else {
                     if saved >= 30.0f64 {
@@ -2966,8 +2952,16 @@ unsafe extern "C" fn info_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: i
             let _ = swprintf!(
                 &raw mut stat as *mut u16,
                 256usize,
-                wide!("Cross-file FastCDC/BLAKE3 Deduplication Saved: %s"),
-                &raw mut wdedup as *mut u16
+                if iso {
+                    wide!("Disc format: %s")
+                } else {
+                    wide!("Cross-file FastCDC/BLAKE3 Deduplication Saved: %s")
+                },
+                if iso {
+                    wfmt.as_mut_ptr()
+                } else {
+                    wdedup.as_mut_ptr()
+                }
             );
             SelectObject(hdc, g_theme.font_ui_small.cast::<c_void>());
             SetTextColor(hdc, g_theme.text_secondary);
@@ -3982,7 +3976,7 @@ unsafe extern "C" fn settings_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, l
                 bottom: card.bottom - gui_dpi(6),
             };
             let mut desc: [u16; 512] = [0; 512];
-            let _ = swprintf!(&raw mut desc as *mut u16, 512usize, wide!("• Right-click files or folders -> KRAM > Add to archive..., %s, .zip, .rar, .arj\n• Registers .kram, .krm, .zip, .rar, and .arj per-user (no Admin elevation needed).\n• Windows protects existing .zip/.rar defaults: click \"Default Apps...\" to confirm KRAM.\n• Click \"Remove Menus\" below to cleanly unregister Explorer right-click entries."), gui_kram_ext_w());
+            let _ = swprintf!(&raw mut desc as *mut u16, 512usize, wide!("• Right-click to create %s, .zip, .rar, .arj or .iso. ISO keeps Windows Mount.\n• Registers .kram, .krm, .zip, .rar, and .arj per-user (no Admin elevation needed).\n• Windows protects existing .zip/.rar defaults: click \"Default Apps...\" to confirm KRAM.\n• Click \"Remove Menus\" below to cleanly unregister Explorer right-click entries."), gui_kram_ext_w());
             DrawTextW(hdc, desc.as_mut_ptr(), -1, &raw mut cr, (16 | 2048) as u32);
             if (*st).status_msg[0] != 0 {
                 let mut sm: tagRECT = tagRECT {
@@ -4581,7 +4575,7 @@ unsafe extern "C" fn abt_dlg_proc(hwnd: *mut HWND__, msg: u32, wp: usize, lp: is
             SelectObject(hdc, g_theme.font_ui_small.cast::<c_void>());
             SetTextColor(hdc, g_theme.text_primary);
             let mut body: [u16; 512] = [0; 512];
-            let _ = swprintf!(&raw mut body as *mut u16, 512usize, wide!("Native Formats:  KRAM (.kram/.krm), ZIP/ZIP64, RAR5/RAR4, ARJ\nCore Engine:     Semantic Transforms + FastCDC/BLAKE3 + Zstd + LZMA2 + rANS\nNeural GPU:      %s\nPreferences:     Default: %s   •   Auto-Update: %s   •   Theme: %s"), if kram_neural_available() as i32 != 0 { wide!("CUDA Driver Detected (Qwen2.5 FP8/BF16 Ready)") } else { wide!("CPU Mode (CUDA Runtime Optional)") }, gui_kram_ext_w(), if auto_update_enabled() { wide!("On") } else { wide!("Off") }, gui_theme_mode_label(g_theme_mode));
+            let _ = swprintf!(&raw mut body as *mut u16, 512usize, wide!("Native Formats:  KRAM (.kram/.krm), ZIP/ZIP64, RAR5/RAR4, ARJ, ISO\nCore Engine:     Semantic Transforms + FastCDC/BLAKE3 + Zstd + LZMA2 + rANS\nNeural GPU:      %s\nPreferences:     Default: %s   •   Auto-Update: %s   •   Theme: %s"), if kram_neural_available() as i32 != 0 { wide!("CUDA Driver Detected (Qwen2.5 FP8/BF16 Ready)") } else { wide!("CPU Mode (CUDA Runtime Optional)") }, gui_kram_ext_w(), if auto_update_enabled() { wide!("On") } else { wide!("Off") }, gui_theme_mode_label(g_theme_mode));
             let mut cr: tagRECT = tagRECT {
                 left: card.left + gui_dpi(12),
                 top: card.top + gui_dpi(12),

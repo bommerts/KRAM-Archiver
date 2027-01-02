@@ -1975,22 +1975,19 @@ pub(crate) unsafe fn gui_draw_spinner(
     (gp.DeleteGraphics).unwrap()(g);
 }
 
-// Smart File-Type & Archive Format Icon/Color Classifier
+// Keep the inspector, dialogs and file rows on the same theme colors.
+pub(crate) unsafe fn gui_format_color(fmt: i32) -> u32 {
+    match fmt {
+        ARC_FMT_ZIP => g_theme.badge_zip,
+        ARC_FMT_RAR => g_theme.badge_rar,
+        ARC_FMT_ARJ => g_theme.badge_arj,
+        ARC_FMT_ISO => g_theme.success,
+        _ => g_theme.badge_krm,
+    }
+}
+
 pub(crate) unsafe fn gui_color_for_archive(name: *mut i8) -> u32 {
-    let e: *mut i8 = kram_get_ext(name);
-    if _stricmp(e, cstr!("kram")) == 0 || _stricmp(e, cstr!("krm")) == 0 {
-        return g_theme.badge_krm;
-    }
-    if _stricmp(e, cstr!("zip")) == 0 {
-        return g_theme.badge_zip;
-    }
-    if _stricmp(e, cstr!("rar")) == 0 {
-        return g_theme.badge_rar;
-    }
-    if _stricmp(e, cstr!("arj")) == 0 {
-        return g_theme.badge_arj;
-    }
-    g_theme.badge_krm
+    gui_format_color(arc_fmt_from_ext(name))
 }
 
 unsafe fn ext_in_list(ext: *mut i8, list: *mut *mut i8) -> bool {

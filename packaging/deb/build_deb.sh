@@ -45,11 +45,11 @@ Depends: $DEPENDS
 Provides: kram
 Maintainer: KRAM Contributors <noreply@github.com>
 Homepage: https://github.com/bommerts/KRAM-Archiver
-Description: Multi-format lossless archiver (.kram, .krm, .zip, .rar, .arj)
+Description: Multi-format archiver and ISO disc image tool
  KRAM is a 100% bit-for-bit lossless compression format (.kram/.krm) and
  multi-format archiver with semantic domain transforms, FastCDC/BLAKE3
  deduplication, Zstd, LZMA2, rANS, and optional CUDA neural compression,
- plus native ZIP/ZIP64, RAR5/RAR4, and ARJ support.
+ plus native ZIP/ZIP64, RAR5/RAR4, ARJ and ISO disc image support.
 EOF
 
 cat > "$STAGE_DIR/DEBIAN/postinst" <<'EOF'

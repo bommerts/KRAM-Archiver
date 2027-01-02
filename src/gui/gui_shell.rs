@@ -79,7 +79,7 @@ pub(crate) struct KramAssocDef {
 static EXPLORER_MENUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 static mut k_repo_packages_key: *mut u16 = wide!("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages");
 static mut k_packaged_com_key: *mut u16 = wide!("Software\\Classes\\PackagedCom\\Package");
-static mut k_classic_menu_keys: [*mut u16; 7] = [
+static mut k_classic_menu_keys: [*mut u16; 8] = [
     wide!("Software\\Classes\\*\\shell\\KRAM"),
     wide!("Software\\Classes\\Directory\\shell\\KRAM"),
     wide!("Software\\Classes\\SystemFileAssociations\\.kram\\shell\\KRAM_Extract"),
@@ -87,6 +87,7 @@ static mut k_classic_menu_keys: [*mut u16; 7] = [
     wide!("Software\\Classes\\SystemFileAssociations\\.zip\\shell\\KRAM_Extract"),
     wide!("Software\\Classes\\SystemFileAssociations\\.rar\\shell\\KRAM_Extract"),
     wide!("Software\\Classes\\SystemFileAssociations\\.arj\\shell\\KRAM_Extract"),
+    wide!("Software\\Classes\\SystemFileAssociations\\.iso\\shell\\KRAM_Extract"),
 ];
 // Exact WinRT / COM Interface GUIDs (avoids linking runtimeobject.lib/uuid.lib)
 static mut KRAM_IID_IUnknown: _GUID = _GUID {
@@ -2229,7 +2230,35 @@ unsafe fn register_pack_menu(root_key: *mut u16, exe_path: *mut u16) -> bool {
     ) {
         return false;
     }
-    true
+    let _ = swprintf!(
+        cmd.as_mut_ptr(),
+        cmd.len(),
+        wide!("\"%s\" --quick-pack iso \"%%1\""),
+        exe_path
+    );
+    fmt_icon_ref(exe_path, KRAM_ICO_ADD, ic.as_mut_ptr(), ic.len());
+    reg_add_subcmd(
+        root_key,
+        wide!("06_iso"),
+        wide!("Create ISO disc image"),
+        ic.as_mut_ptr(),
+        cmd.as_mut_ptr(),
+    )
+}
+
+// Offer KRAM commands on .iso without changing the Windows Mount handler.
+unsafe fn register_archive_menus(exe: *mut u16) -> bool {
+    let exts = [
+        wide!(".kram"),
+        wide!(".krm"),
+        wide!(".zip"),
+        wide!(".rar"),
+        wide!(".arj"),
+        wide!(".iso"),
+    ];
+    exts.into_iter()
+        .enumerate()
+        .all(|(i, ext)| register_archive_menu(ext, exe, i >= 2))
 }
 
 unsafe fn register_archive_menu(ext: *mut u16, exe_path: *mut u16, can_convert: bool) -> bool {
@@ -3007,10 +3036,10 @@ pub(crate) unsafe fn gui_shell_get_status(out: *mut GuiShellStatus) {
         );
     }
     // Check all classic HKCU context menu & right-drag handler keys
-    'cycle1: for i in 0..7 {
+    'cycle1: for key in k_classic_menu_keys {
         if reg_key_exists(
             18446744071562067969usize as *mut HKEY__,
-            *(&raw mut k_classic_menu_keys as *mut *mut u16).wrapping_offset(i as isize),
+            key,
         ) {
             (*out).classic_menu = true;
             break 'cycle1;
@@ -3122,28 +3151,15 @@ pub(crate) unsafe fn gui_shell_register(err_buf: *mut i8, err_cap: usize) -> boo
         }
         return false;
     }
-    let mut exts: [*mut u16; 5] = [
-        wide!(".kram"),
-        wide!(".krm"),
-        wide!(".zip"),
-        wide!(".rar"),
-        wide!(".arj"),
-    ];
-    for i in 0..5 {
-        if !register_archive_menu(
-            *(&raw mut exts as *mut *mut u16).wrapping_offset(i as isize),
-            exe_path.as_mut_ptr(),
-            i >= 2,
-        ) {
-            if !err_buf.is_null() {
-                snprintf!(
-                    err_buf,
-                    err_cap,
-                    cstr!("Failed writing archive association shell keys.")
-                );
-            }
-            return false;
+    if !register_archive_menus(exe_path.as_mut_ptr()) {
+        if !err_buf.is_null() {
+            snprintf!(
+                err_buf,
+                err_cap,
+                cstr!("Failed writing archive association shell keys.")
+            );
         }
+        return false;
     }
     let mut manifest: [u16; 520] = [0; 520];
     let mut dll_path: [u16; 520] = [0; 520];
@@ -3278,21 +3294,8 @@ pub(crate) unsafe fn gui_shell_refresh_classic_menus() -> bool {
     ) {
         return false;
     }
-    let mut exts: [*mut u16; 5] = [
-        wide!(".kram"),
-        wide!(".krm"),
-        wide!(".zip"),
-        wide!(".rar"),
-        wide!(".arj"),
-    ];
-    for i in 0..5 {
-        if !register_archive_menu(
-            *(&raw mut exts as *mut *mut u16).wrapping_offset(i as isize),
-            exe_path.as_mut_ptr(),
-            i >= 2,
-        ) {
-            return false;
-        }
+    if !register_archive_menus(exe_path.as_mut_ptr()) {
+        return false;
     }
     SHChangeNotify(
         134217728,
@@ -3314,10 +3317,10 @@ pub(crate) unsafe fn gui_shell_unregister_ex(
     let mut before: GuiShellStatus = unsafe { core::mem::zeroed() };
     gui_shell_get_status(&raw mut before);
     let mut classic_ok: bool = true;
-    for i in 0..7 {
+    for key in k_classic_menu_keys {
         if !reg_delete_tree_ok(
             18446744071562067969usize as *mut HKEY__,
-            *(&raw mut k_classic_menu_keys as *mut *mut u16).wrapping_offset(i as isize),
+            key,
         ) {
             classic_ok = false;
         }

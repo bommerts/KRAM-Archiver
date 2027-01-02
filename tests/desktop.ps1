@@ -163,7 +163,7 @@ function Measure-List([string] $Build, [string] $Launch = 'Archive') {
             $preview = [Bench.KramWindow]::GetDlgItem($h, 2004)
             if ($header -eq 0 -or $preview -eq 0) { throw "Missing list header or preview for $Build." }
             # Kram selects and previews the first file after sorting. The two ends
-            # of the generated ZIP have different text lengths.
+            # of the generated archive have different text lengths.
             $ascending = Get-PreviewLength $preview
             if (!$ascending) {
                 # Leave enough room for the inspector even at high display scaling.
@@ -244,6 +244,14 @@ try {
                 $null = Measure-List Rust $launch
             }
         } finally { $empty.Delete() }
+        # Open the same directory tree as an ISO, outside the ZIP timings.
+        $zipPath = $archive
+        $archive = Join-Path $beside 'desktop.iso'
+        try {
+            & $exe.Rust convert $zipPath $archive | Out-Null
+            if ($LASTEXITCODE) { throw 'Could not prepare the desktop ISO fixture.' }
+            $null = Measure-List Rust
+        } finally { $archive = $zipPath }
     }
     $samples = @{ C = @(); Rust = @() }
     $builds = if ($Baseline) { 'C', 'Rust' } else { 'Rust' }

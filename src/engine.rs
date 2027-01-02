@@ -66,6 +66,9 @@ use fmt_rar::*;
 #[path = "formats/fmt_arj.rs"]
 mod fmt_arj;
 use fmt_arj::*;
+#[path = "formats/fmt_iso.rs"]
+mod fmt_iso;
+use fmt_iso::*;
 mod preview;
 use preview::*;
 #[path = "neural/neural_internal.rs"]
