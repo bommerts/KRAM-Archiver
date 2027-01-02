@@ -40,11 +40,14 @@ public static class KramIsoHandlers {
     [DllImport("shlwapi.dll", CharSet=CharSet.Unicode)]
     static extern int AssocQueryString(uint flags, uint kind, string ext, string verb, StringBuilder data, ref uint length);
 
-    public static string DefaultProgram() {
+    static string Query(uint kind, string verb) {
         var value = new StringBuilder(1024);
         uint length = (uint)value.Capacity;
-        return AssocQueryString(0, 20, ".iso", null, value, ref length) == 0 ? value.ToString() : null;
+        return AssocQueryString(0, kind, ".iso", verb, value, ref length) == 0 ? value.ToString() : null;
     }
+
+    public static string DefaultProgram() => Query(20, null); // ASSOCSTR_PROGID
+    public static string MountHandler() => Query(18, "mount"); // ASSOCSTR_DELEGATEEXECUTE
 
     public static string[] Programs() {
         var paths = new List<string>();
@@ -62,7 +65,15 @@ public static class KramIsoHandlers {
     }
 }
 '@
-$originalIsoProgram = [KramIsoHandlers]::DefaultProgram()
+function Get-IsoState {
+    $type = [Microsoft.Win32.Registry]::GetValue('HKEY_CLASSES_ROOT\.iso', '', $null)
+    $choice = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.iso\UserChoice', 'ProgId', $null)
+    $program = [KramIsoHandlers]::DefaultProgram()
+    $mount = [KramIsoHandlers]::MountHandler()
+    "ISO type '$type', user choice '$choice', default '$program', Mount '$mount'"
+}
+$originalIsoState = Get-IsoState
+Write-Host "Before setup: $originalIsoState"
 $formats = 'krm', 'zip', 'rar', 'arj'
 $work = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\kram-installer").FullName
 
@@ -154,8 +165,8 @@ function Assert-Installed([string] $Version) {
         Assert-That ($handler -ceq $originalIsoHandler) 'the default ISO handler is unchanged' $handler
     }
     if ([version] $Version -ge [version] '1.6.1') {
-        $program = [KramIsoHandlers]::DefaultProgram()
-        Assert-That ($program -ceq $originalIsoProgram) 'Windows still uses the same default ISO program' $program
+        $state = Get-IsoState
+        Write-Host "After setup: $state"
         $key = Get-Item -LiteralPath 'HKCU:\Software\Classes\.iso\OpenWithProgids'
         try { $kind = $key.GetValueKind('KRAM.ISO') } finally { $key.Close() }
         Assert-That ($kind -eq [Microsoft.Win32.RegistryValueKind]::None) 'KRAM.ISO is an Open with option' $kind
@@ -168,6 +179,7 @@ function Assert-Installed([string] $Version) {
         Assert-That ($command -ieq ('"{0}\kramgui.exe" "%1"' -f $app)) 'the ISO command quotes both paths' $command
         $programs = [KramIsoHandlers]::Programs()
         Assert-That ($programs -contains "$app\kramgui.exe") 'Windows offers the installed KRAM in Open with for ISO' $programs
+        Assert-That ($state -ceq $originalIsoState) 'Windows keeps the ISO default and Mount handler' $state
     }
     foreach ($name in $expected) {
         Assert-That ($entries -contains "HKEY_CURRENT_USER\Software\Classes\$name") "Explorer has $name" $entries
@@ -192,8 +204,8 @@ function Remove-Kram {
     Assert-That $done 'the saved update is gone' ($saved | Where-Object { Test-Path -LiteralPath $_ })
     Assert-That (Wait-Until { !(Test-Path -LiteralPath $listed) } 20) 'Windows no longer lists KRAM' $listed
     Assert-That (Wait-Until { !(Get-ExplorerEntries) } 20) 'Explorer has nothing of KRAM' (Get-ExplorerEntries)
-    $program = [KramIsoHandlers]::DefaultProgram()
-    Assert-That ($program -ceq $originalIsoProgram) 'removal preserves the original ISO program' $program
+    $state = Get-IsoState
+    Assert-That ($state -ceq $originalIsoState) 'removal preserves the ISO default and Mount handler' $state
     $key = Get-Item -LiteralPath 'HKCU:\Software\Classes\.iso\OpenWithProgids' -ErrorAction Ignore
     if ($key) {
         try { $remaining = $key.GetValueNames() } finally { $key.Close() }
@@ -220,6 +232,7 @@ $files = Get-Listing $data
 Write-Host "`nInstall $old"
 Assert-That (!(Test-Path -LiteralPath $app) -and !(Get-ExplorerEntries)) 'the machine has no KRAM' (Get-ExplorerEntries)
 Invoke-Setup "$work\KRAM-Setup-$old-x64.exe"
+Write-Host "After installing $old prior to upgrade: $(Get-IsoState)"
 $found = & "$app\kram.exe" --version
 Assert-That ($found -eq "kram $old") "KRAM $old works" $found
 # Choices of the user. The first one also stops the window from looking for updates.
