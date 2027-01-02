@@ -2,11 +2,29 @@
 //! Plan both sets of directories first. They refer to the same payloads,
 //! which stream to a single file or a raw split set without seeking back.
 use super::*;
-use alloc::{collections::BTreeMap, format};
+use alloc::collections::BTreeMap;
 
 // The continuation bit on directory records allows files larger than 4 GiB.
 // Every section except the last one has to end on a logical block boundary.
 const SECTION: usize = (u32::MAX as usize / SECTOR) * SECTOR;
+
+// Disc timestamps and short aliases use fixed-width ASCII fields. Fill
+// them in place without pulling alloc::fmt into the no_std Linux binary.
+fn digits(dst: &mut [u8], mut value: usize, radix: usize) {
+    for b in dst.iter_mut().rev() {
+        *b = b"0123456789ABCDEF"[value % radix];
+        value /= radix;
+    }
+}
+
+fn volume_time(stamp: &[u8; 7]) -> [u8; 16] {
+    let mut time = [b'0'; 16];
+    digits(&mut time[..4], usize::from(stamp[0]) + 1900, 10);
+    for (i, &field) in stamp[1..6].iter().enumerate() {
+        digits(&mut time[4 + 2 * i..6 + 2 * i], field as usize, 10);
+    }
+    time
+}
 
 fn dual16(dst: &mut [u8], at: usize, val: u16) {
     dst[at..at + 2].copy_from_slice(&val.to_le_bytes());
@@ -108,7 +126,9 @@ fn primary_name(
     id.extend_from_slice(&tail);
     while !used.insert(id.clone()) {
         *serial += 1;
-        id = format!("K{:07X}", *serial).into_bytes();
+        id.resize(8, 0);
+        id[0] = b'K';
+        digits(&mut id[1..], *serial, 16);
         id.extend_from_slice(&tail);
     }
     id
@@ -331,17 +351,9 @@ impl Tree {
             stamp,
             2,
         );
-        let time = format!(
-            "{:04}{:02}{:02}{:02}{:02}{:02}00",
-            u16::from(stamp[0]) + 1900,
-            stamp[1],
-            stamp[2],
-            stamp[3],
-            stamp[4],
-            stamp[5]
-        );
+        let time = volume_time(stamp);
         for start in [813, 830, 864] {
-            d[start..start + 16].copy_from_slice(time.as_bytes());
+            d[start..start + 16].copy_from_slice(&time);
         }
         d[847..863].fill(b'0');
         d[881] = 1;
@@ -652,4 +664,22 @@ pub(crate) unsafe fn iso_arc_pack_list(
         );
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_width_times_and_colliding_short_names() {
+        assert_eq!(&volume_time(&date(0)), b"1970010100000000");
+        assert_eq!(&volume_time(&date(951827696)), b"2000022912345600");
+        assert_eq!(&volume_time(&date(u32::MAX)), b"2106020706281500");
+        let mut names = BTreeSet::new();
+        let mut serial = 9;
+        let mut alias = |name| primary_name(name, false, &mut names, &mut serial);
+        assert_eq!(alias("abcdefgh1.txt"), b"ABCDEFGH.TXT;1");
+        assert_eq!(alias("abcdefgh2.txt"), b"K000000A.TXT;1");
+        assert_eq!(alias("k000000a.txt"), b"K000000B.TXT;1");
+    }
 }
