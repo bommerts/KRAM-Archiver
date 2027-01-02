@@ -15,6 +15,54 @@ $menuClass = '7E4A91B2-5C3D-4F8E-9A12-3B6D8E0F4C22'
 $preferences = 'HKEY_CURRENT_USER\Software\KRAM'
 $isoKey = 'HKEY_CURRENT_USER\Software\Classes\.iso'
 $originalIsoHandler = [Microsoft.Win32.Registry]::GetValue($isoKey, '', $null)
+# Query the same file association handlers Explorer uses, including the full
+# executable path. No need to display the chooser or pick a different default.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class KramIsoHandlers {
+    [ComImport, Guid("973810AE-9599-4B88-9E4D-6EE98C9552DA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEnumAssocHandlers {
+        [PreserveSig] int Next(uint count, out IAssocHandler item, out uint fetched);
+    }
+
+    [ComImport, Guid("F04061AC-1659-4A3F-A954-775AA57FC083"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAssocHandler {
+        [PreserveSig] int GetName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+    }
+
+    [DllImport("shell32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    static extern int SHAssocEnumHandlers(string ext, uint filter, out IEnumAssocHandlers handlers);
+
+    [DllImport("shlwapi.dll", CharSet=CharSet.Unicode)]
+    static extern int AssocQueryString(uint flags, uint kind, string ext, string verb, StringBuilder data, ref uint length);
+
+    public static string DefaultProgram() {
+        var value = new StringBuilder(1024);
+        uint length = (uint)value.Capacity;
+        return AssocQueryString(0, 20, ".iso", null, value, ref length) == 0 ? value.ToString() : null;
+    }
+
+    public static string[] Programs() {
+        var paths = new List<string>();
+        Marshal.ThrowExceptionForHR(SHAssocEnumHandlers(".iso", 0, out var handlers));
+        try {
+            while (true) {
+                Marshal.ThrowExceptionForHR(handlers.Next(1, out var item, out uint fetched));
+                if (fetched == 0) break;
+                try {
+                    if (item.GetName(out string path) == 0) paths.Add(path);
+                } finally { Marshal.ReleaseComObject(item); }
+            }
+        } finally { Marshal.ReleaseComObject(handlers); }
+        return paths.ToArray();
+    }
+}
+'@
+$originalIsoProgram = [KramIsoHandlers]::DefaultProgram()
 $formats = 'krm', 'zip', 'rar', 'arj'
 $work = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\kram-installer").FullName
 
@@ -105,6 +153,22 @@ function Assert-Installed([string] $Version) {
         $handler = [Microsoft.Win32.Registry]::GetValue($isoKey, '', $null)
         Assert-That ($handler -ceq $originalIsoHandler) 'the default ISO handler is unchanged' $handler
     }
+    if ([version] $Version -ge [version] '1.6.1') {
+        $program = [KramIsoHandlers]::DefaultProgram()
+        Assert-That ($program -ceq $originalIsoProgram) 'Windows still uses the same default ISO program' $program
+        $key = Get-Item -LiteralPath 'HKCU:\Software\Classes\.iso\OpenWithProgids'
+        try { $kind = $key.GetValueKind('KRAM.ISO') } finally { $key.Close() }
+        Assert-That ($kind -eq [Microsoft.Win32.RegistryValueKind]::None) 'KRAM.ISO is an Open with option' $kind
+        $types = Get-Item -LiteralPath 'HKCU:\Software\Classes\Applications\kramgui.exe\SupportedTypes'
+        try { $supported = $types.GetValueNames() } finally { $types.Close() }
+        Assert-That ($supported -contains '.iso') 'the desktop app advertises ISO support'
+        $programId = [Microsoft.Win32.Registry]::GetValue("$preferences\Capabilities\FileAssociations", '.iso', $null)
+        Assert-That ($programId -ceq 'KRAM.ISO') 'KRAM advertises ISO in Windows Default Apps' $programId
+        $command = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\KRAM.ISO\shell\open\command', '', $null)
+        Assert-That ($command -ieq ('"{0}\kramgui.exe" "%1"' -f $app)) 'the ISO command quotes both paths' $command
+        $programs = [KramIsoHandlers]::Programs()
+        Assert-That ($programs -contains "$app\kramgui.exe") 'Windows offers the installed KRAM in Open with for ISO' $programs
+    }
     foreach ($name in $expected) {
         Assert-That ($entries -contains "HKEY_CURRENT_USER\Software\Classes\$name") "Explorer has $name" $entries
     }
@@ -128,6 +192,13 @@ function Remove-Kram {
     Assert-That $done 'the saved update is gone' ($saved | Where-Object { Test-Path -LiteralPath $_ })
     Assert-That (Wait-Until { !(Test-Path -LiteralPath $listed) } 20) 'Windows no longer lists KRAM' $listed
     Assert-That (Wait-Until { !(Get-ExplorerEntries) } 20) 'Explorer has nothing of KRAM' (Get-ExplorerEntries)
+    $program = [KramIsoHandlers]::DefaultProgram()
+    Assert-That ($program -ceq $originalIsoProgram) 'removal preserves the original ISO program' $program
+    $key = Get-Item -LiteralPath 'HKCU:\Software\Classes\.iso\OpenWithProgids' -ErrorAction Ignore
+    if ($key) {
+        try { $remaining = $key.GetValueNames() } finally { $key.Close() }
+        Assert-That ($remaining -notcontains 'KRAM.ISO') 'the KRAM ISO Open with entry is gone'
+    }
     Assert-That (Wait-Until { !(Get-MenuVersion) } 20) 'the Windows 11 menu is gone' (Get-MenuVersion)
 }
 
@@ -188,10 +259,17 @@ foreach ($format in $formats) {
     Invoke-Kram 'unpack', "$work\new.$format", "$work\new-$format"
     Assert-That ((Get-Listing "$work\new-$format") -ceq $files) ".$format of $new unpacks to the same files"
 }
-Invoke-Kram 'pack', $data, "$work\new.iso"
-Invoke-Kram 'verify', "$work\new.iso"
-Invoke-Kram 'unpack', "$work\new.iso", "$work\new-iso"
+$image = "$work\Open with ISO test.iso"
+Invoke-Kram 'pack', $data, $image
+Invoke-Kram 'verify', $image
+Invoke-Kram 'unpack', $image, "$work\new-iso"
 Assert-That ((Get-Listing "$work\new-iso") -ceq $files) "ISO of $new restores the same paths and hashes"
+if ([version] $new -ge [version] '1.6.1') {
+    $handler = [KramIsoHandlers]::Programs() | Where-Object { $_ -eq "$app\kramgui.exe" } | Select-Object -First 1
+    Assert-That (!!$handler) 'found the registered desktop program for the ISO open test'
+    $rows = 1 + @(Get-ChildItem -LiteralPath $data).Count # Plus the parent row.
+    & "$PSScriptRoot\desktop.ps1" -Candidate $handler -OpenArchive $image -ExpectedRows $rows
+}
 
 Write-Host "`nRemove $new"
 Remove-Kram
