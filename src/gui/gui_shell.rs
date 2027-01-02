@@ -2507,8 +2507,6 @@ unsafe fn register_all_file_associations(root: *mut HKEY__, exe_path: *mut u16) 
         let mut pk_ico = [0u16; 256];
         let mut pk_open = [0u16; 256];
         let mut pk_cmd = [0u16; 256];
-        let mut ek = class_key(d.ext);
-        let mut ek_owp = open_with_progids(ek.as_mut_ptr());
         let _ = swprintf!(
             pk_ico.as_mut_ptr(),
             pk_ico.len(),
@@ -2537,14 +2535,18 @@ unsafe fn register_all_file_associations(root: *mut HKEY__, exe_path: *mut u16) 
                 wide!("KRAM Archiver"),
             )
             || !reg_set_str(root, pk_cmd.as_mut_ptr(), default, open_cmd.as_mut_ptr())
-            || !reg_set_none(root, ek_owp.as_mut_ptr(), d.progid)
         {
             return false;
         }
-        // Offer KRAM for ISO images without changing the Windows Mount handler
-        // or the user's preferred application, even on a fresh installation.
-        if d.mode != Association::OpenWithOnly
-            && !reg_set_str(root, ek.as_mut_ptr(), default, d.progid)
+        // Even a per-user .iso\OpenWithProgids entry can hide Windows Mount.
+        // FileAssociations and SupportedTypes below put KRAM in Open with.
+        if d.mode == Association::OpenWithOnly {
+            continue;
+        }
+        let mut ek = class_key(d.ext);
+        let mut ek_owp = open_with_progids(ek.as_mut_ptr());
+        if !reg_set_none(root, ek_owp.as_mut_ptr(), d.progid)
+            || !reg_set_str(root, ek.as_mut_ptr(), default, d.progid)
         {
             return false;
         }
@@ -2611,12 +2613,14 @@ unsafe fn register_all_file_associations(root: *mut HKEY__, exe_path: *mut u16) 
 unsafe fn unregister_all_file_associations(root: *mut HKEY__) -> bool {
     let mut ok = true;
     for d in ASSOCIATIONS {
+        ok &= reg_delete_tree_ok(root, class_key(d.progid).as_mut_ptr());
+        if d.mode == Association::OpenWithOnly {
+            continue;
+        }
         let mut ek = class_key(d.ext);
         let mut ek_owp = open_with_progids(ek.as_mut_ptr());
         ok &= reg_delete_value_ok(root, ek_owp.as_mut_ptr(), d.progid);
-        if d.mode != Association::OpenWithOnly
-            && reg_default_equals(root, ek.as_mut_ptr(), d.progid)
-        {
+        if reg_default_equals(root, ek.as_mut_ptr(), d.progid) {
             if d.mode == Association::Native {
                 ok &= reg_delete_tree_ok(root, ek.as_mut_ptr());
             } else {
@@ -2625,7 +2629,6 @@ unsafe fn unregister_all_file_associations(root: *mut HKEY__) -> bool {
         }
         reg_delete_empty_key(root, ek_owp.as_mut_ptr());
         reg_delete_empty_key(root, ek.as_mut_ptr());
-        ok &= reg_delete_tree_ok(root, class_key(d.progid).as_mut_ptr());
     }
     ok &= reg_delete_tree_ok(root, open_with_key!(""));
     ok &= reg_delete_tree_ok(root, wide!("Software\\KRAM\\Capabilities"));
@@ -2729,6 +2732,7 @@ fn iso_open_with_preserves_defaults_and_other_handlers() {
             }
             for _ in 0..2 {
                 assert!(register_all_file_associations(root, exe));
+                assert_eq!(reg_key_exists(root, iso), existing);
                 assert_eq!(
                     get(iso, ptr::null_mut()).as_deref(),
                     existing.then_some("Other.ISO")
@@ -2761,19 +2765,10 @@ fn iso_open_with_preserves_defaults_and_other_handlers() {
                     wide!("Software\\Classes\\.zip"),
                     wide!("KRAM.ZIP")
                 ));
-                let mut handlers = ptr::null_mut();
-                assert_eq!(RegOpenKeyExW(root, others, 0, 1, &mut handlers), 0);
-                let (mut kind, mut bytes) = (u32::MAX, u32::MAX);
-                let rc = RegQueryValueExW(
-                    handlers,
-                    wide!("KRAM.ISO"),
-                    ptr::null_mut(),
-                    &mut kind,
-                    ptr::null_mut(),
-                    &mut bytes,
+                assert_eq!(
+                    get(others, wide!("Other.ISO")).as_deref(),
+                    existing.then_some("")
                 );
-                RegCloseKey(handlers);
-                assert_eq!((rc, kind, bytes), (0, 0, 0));
             }
             assert!(unregister_all_file_associations(root));
             assert!(!reg_key_exists(root, progid));
