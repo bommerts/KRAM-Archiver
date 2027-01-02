@@ -53,6 +53,12 @@ for FORMAT in krm zip rar arj; do
     kram unpack "$WORK_DIR/new.$FORMAT" "$WORK_DIR/new-$FORMAT"
     diff -r "$WORK_DIR/data" "$WORK_DIR/new-$FORMAT"
 done
+kram pack "$WORK_DIR/data" "$WORK_DIR/new.iso"
+kram info "$WORK_DIR/new.iso" > "$WORK_DIR/iso-list.txt"
+grep -Fq 'ISO 9660 / Joliet' "$WORK_DIR/iso-list.txt"
+kram verify "$WORK_DIR/new.iso"
+kram unpack "$WORK_DIR/new.iso" "$WORK_DIR/new-iso"
+diff -r "$WORK_DIR/data" "$WORK_DIR/new-iso"
 
 echo "Remove $NEW"
 sudo apt-get remove -y kram-archiver

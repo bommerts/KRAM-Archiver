@@ -13,6 +13,8 @@ $app = Join-Path $env:LOCALAPPDATA 'Programs\KRAM Archiver'
 $listed = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B7D54E1A-9F3C-4B28-8C6E-2D9F4A1E6B72}_is1'
 $menuClass = '7E4A91B2-5C3D-4F8E-9A12-3B6D8E0F4C22'
 $preferences = 'HKEY_CURRENT_USER\Software\KRAM'
+$isoKey = 'HKEY_CURRENT_USER\Software\Classes\.iso'
+$originalIsoHandler = [Microsoft.Win32.Registry]::GetValue($isoKey, '', $null)
 $formats = 'krm', 'zip', 'rar', 'arj'
 $work = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\kram-installer").FullName
 
@@ -98,6 +100,11 @@ function Assert-Installed([string] $Version) {
     if ([version] $Version -gt [version] '1.4.0') {
         $expected += '.kram'
     }
+    if ([version] $Version -ge [version] '1.6.0') {
+        $expected += 'SystemFileAssociations\.iso\shell\KRAM_Extract'
+        $handler = [Microsoft.Win32.Registry]::GetValue($isoKey, '', $null)
+        Assert-That ($handler -ceq $originalIsoHandler) 'the default ISO handler is unchanged' $handler
+    }
     foreach ($name in $expected) {
         Assert-That ($entries -contains "HKEY_CURRENT_USER\Software\Classes\$name") "Explorer has $name" $entries
     }
@@ -181,6 +188,10 @@ foreach ($format in $formats) {
     Invoke-Kram 'unpack', "$work\new.$format", "$work\new-$format"
     Assert-That ((Get-Listing "$work\new-$format") -ceq $files) ".$format of $new unpacks to the same files"
 }
+Invoke-Kram 'pack', $data, "$work\new.iso"
+Invoke-Kram 'verify', "$work\new.iso"
+Invoke-Kram 'unpack', "$work\new.iso", "$work\new-iso"
+Assert-That ((Get-Listing "$work\new-iso") -ceq $files) "ISO of $new restores the same paths and hashes"
 
 Write-Host "`nRemove $new"
 Remove-Kram
